@@ -38,8 +38,8 @@ pub(crate) enum DownloadStrategy {
     },
 }
 
-// This prerelease is pinned: /releases/latest deliberately excludes prereleases.
-const SCIP_TSRS_TAG: &str = "v0.2.1";
+// Pinned, so the graph changes only when someone moves this tag.
+const SCIP_TSRS_TAG: &str = "v0.2.2";
 
 fn scip_tsrs_asset(os: &str, arch: &str) -> Option<String> {
     let target_os = match os {
@@ -1399,11 +1399,11 @@ mod tests {
     fn test_asset_pattern_platforms() {
         assert_eq!(
             scip_tsrs_asset("macos", "aarch64"),
-            Some("scip-tsrs-0.2.1-aarch64-apple-darwin.tar.gz".into())
+            Some("scip-tsrs-0.2.2-aarch64-apple-darwin.tar.gz".into())
         );
         assert_eq!(
             scip_tsrs_asset("linux", "x86_64"),
-            Some("scip-tsrs-0.2.1-x86_64-unknown-linux-gnu.tar.gz".into())
+            Some("scip-tsrs-0.2.2-x86_64-unknown-linux-gnu.tar.gz".into())
         );
         assert_eq!(scip_tsrs_asset("windows", "x86_64"), None);
         assert_eq!(scip_tsrs_asset("macos", "x86_64"), None);
