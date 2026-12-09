@@ -963,15 +963,16 @@ pub(crate) fn write_absent_edges<S: AsRef<str>, D: AsRef<str>>(
         .map(|(src, dst)| (src.as_ref().to_string(), dst.as_ref().to_string()))
         .collect();
     let owned = absent_edges(conn, rel, src_label, dst_label, owned)?;
-    // A failed chunk is ignored, as the writers this replaced ignored theirs:
-    // its pairs stay absent until the files holding them are written again.
+    // A refused chunk fails the call: its edges are not in the graph, and a
+    // caller must not report them written. The pairs of earlier chunks stay
+    // written.
     for chunk in owned.chunks(PAIRS_PER_WRITE) {
-        let _ = conn.query(&pair_edge_statement(
+        conn.query(&pair_edge_statement(
             src_label,
             dst_label,
             rel,
             &pair_literals(chunk),
-        ));
+        ))?;
     }
     Ok(())
 }
@@ -1476,6 +1477,37 @@ mod tests {
             .and_then(|row| row.first().map(|v| v.to_string()))
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(0)
+    }
+
+    /// A chunk the database refuses must fail the write, not vanish: the
+    /// caller is told its edges were not written. A read-only store passes
+    /// the existence check (a read) and refuses the CREATE (a write).
+    #[test]
+    fn a_refused_chunk_write_fails_the_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(crate::graph::names::STEM);
+        {
+            let store = super::super::GraphStore::open(&path).unwrap();
+            store
+                .upsert_file(&extraction_of("child.py", &["Child"]))
+                .unwrap();
+            store
+                .upsert_file(&extraction_of("base.py", &["Base"]))
+                .unwrap();
+        }
+        let store = super::super::GraphStore::open_read_only(&path).unwrap();
+        let conn = store.connection().unwrap();
+        let res = super::write_absent_edges(
+            &conn,
+            "Symbol",
+            "Symbol",
+            "INHERITS",
+            &[("child.py::Child", "base.py::Base")],
+        );
+        assert!(
+            res.is_err(),
+            "a chunk the database refused must fail the call, not be dropped"
+        );
     }
 
     #[test]
