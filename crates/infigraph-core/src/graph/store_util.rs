@@ -2877,11 +2877,10 @@ mod tests {
     ///
     /// So: correct, but pointless, and it costs ~25% on a full reindex.
     ///
-    /// This test still asserts the underlying COPY defect, because that is
-    /// worth knowing. But a fix landing upstream is NOT on its own a reason
-    /// to add indexes -- re-measure the pipeline first.
+    /// lbug 0.23 fixed the COPY defect, which this test now pins. That is NOT
+    /// on its own a reason to add indexes -- re-measure the pipeline first.
     #[test]
-    fn copy_does_not_maintain_art_indexes_so_they_cannot_be_added_yet() {
+    fn copy_maintains_art_indexes() {
         let tmp = tempfile::tempdir().unwrap();
         let store =
             super::super::GraphStore::open(&tmp.path().join(crate::graph::names::STEM)).unwrap();
@@ -2916,10 +2915,8 @@ mod tests {
         );
         assert_eq!(
             count("MATCH (s:Symbol) WHERE s.file = 'a.py' RETURN s.id"),
-            0,
-            "but the ART index does not -- if this now returns 3, lbug has fixed \
-             index maintenance under COPY and Symbol.file/Symbol.name should be \
-             indexed (see this test's doc comment for the measured win)"
+            3,
+            "and so does the ART index"
         );
     }
 
@@ -2931,23 +2928,23 @@ mod tests {
     /// written as one comma-separated `MATCH` or two, so the many
     /// single-edge `MATCH (a:X), (b:Y) WHERE a.id = '..' AND b.id = '..'`
     /// writes across this crate are already optimal and must not be churned
-    /// "for consistency". A *variable* id (`a.id = p.a`, from `UNWIND`)
-    /// cannot be pushed down: written as one `MATCH` it plans as
+    /// "for consistency". A *variable* id (`a.id = p.a`, from `UNWIND`) was
+    /// not pushed down before lbug 0.23: written as one `MATCH` it planned as
     /// CROSS_PRODUCT over full scans of both node tables and is what wedged
-    /// sittir's SCIP import for 21 minutes. Split into two `MATCH` clauses
-    /// (`pair_edge_statement`) the join disappears entirely.
+    /// sittir's SCIP import for 21 minutes. 0.23 looks those up by key too
+    /// (QUERY_PRIMARY_KEY_LOOKUP), so `pair_edge_statement` is no longer
+    /// needed for the plan.
     ///
     /// The CROSS_PRODUCT left in the constant-id plans joins two one-row
     /// inputs, so it is free -- counting full scans, not cross products, is
     /// what separates the two classes.
     #[test]
-    fn only_variable_id_joins_need_the_split_match_form() {
+    fn id_joins_plan_as_key_lookups() {
         let tmp = tempfile::tempdir().unwrap();
         let store = store_with_symbols(tmp.path(), 200);
         let conn = store.connection().unwrap();
-        let full_scans = |q: &str| -> usize {
-            let p = conn
-                .query(&format!("EXPLAIN {q}"))
+        let plan = |q: &str| -> String {
+            conn.query(&format!("EXPLAIN {q}"))
                 .unwrap()
                 .map(|row| {
                     row.iter()
@@ -2956,7 +2953,10 @@ mod tests {
                         .join(" ")
                 })
                 .collect::<Vec<_>>()
-                .join("\n");
+                .join("\n")
+        };
+        let full_scans = |q: &str| -> usize {
+            let p = plan(q);
             p.matches("SCAN_NODE_TABLE").count() - p.matches("PRIMARY_KEY_SCAN_NODE_TABLE").count()
         };
 
@@ -2976,17 +2976,18 @@ mod tests {
             0
         );
 
-        // Variable ids: the layout is the whole difference.
+        // Variable ids, in the one-`MATCH` form that used to scan both tables.
         let lit = "{a: 'a.py::s1', b: 'a.py::s2'}, {a: 'a.py::s1', b: 'a.py::s3'}";
-        assert_eq!(
-            full_scans(&format!(
-                "UNWIND [{lit}] AS p MATCH (a:Symbol), (b:Symbol) \
-                 WHERE a.id = p.a AND b.id = p.b CREATE (a)-[:CALLS]->(b)"
-            )),
-            2,
-            "if this stops full-scanning, lbug's planner improved and \
-             `pair_edge_statement` may be redundant"
+        let one_match = format!(
+            "UNWIND [{lit}] AS p MATCH (a:Symbol), (b:Symbol) \
+             WHERE a.id = p.a AND b.id = p.b CREATE (a)-[:CALLS]->(b)"
         );
+        assert!(
+            plan(&one_match).contains("PRIMARY_KEY_LOOKUP"),
+            "variable ids must be looked up by key: {}",
+            plan(&one_match)
+        );
+        assert_eq!(full_scans(&one_match), 0);
         assert_eq!(
             full_scans(&super::pair_edge_statement(
                 "Symbol", "Symbol", "CALLS", lit

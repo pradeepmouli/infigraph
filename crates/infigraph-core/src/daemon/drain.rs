@@ -684,6 +684,9 @@ mod tests {
         fs::remove_file(root.join("old.py")).unwrap();
         fs::write(root.join("new.py"), "def new_symbol():\n    pass\n").unwrap();
         before_reindex(root);
+        // The coordinator opens its own handle, and a daemon never has a
+        // second one on its graph; lbug refuses the open if this one lives.
+        drop(prism);
 
         let queue = std::sync::Arc::new(std::sync::Mutex::new(
             crate::daemon::queue::IndexWorkQueue::new(),
@@ -692,6 +695,41 @@ mod tests {
         let make_registry = || Ok(python_registry());
 
         drive_full_reindex_sync(root, &queue, &make_registry, &mut held)
+    }
+
+    /// A handle this process still holds on the live path makes lbug refuse
+    /// the post-swap reopen. That says nothing about the swapped-in image, so
+    /// it must stay live and nothing may be filed as corrupt.
+    #[test]
+    fn full_reindex_does_not_quarantine_a_graph_this_process_still_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("a.py"), "def a():\n    pass\n").unwrap();
+        let holder = open_project(root);
+        holder.index().unwrap();
+
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::daemon::queue::IndexWorkQueue::new(),
+        ));
+        let mut held = crate::daemon::HeldPrism::new();
+        let make_registry = || Ok(python_registry());
+        let reply = drive_full_reindex_sync(root, &queue, &make_registry, &mut held);
+
+        let crate::daemon_protocol::WriteResult::Err { message } = reply else {
+            panic!("a refused reopen must be reported, got {reply:?}");
+        };
+        assert!(!message.contains("quarantined as corruption"), "{message}");
+        assert!(
+            !set_aside_names(root)
+                .iter()
+                .any(|n| n.starts_with(crate::graph::names::CORRUPT_PREFIX)),
+            "the swapped-in graph was quarantined: {message}"
+        );
+        assert!(root
+            .join(".infigraph")
+            .join(crate::graph::names::STEM)
+            .exists());
+        drop(holder);
     }
 
     /// Names in `.infigraph/` set aside into the retirement or corruption pool.
@@ -875,6 +913,8 @@ mod tests {
         let queue = std::sync::Arc::new(std::sync::Mutex::new(
             crate::daemon::queue::IndexWorkQueue::new(),
         ));
+        // A daemon never has a second handle on its graph.
+        drop(prism);
         let mut held = crate::daemon::HeldPrism::new();
         let make_registry = || Ok(python_registry());
 
@@ -921,6 +961,8 @@ mod tests {
         let queue = std::sync::Arc::new(std::sync::Mutex::new(
             crate::daemon::queue::IndexWorkQueue::new(),
         ));
+        // A daemon never has a second handle on its graph.
+        drop(prism);
         let mut held = crate::daemon::HeldPrism::new();
         let make_registry = || Ok(python_registry());
 
@@ -1036,6 +1078,8 @@ mod tests {
             paths: None,
         });
 
+        // A daemon never has a second handle on its graph.
+        drop(prism);
         let mut held = crate::daemon::HeldPrism::new();
         let make_registry = || Ok(python_registry());
 

@@ -1,3 +1,4 @@
+use infigraph_core::graph::rows::Rows;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -427,6 +428,7 @@ fn test_store_links_crud() {
     let conn = store.connection().unwrap();
     let result = conn
         .query("MATCH (a:Document)-[l:LINKS_TO]->(b:Document) RETURN a.id, b.id, l.url")
+        .map(Rows::from)
         .unwrap();
     let mut found = false;
     for row in result {
@@ -439,6 +441,7 @@ fn test_store_links_crud() {
     store.delete_links_from("a.md").unwrap();
     let mut result2 = conn
         .query("MATCH (a:Document)-[l:LINKS_TO]->(b:Document) WHERE a.id = 'a.md' RETURN count(l)")
+        .map(Rows::from)
         .unwrap();
     if let Some(row) = result2.next() {
         let count: i64 = row[0].to_string().parse().unwrap_or(0);
@@ -480,7 +483,7 @@ fn test_extract_and_link_doc_markdown_links() {
     let conn = store.connection().unwrap();
     let result = conn.query(
         "MATCH (a:Document)-[l:LINKS_TO]->(b:Document) WHERE a.id = 'docs/index.md' RETURN b.id, l.link_type"
-    ).unwrap();
+    ).map(Rows::from).unwrap();
     let mut linked_to_guide = false;
     let mut linked_external = false;
     for row in result {
@@ -915,7 +918,7 @@ fn test_doc_links_to_confluence_page() {
     let result = conn
         .query(
             "MATCH (a:Document)-[l:LINKS_TO]->(b:Document) WHERE a.id = 'docs/design.md' RETURN b.id, l.link_type",
-        )
+        ).map(Rows::from)
         .unwrap();
     let mut linked_to_confluence = false;
     for row in result {
@@ -1221,7 +1224,7 @@ fn test_intra_repo_github_link_creates_edge() {
     let result = conn
         .query(
             "MATCH (a:Document)-[l:LINKS_TO]->(b:Document) WHERE a.id = 'doc/adr/0010-refresh.md' RETURN b.id, l.link_type",
-        )
+        ).map(Rows::from)
         .unwrap();
     let rows: Vec<_> = result.collect();
     assert_eq!(rows.len(), 1, "should create one LINKS_TO edge");
@@ -1254,6 +1257,7 @@ fn test_cross_repo_github_link_no_edge_without_group() {
     let conn = store.connection().unwrap();
     let result = conn
         .query("MATCH ()-[l:LINKS_TO]->() RETURN count(l)")
+        .map(Rows::from)
         .unwrap();
     let rows: Vec<_> = result.collect();
     let count: i64 = rows[0][0].to_string().parse().unwrap();

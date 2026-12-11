@@ -25,30 +25,57 @@ fn config(root: PathBuf) -> ProducerConfig {
 }
 
 /// Wait until the producer is actually watching `root`, then clear what
-/// proving it left behind, so the test starts from an empty queue and dirty
-/// set. A fixed sleep used to be enough only because registration ran on
-/// the producer's own task and so blocked these `current_thread` tests'
-/// only thread; it now runs on a thread of its own (so a cancel need not
-/// wait for it), and on a loaded machine `fseventsd` takes longer than any
-/// fixed sleep.
+/// proving it left behind. A fixed sleep used to be enough only because
+/// registration ran on the producer's own task and so blocked these
+/// `current_thread` tests' only thread; it now runs on a thread of its own
+/// (so a cancel need not wait for it), and on a loaded machine `fseventsd`
+/// takes longer than any fixed sleep.
+///
+/// It waits for the probe by name: the true-up queued when the watcher
+/// starts makes the queue non-empty before any event has arrived. A probe
+/// event can still land after the reset, so a test asks about the paths it
+/// cares about, never whether the queue is empty.
 async fn wait_until_watching(root: &Path, queue: &Arc<Mutex<IndexWorkQueue>>) {
     const PROBE: &str = "watch_probe.py";
-    for i in 0..600 {
+    write_until_queued(root, queue, PROBE, 600).await;
+    // Past the 1s debounce and a flush tick.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    *queue.lock().unwrap() = IndexWorkQueue::new();
+    infigraph_core::dirty::clear_dirty(&root.join(".infigraph"), &[PROBE.to_string()]).unwrap();
+}
+
+/// Write `rel` once a second until the producer queues it, for at most
+/// `tries` polls of 100ms.
+///
+/// Used after writing a file that must be ignored: events arrive in order,
+/// so once `rel` is queued the earlier write has been judged. A fixed sleep
+/// proves nothing there, since it also passes when no event has arrived yet.
+async fn write_until_queued(
+    root: &Path,
+    queue: &Arc<Mutex<IndexWorkQueue>>,
+    rel: &str,
+    tries: u32,
+) {
+    for i in 0..tries {
         if i % 10 == 0 {
-            std::fs::write(root.join(PROBE), format!("def probe(): return {i}")).unwrap();
+            std::fs::write(root.join(rel), format!("def written(): return {i}")).unwrap();
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if !queue.lock().unwrap().is_empty() {
-            // Past the 1s debounce and a flush tick, so no late probe event
-            // lands after the reset below.
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            *queue.lock().unwrap() = IndexWorkQueue::new();
-            infigraph_core::dirty::clear_dirty(&root.join(".infigraph"), &[PROBE.to_string()])
-                .unwrap();
+        if queue.lock().unwrap().holds_path(rel) {
             return;
         }
     }
-    panic!("the producer never started watching {}", root.display());
+    panic!("the producer never queued {rel} under {}", root.display());
+}
+
+/// `unwanted` was neither queued nor persisted as dirty.
+fn assert_ignored(root: &Path, queue: &Arc<Mutex<IndexWorkQueue>>, unwanted: &str, why: &str) {
+    assert!(!queue.lock().unwrap().holds_path(unwanted), "{why}");
+    let dirty = infigraph_core::dirty::pending_dirty(&root.join(".infigraph")).unwrap();
+    assert!(
+        !dirty.iter().any(|path| path == unwanted),
+        "nor may it be persisted as dirty, got: {dirty:?}"
+    );
 }
 
 /// A dependency lockfile must not be queued *even though a language pack
@@ -86,18 +113,12 @@ async fn producer_ignores_dependency_lockfiles_a_language_pack_does_claim() {
     )
     .unwrap();
 
-    // Same budget as the sibling test: the 1s debounce plus several flush
-    // ticks, so a missing filter would have queued the path well inside it.
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    assert!(
-        queue.lock().unwrap().is_empty(),
-        "a dependency lockfile must not be queued even though the YAML pack claims it"
-    );
-
-    let dirty = infigraph_core::dirty::pending_dirty(&root.join(".infigraph")).unwrap();
-    assert!(
-        dirty.is_empty(),
-        "nor may it be persisted as dirty, got: {dirty:?}"
+    write_until_queued(&root, &queue, "after.py", 100).await;
+    assert_ignored(
+        &root,
+        &queue,
+        "pnpm-lock.yaml",
+        "a dependency lockfile must not be queued even though the YAML pack claims it",
     );
 
     token.cancel();
@@ -159,24 +180,7 @@ async fn producer_feeds_the_queue_on_a_real_file_change() {
     });
 
     wait_until_watching(&root, &queue).await;
-    std::fs::write(root.join("main.py"), "def main(): return 1").unwrap();
-
-    // Poll for the queue to reflect the change. The producer's own debounce
-    // window (ChangeBatch, 1s) plus its flush cadence means this is not
-    // instant, and raw fsevent delivery latency varies by platform and load
-    // -- hence a generous budget rather than one fixed sleep.
-    let mut saw_queued_work = false;
-    for _ in 0..100 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if !queue.lock().unwrap().is_empty() {
-            saw_queued_work = true;
-            break;
-        }
-    }
-    assert!(
-        saw_queued_work,
-        "producer should have marked main.py dirty and queued it"
-    );
+    write_until_queued(&root, &queue, "main.py", 100).await;
 
     token.cancel();
     handle.await.unwrap();
@@ -294,19 +298,13 @@ async fn producer_ignores_files_no_language_pack_claims() {
     wait_until_watching(&root, &queue).await;
     std::fs::write(root.join("notes.unclaimedext"), "not source of any kind").unwrap();
 
-    // Long enough to cover the 1s debounce window plus several flush ticks:
-    // if the filter is missing, the path is queued well inside this budget.
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    assert!(
-        queue.lock().unwrap().is_empty(),
+    write_until_queued(&root, &queue, "after.py", 100).await;
+    assert_ignored(
+        &root,
+        &queue,
+        "notes.unclaimedext",
         "a file with no language pack behind it must not be queued -- it would \
-         stay in the persistent dirty set forever"
-    );
-
-    let dirty = infigraph_core::dirty::pending_dirty(&root.join(".infigraph")).unwrap();
-    assert!(
-        dirty.is_empty(),
-        "nor may it be persisted as dirty, got: {dirty:?}"
+         stay in the persistent dirty set forever",
     );
 
     token.cancel();

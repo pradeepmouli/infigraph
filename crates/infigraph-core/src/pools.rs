@@ -79,7 +79,14 @@ pub fn max_threads() -> usize {
 /// passes its `SystemConfig` through here (lbug otherwise sizes the scheduler
 /// to every hardware thread).
 pub fn lbug_config(config: kuzu::SystemConfig) -> kuzu::SystemConfig {
-    config.max_num_threads(max_threads() as u64)
+    // The two behaviour settings are stated, not left to the engine: since
+    // 0.23 the binding passes the engine's default, which discards a WAL it
+    // cannot replay and allows concurrent write transactions. Recovery needs
+    // the first to be an error; the checkpoint gate assumes one writer.
+    config
+        .max_num_threads(max_threads() as u64)
+        .throw_on_wal_replay_failure(true)
+        .enable_multi_writes(false)
 }
 
 /// Builds rayon's global pool for this process: the budget above and the

@@ -22,6 +22,7 @@
 //!   `COPY`s, restore-transaction);
 //! * `COPY (...) TO` reads: the database says so (`is_read_only`), not the text.
 
+use super::rows::Rows;
 use super::store::GraphStore;
 use kuzu::{Connection, Error, PreparedStatement, QueryResult};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,7 +85,11 @@ impl<'a> GatedConnection<'a> {
         }
     }
 
-    pub fn query(&self, sql: &str) -> Result<QueryResult<'a>, Error> {
+    pub fn query(&self, sql: &str) -> Result<Rows<'a>, Error> {
+        self.statement(sql).map(Rows::from)
+    }
+
+    fn statement(&self, sql: &str) -> Result<QueryResult<'a>, Error> {
         match kind_of(sql) {
             Kind::Begin => {
                 let _s = self.store.gate().shared();
@@ -154,7 +159,7 @@ impl<'a> GatedConnection<'a> {
         // that already includes this transaction (a count raised after the guard was
         // dropped left a window for a fold to wait on this BEGIN's write transaction
         // while the COPY waited on the gate).
-        self.query("BEGIN TRANSACTION")?;
+        self.statement("BEGIN TRANSACTION")?;
         let copied = {
             let _s = self.store.gate().shared();
             self.conn.query(sql)

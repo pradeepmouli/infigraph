@@ -30,6 +30,7 @@ use crate::daemon::queue::IndexWorkQueue;
 use crate::daemon::task::Task;
 use crate::daemon_protocol::{WatchAction, WatchRole, WriteRequest, WriteResult};
 use crate::ops::{begin_index_op, IndexOpOutcome};
+use crate::project::{path_identity, PathIdentity};
 use crate::watch::{config, producer, CodeWatch, WatchEvent, WatchEventKind};
 use crate::CodeIndex;
 use std::collections::VecDeque;
@@ -666,46 +667,6 @@ pub trait DocsHandle: Send + Sync {
 /// without a docs handle: every in-process watcher, which serves no socket writes anyway.
 pub const NO_DOCS_INDEXER: &str =
     "this daemon does not index documents: it was not started by `infigraph daemon`";
-
-/// A path's identity: `(device, inode)` plus its birth time where the
-/// platform and filesystem report one. `None` if nothing is there or the
-/// platform has no such notion. Used for the watched root directory and for
-/// the read service's socket file (#187). Cheap (one `stat`/`statx`), so it can ride
-/// the coordinator's `COORDINATOR_TICK` cadence.
-///
-/// `(dev, ino)` alone is not enough. Linux recycles inode numbers eagerly --
-/// deleting a directory and creating another at the same path routinely lands
-/// on the same inode -- so the pair compares equal and a replaced root reads
-/// as unchanged, which is precisely the #136 case this exists to catch. macOS
-/// does not recycle as readily, which is why the gap survived until this tree
-/// was first built and tested on Linux.
-///
-/// Birth time is an *additional* discriminator, never a replacement:
-/// `Metadata::created()` is `statx(STATX_BTIME)` on Linux and is `Err` on
-/// filesystems that record no birth time, in which case the identity degrades
-/// to the previous `(dev, ino)` behaviour rather than failing open or closed.
-///
-/// Status-change time (`ctime`) is deliberately NOT used, despite also moving
-/// on recreation: it moves whenever a subdirectory is created inside the root
-/// too -- which the resurrection path itself does -- so it would report a
-/// live root as gone. A false "the root vanished" shutdown is worse than the
-/// missed detection this is fixing.
-type PathIdentity = (u64, u64, Option<std::time::SystemTime>);
-
-fn path_identity(dir: &Path) -> Option<PathIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(dir)
-            .ok()
-            .map(|m| (m.dev(), m.ino(), m.created().ok()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        None
-    }
-}
 
 /// Whether a path should be treated as gone: nothing exists there any more,
 /// or (unix) what is there is not what `original` identified. For the
@@ -3982,7 +3943,21 @@ fn swap_in_full_reindex(
     // was made fine by setting a torn WAL aside) the reopen gets one more
     // try, and only a genuinely unopenable image is quarantined.
     let mut swap_reopen = None;
-    if reopened.is_err() {
+    // A refusal because the graph is already held says nothing about the
+    // image, so it is never put to the corruption question below.
+    let refused_as_held = reopened
+        .as_ref()
+        .err()
+        .is_some_and(crate::graph::store::lock_contention_in_chain);
+    if refused_as_held {
+        swap_reopen = Some(SwapReopen::Undecided {
+            note: format!(
+                "the swapped-in graph at {} is still live and nothing was quarantined; \
+                 restart the daemon",
+                live_path.display()
+            ),
+        });
+    } else if reopened.is_err() {
         let outcome = recover_or_quarantine_swapped_in_graph(
             &infigraph_dir,
             LIVE_NAME,

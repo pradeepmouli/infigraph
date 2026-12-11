@@ -8,6 +8,7 @@
 //! one of them.
 
 use super::gated::GatedConnection;
+use super::rows::Rows;
 use anyhow::Result;
 
 /// Executes a read query and returns its rows as strings.
@@ -61,7 +62,7 @@ impl QueryExec for LocalExec<'_, '_> {
     fn query_rows(&self, cypher: &str) -> Result<Vec<Vec<String>>> {
         let result = match &self.conn {
             LocalConn::Graph(c) => c.query(cypher),
-            LocalConn::Docs(c) => c.query(cypher),
+            LocalConn::Docs(c) => c.query(cypher).map(Rows::from),
         }
         .map_err(|e| anyhow::anyhow!("query failed: {e}"))?;
         Ok(result

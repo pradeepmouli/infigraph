@@ -47,6 +47,7 @@ fn extract_watcher_id(output: &str) -> String {
 /// This is the core scenario that broke on Windows due to Kuzu mandatory file locking.
 #[test]
 fn test_graph_tools_with_active_watchers() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     let (_dir_a, path_a) = make_project(&[
@@ -218,6 +219,7 @@ def handle_request():
 /// exercised.
 #[test]
 fn test_graph_tools_with_group_watchers() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     let home_dir = tempfile::TempDir::new().expect("tmpdir for home");
@@ -341,6 +343,7 @@ def get_users():
 /// MCP auto_start_watch should skip if CLI watcher holds the lock.
 #[test]
 fn test_mcp_skips_when_cli_lock_held() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -373,6 +376,7 @@ fn test_mcp_skips_when_cli_lock_held() {
 /// MCP auto_start_watch should succeed when no CLI lock held.
 #[test]
 fn test_mcp_starts_when_no_cli_lock() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -404,6 +408,7 @@ fn test_mcp_starts_when_no_cli_lock() {
 /// a second worker process wouldn't share.
 #[test]
 fn test_second_watch_project_call_declines_when_already_watching() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -428,6 +433,7 @@ fn test_second_watch_project_call_declines_when_already_watching() {
 /// Search auto-starts a watcher when none is running (no stale warning).
 #[test]
 fn test_search_auto_starts_watcher_when_none_running() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -449,6 +455,7 @@ fn test_search_auto_starts_watcher_when_none_running() {
 /// Search output should NOT contain stale warning when MCP watcher running.
 #[test]
 fn test_no_stale_warning_with_mcp_watcher() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -467,6 +474,7 @@ fn test_no_stale_warning_with_mcp_watcher() {
 /// Search output should NOT contain stale warning when CLI lock held.
 #[test]
 fn test_no_stale_warning_with_cli_watcher() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -543,6 +551,7 @@ fn demote_live_graph_to_previous_and_seed_dead_holder_wal(project_path: &str) {
 
 #[test]
 fn get_code_snippet_degrades_to_the_previous_snapshot_and_banners_it() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -563,6 +572,7 @@ fn get_code_snippet_degrades_to_the_previous_snapshot_and_banners_it() {
 
 #[test]
 fn search_degrades_to_the_previous_snapshot_and_banners_it() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -587,6 +597,7 @@ fn search_degrades_to_the_previous_snapshot_and_banners_it() {
 // so no quarantine or recovery sentinel would ever get created.
 #[test]
 fn search_still_detects_a_crash_even_when_the_cache_is_warm() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();

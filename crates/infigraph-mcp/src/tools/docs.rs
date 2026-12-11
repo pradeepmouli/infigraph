@@ -94,6 +94,11 @@ fn auto_start_doc_watch_inner(path: &str, skip_disabled_check: bool) -> Option<S
         };
     }
 
+    // The daemon start above checks this itself; an in-process watcher must too.
+    if infigraph_core::daemon::lifecycle::is_ci_env() {
+        return None;
+    }
+
     let args = serde_json::json!({
         "path": path,
         "debounce_ms": 500

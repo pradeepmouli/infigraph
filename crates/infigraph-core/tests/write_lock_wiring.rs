@@ -209,13 +209,18 @@ fn test_mixed_read_write_concurrent() {
 #[test]
 fn test_open_initializes_schema_under_write_lock() {
     // Schema DDL is a write: open() must hold the write lock while running it.
-    // Regression shape: open a store, hold its write lock, then open a SECOND
-    // GraphStore on the same path from this process — it must not deadlock
-    // (bounded wait) and must surface Busy rather than running DDL unlocked.
+    // Regression shape: hold the graph's write lock, then open a GraphStore on
+    // it -- it must not deadlock (bounded wait) and must surface Busy rather
+    // than running DDL unlocked. The lock is taken without a first store,
+    // because lbug allows one read-write `Database` per file in a process.
     let dir = tempfile::TempDir::new().unwrap();
     let db_path = dir.path().join("locked_open.db");
-    let store = infigraph_core::graph::GraphStore::open(&db_path).unwrap();
-    let _held = store.write_lock().unwrap();
+    let _held = infigraph_core::lockfile::acquire(
+        &infigraph_core::graph::db_lock_path(&db_path),
+        "test",
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
     let started = std::time::Instant::now();
     let second = infigraph_core::graph::GraphStore::open_with_lock_timeout(
         &db_path,
@@ -232,4 +237,26 @@ fn test_open_initializes_schema_under_write_lock() {
             .is_some(),
         "expected Busy, got: {err}"
     );
+}
+
+/// The checkpoint gate and the write lock both assume one write transaction at
+/// a time. lbug 0.23 allows several unless it is told otherwise.
+#[test]
+fn a_second_write_transaction_is_refused() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = infigraph_core::graph::GraphStore::open(&dir.path().join("one_writer.db")).unwrap();
+    let first = store.connection().unwrap();
+    first.query("BEGIN TRANSACTION").unwrap();
+    first
+        .query("CREATE (:Folder {id: 'a', path: 'a', name: 'a'})")
+        .unwrap();
+
+    let second = store.connection().unwrap();
+    assert!(
+        second
+            .query("CREATE (:Folder {id: 'b', path: 'b', name: 'b'})")
+            .is_err(),
+        "a write beside an open write transaction must be refused"
+    );
+    first.query("ROLLBACK").unwrap();
 }

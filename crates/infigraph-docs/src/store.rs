@@ -34,6 +34,7 @@ use crate::extract::ExtractedDoc;
 // carry a quote-only copy, which silently dropped backslashes.
 use infigraph_core::daemon_protocol::DocAck;
 use infigraph_core::escape_str;
+use infigraph_core::graph::rows::Rows;
 
 /// Whether `table` exists in the catalog. `table` is a `Pipeline_<plugin_id>`
 /// name built from a validated plugin id. The one probe both the schema check
@@ -493,6 +494,7 @@ impl DocStore {
             .query(&format!(
                 "MATCH (p:PipelineCore) WHERE p.doc_id IN [{id_list}] RETURN p.id, p.plugin_id"
             ))
+            .map(Rows::from)
             .map_err(|e| anyhow::anyhow!("find pipelines of deleted documents: {e}"))?
             .map(|r| (r[0].to_string(), r[1].to_string()))
             .collect();
@@ -584,6 +586,7 @@ impl DocStore {
         if plugin_table_exists(&conn, &table)? {
             let rows = conn
                 .query(&format!("CALL table_info('{table}') RETURN *"))
+                .map(Rows::from)
                 .map_err(|e| anyhow::anyhow!("inspect {table}: {e}"))?;
             let mut existing: Vec<(String, String)> = rows
                 .map(|r| (r[1].to_string(), r[2].to_string().to_ascii_uppercase()))

@@ -544,6 +544,8 @@ def get_settings():
         },
     );
 
+    // The build opens each repo itself, and lbug allows one writer per file.
+    drop((ig_a, ig_b));
     build_combined_graph(&registry, "test-false-match").unwrap();
 
     let cross_inherits = combined_query(
@@ -681,6 +683,8 @@ class BaseHandler:
         },
     );
 
+    // The build opens each repo itself, and lbug allows one writer per file.
+    drop((ig_a, ig_b));
     build_combined_graph(&registry, "test-real-inherit").unwrap();
 
     // MyHandler in lib-a inherits BaseHandler in lib-a.
