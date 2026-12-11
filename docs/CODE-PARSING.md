@@ -276,8 +276,22 @@ them on a timer, so an edit reaches a running watcher within five
 minutes. A file a new pattern excludes leaves the index on its next full
 scan.
 
+`[ignore] vector` is different in kind: a matching file is parsed, stored
+in the graph and found by name and text like any other, but its symbols get
+no vector, so meaning-based search does not rank them. It is for generated
+code, which can be most of a repository's symbols and most of the memory its
+vectors take:
+
+```toml
+[ignore]
+vector = ["packages/*/src/types.ts", "**/generated/"]
+```
+
+Vectors a file already had are dropped by the next index run after it is
+listed. Clone detection's body vectors (`clone-bodies.bin`) are not affected.
+
 Project and user layers **union**, like `include`. The environment
-(`INFIGRAPH_IGNORE_CODE`, `INFIGRAPH_IGNORE_DOCS`, comma-separated, so a
+(`INFIGRAPH_IGNORE_CODE`, `INFIGRAPH_IGNORE_DOCS`, `INFIGRAPH_IGNORE_VECTOR`, comma-separated, so a
 pattern containing a comma can be written in TOML only) **adds** to both
 files' lists and never replaces them: an ignore only removes files, so a
 stray variable must not be able to re-admit what the project excluded.

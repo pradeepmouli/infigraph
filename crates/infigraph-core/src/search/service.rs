@@ -275,6 +275,12 @@ pub fn data_from_rows(
     let docs = build_docs_from_rows(&rows);
     let embedder = embed::best_embedder();
     let emb_path = root.join(".infigraph").join("embeddings.bin");
+    let ignored = crate::ignore_rules::VectorIgnore::load(root);
+    let unvectored: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter(|row| ignored.skips(row.get(3).map_or("", String::as_str)))
+        .map(|row| row[0].as_str())
+        .collect();
     let embeddings_map: HashMap<String, Vec<f32>> = if emb_path.exists() {
         // R3.3.3: warn (don't block or auto-rebuild) when embeddings.bin
         // was built from a graph generation older than the live one --
@@ -296,13 +302,12 @@ pub fn data_from_rows(
             .into_iter()
             .collect()
     } else {
-        docs.iter()
-            .map(|(id, text)| (id.clone(), embedder.embed(text).unwrap_or_default()))
-            .collect()
+        HashMap::new()
     };
 
     let symbol_embeddings: Vec<(String, Vec<f32>)> = docs
         .iter()
+        .filter(|(id, _)| !unvectored.contains(id.as_str()))
         .filter_map(|(id, text)| {
             embeddings_map
                 .get(id)
@@ -312,6 +317,7 @@ pub fn data_from_rows(
         })
         .collect();
 
+    drop(unvectored);
     Ok((rows, symbol_embeddings))
 }
 

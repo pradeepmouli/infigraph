@@ -1129,7 +1129,11 @@ fn update_embeddings_inner(
     // rather than ahead of what was embedded. 0 = this backend has none.
     let generation = backend.current_ast_generation().unwrap_or(0);
 
-    let rows = backend.raw_query("MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.language, s.parameters, s.return_type")?;
+    let mut rows = backend.raw_query("MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.language, s.parameters, s.return_type")?;
+    // `[ignore] vector`. Dropped here, so the prune below also removes the
+    // vectors a file had before it was listed.
+    let ignored = crate::ignore_rules::VectorIgnore::load(root);
+    rows.retain(|row| !ignored.skips(row.get(3).map_or("", String::as_str)));
 
     clock.lap("symbol scan");
     let emb_path = root.join(".infigraph").join("embeddings.bin");
@@ -1284,6 +1288,7 @@ fn update_embeddings_inner(
 #[cfg(feature = "postgres")]
 pub fn update_embeddings_remote(
     backend: &dyn crate::graph::GraphBackend,
+    root: &Path,
     pg: &crate::meta::PostgresMetaStore,
     changed_files: &[&str],
 ) -> Result<usize> {
@@ -1312,6 +1317,14 @@ pub fn update_embeddings_remote(
             file_list
         ))?
     };
+
+    // `[ignore] vector`, as the local update does. The orphan cleanup below
+    // asks the same question, so a newly listed file loses its vectors.
+    let ignored = crate::ignore_rules::VectorIgnore::load(root);
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| !ignored.skips(row.get(3).map_or("", String::as_str)))
+        .collect();
 
     if rows.is_empty() && existing_ids.is_empty() {
         return Ok(0);
@@ -1366,8 +1379,9 @@ pub fn update_embeddings_remote(
 
     // Clean up orphan embeddings — cheap ID-only query from Neo4j
     let valid_ids: std::collections::HashSet<String> = backend
-        .raw_query("MATCH (s:Symbol) RETURN s.id")?
+        .raw_query("MATCH (s:Symbol) RETURN s.id, s.file")?
         .into_iter()
+        .filter(|r| !ignored.skips(r.get(1).map_or("", String::as_str)))
         .filter_map(|r| r.into_iter().next())
         .collect();
     let orphans: Vec<String> = existing_ids

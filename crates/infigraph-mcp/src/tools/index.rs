@@ -257,7 +257,7 @@ pub fn tool_index_project(args: &Value) -> Result<String> {
         #[cfg(feature = "remote")]
         if infigraph_core::daemon::lifecycle::is_remote_backend() {
             if let Ok(pg) = infigraph_core::meta::PostgresMetaStore::connect_from_env_cached() {
-                match embed::update_embeddings_remote(backend, pg, &changed) {
+                match embed::update_embeddings_remote(backend, &root, pg, &changed) {
                     Ok(n) => out.push_str(&format!("Saved {} embeddings to pgvector\n", n)),
                     Err(e) => {
                         out.push_str(&format!("warning: remote embedding update failed: {e}\n"))

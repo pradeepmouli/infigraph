@@ -66,7 +66,11 @@ pub(crate) fn cmd_search(root: &Path, query: &str, limit: usize, alpha: f32) -> 
         embed::load_embeddings_cached(&emb_path)?
     } else {
         eprintln!("hint: run 'infigraph index' to cache embeddings for faster search");
+        let ignored = infigraph_core::ignore_rules::VectorIgnore::load(root);
         docs.iter()
+            .zip(&rows)
+            .filter(|(_, row)| !ignored.skips(&row[3]))
+            .map(|(doc, _)| doc)
             .map(|(id, text)| (id.clone(), embedder.embed(text).unwrap_or_default()))
             .collect()
     };
