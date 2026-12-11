@@ -1,8 +1,8 @@
-//! The graph engine's version is written in two places that must agree: the `lbug` entry of
-//! `[workspace.dependencies]` (what cargo resolves) and `[env] LBUG_VERSION` in
-//! `.cargo/config.toml` (what lbug's build script downloads as its prebuilt library; unset,
-//! it takes the release it calls "latest" and caches that under the key `latest`). A crate
-//! that states its own `lbug` version would be a third place.
+//! The graph engine's release is chosen in two places that must agree: the `lbug` entry that
+//! `Cargo.lock` resolves (the Rust bindings) and `[env] LBUG_VERSION` in `.cargo/config.toml`
+//! (what lbug's build script downloads as its prebuilt library; unset, it takes whatever
+//! release is newest on the day of the build). A crate that states its own `lbug` version
+//! would be a third place.
 
 use std::path::{Path, PathBuf};
 
@@ -16,18 +16,21 @@ fn read_toml(path: &Path) -> toml::Value {
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-fn pinned_in_workspace() -> String {
-    let manifest = read_toml(&workspace_root().join("Cargo.toml"));
-    let dep = &manifest["workspace"]["dependencies"]["kuzu"];
-    assert_eq!(
-        dep["package"].as_str(),
-        Some("lbug"),
-        "kuzu must be the lbug package"
-    );
-    let req = dep["version"].as_str().expect("kuzu needs a version");
-    req.strip_prefix("= ")
-        .unwrap_or_else(|| panic!("lbug must be pinned exactly (`= x.y.z`), got {req:?}"))
-        .to_owned()
+fn locked_lbug_version() -> String {
+    let lock = read_toml(&workspace_root().join("Cargo.lock"));
+    let mut versions = lock["package"]
+        .as_array()
+        .expect("Cargo.lock has packages")
+        .iter()
+        .filter(|p| p["name"].as_str() == Some("lbug"))
+        .map(|p| {
+            p["version"]
+                .as_str()
+                .expect("a locked package has a version")
+        });
+    let version = versions.next().expect("Cargo.lock resolves lbug");
+    assert_eq!(versions.next(), None, "Cargo.lock resolves lbug twice");
+    version.to_owned()
 }
 
 #[test]
@@ -38,8 +41,8 @@ fn the_build_script_is_told_the_version_cargo_resolves() {
         .expect("[env] LBUG_VERSION must be set in .cargo/config.toml");
     assert_eq!(
         env,
-        pinned_in_workspace(),
-        "[env] LBUG_VERSION and the lbug entry of [workspace.dependencies] must name one release"
+        locked_lbug_version(),
+        "[env] LBUG_VERSION and the lbug entry of Cargo.lock must name one release"
     );
 }
 

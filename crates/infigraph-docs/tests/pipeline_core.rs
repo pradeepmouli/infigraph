@@ -1,3 +1,4 @@
+use infigraph_core::graph::rows::Rows;
 use infigraph_docs::store::{DocStore, PipelineCoreRecord};
 
 fn test_store() -> (tempfile::TempDir, DocStore) {
@@ -317,7 +318,7 @@ fn test_link_pipeline_core_to_doc() {
     // Verify edge exists
     let mut result = conn.query(
         "MATCH (p:PipelineCore)-[:DEFINED_IN]->(d:Document) WHERE p.id = 'pipeline::w2' RETURN d.id"
-    ).unwrap();
+    ).map(Rows::from).unwrap();
     let row = result.next().expect("expected DEFINED_IN edge");
     assert_eq!(row[0].to_string(), "doc::w2");
 }
@@ -491,6 +492,7 @@ fn test_typed_plugin_columns_round_trip() {
     let conn = store.connection().unwrap();
     let mut rows = conn
         .query("MATCH (p:Pipeline_typed) RETURN p.s, p.n, p.b, p.d, p.l")
+        .map(Rows::from)
         .unwrap();
     let row = rows.next().expect("the typed row was not written");
     let shown: Vec<String> = row.iter().map(|v| v.to_string()).collect();
@@ -542,6 +544,7 @@ fn test_linking_a_pipeline_to_its_document_twice_keeps_one_edge() {
         .connection()
         .unwrap()
         .query("MATCH (:PipelineCore)-[r:DEFINED_IN]->(:Document) RETURN count(r)")
+        .map(Rows::from)
         .unwrap()
         .map(|r| r[0].to_string())
         .collect();

@@ -129,7 +129,7 @@ pub fn build_hash() -> &'static str {
 // apart, because it retries the transient one.
 use graph::store::{
     is_lock_contention_error, is_storage_version_mismatch_error, is_transient_open_error,
-    lock_contention_context, storage_version_mismatch_context,
+    open_contention_context, storage_version_mismatch_context,
 };
 
 /// Open a Kùzu database -- the graph, or `infigraph-docs`'s `docs.kuzu` --
@@ -504,7 +504,8 @@ impl CodeIndex {
                     // Another live process (e.g. a running `infigraph watch`) holds
                     // this database open -- not corruption. Wiping here would destroy
                     // a perfectly good graph out from under that process.
-                    Err(first_err).with_context(|| lock_contention_context(&self.db_path))
+                    let context = open_contention_context(&first_err, &self.db_path);
+                    Err(first_err).context(context)
                 }
                 Err(first_err) if is_storage_version_mismatch_error(&first_err) => {
                     // Written by an infigraph on a different lbug version:
@@ -546,8 +547,8 @@ impl CodeIndex {
                                 // Now unambiguously another live process holding the
                                 // db open, not a transient checkpoint race -- stop
                                 // retrying and report it as such.
-                                return Err(e)
-                                    .with_context(|| lock_contention_context(&self.db_path));
+                                let context = open_contention_context(&e, &self.db_path);
+                                return Err(e).context(context);
                             }
                             Err(e) if is_storage_version_mismatch_error(&e) => {
                                 // Same refusal as above: a version mismatch
@@ -1479,14 +1480,21 @@ mod tests {
     /// corruption by the wipe-on-open recovery.
     #[test]
     fn checkpoint_in_progress_is_transient_not_corruption() {
-        let err = anyhow::anyhow!(
-            "failed to open kuzu db (read-only): Runtime exception: Cannot open database in \
-             read-only mode while checkpoint is in progress. Please retry later."
-        );
-        assert!(graph::store::is_checkpoint_in_progress_error(&err));
-        assert!(is_transient_open_error(&err));
-        assert!(graph::open_failure_is_not_corruption(&err));
-        assert!(!is_lock_contention_error(&err));
+        // lbug 0.23's wording, then the one before it.
+        for state in [
+            "checkpoint recovery is pending. If another process is checkpointing, retry after \
+             it finishes",
+            "checkpoint is in progress. Please retry later.",
+        ] {
+            let err = anyhow::anyhow!(
+                "failed to open kuzu db (read-only): Runtime exception: Cannot open database in \
+                 read-only mode while {state}"
+            );
+            assert!(graph::store::is_checkpoint_in_progress_error(&err), "{err}");
+            assert!(is_transient_open_error(&err));
+            assert!(graph::open_failure_is_not_corruption(&err));
+            assert!(!is_lock_contention_error(&err));
+        }
     }
 
     /// Every file under `dir`, by name, with its bytes: what must not change.
@@ -1919,6 +1927,37 @@ mod tests {
         );
     }
 
+    /// lbug refuses a second read-write `Database` on a file this process
+    /// already has open. That says nothing about the file, so `init` must not
+    /// answer it with a wipe.
+    #[test]
+    fn init_refuses_a_graph_this_process_already_holds_instead_of_wiping_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let db_path = root.join(".infigraph").join(crate::graph::names::STEM);
+        let holder = GraphStore::open(&db_path).unwrap();
+
+        let mut ig = CodeIndex::open(root, LanguageRegistry::new()).unwrap();
+        let err = ig.init().expect_err("a held graph must be refused");
+
+        assert!(graph::store::lock_contention_in_chain(&err), "got: {err:#}");
+        assert!(
+            format!("{err:#}").contains("this process"),
+            "must not blame another process: {err:#}"
+        );
+        let set_aside = std::fs::read_dir(root.join(".infigraph"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(crate::graph::names::CORRUPT_PREFIX)
+            })
+            .count();
+        assert_eq!(set_aside, 0, "the held graph was quarantined");
+        drop(holder);
+    }
+
     #[test]
     fn init_quarantines_instead_of_deleting_on_persistent_corruption() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1964,6 +2003,7 @@ mod tests {
             quarantined_content, b"not a valid kuzu database file at all",
             "the quarantined file must preserve the exact corrupt content, not be re-created empty"
         );
+        drop(ig); // lbug allows one writer per file in a process
         assert!(
             !db_path.exists() || GraphStore::open(&db_path).is_ok(),
             "the live db_path must either be gone or be the freshly rebuilt, openable database \

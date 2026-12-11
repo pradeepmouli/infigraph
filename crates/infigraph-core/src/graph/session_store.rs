@@ -1,3 +1,4 @@
+use super::rows::Rows;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -496,7 +497,7 @@ impl SessionStore {
             Err(_) => return Vec::new(),
         };
         let mut collected = Vec::new();
-        for row in result {
+        for row in Rows::from(result) {
             // #181: unlike the `QueryExec`-backed reads, this queries the
             // connection directly, so `row.get(i)` is a `kuzu::Value` rather
             // than a `String`. `raw_string` takes the stored string as-is;

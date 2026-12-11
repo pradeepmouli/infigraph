@@ -4,6 +4,7 @@
 
 #![cfg(unix)]
 
+use infigraph_core::graph::rows::Rows;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -157,7 +158,7 @@ fn defined_in(store: &DocStore, core_id: &str) -> Vec<String> {
         .unwrap()
         .query(&format!(
             "MATCH (p:PipelineCore)-[:DEFINED_IN]->(d:Document) WHERE p.id = '{core_id}' RETURN d.id"
-        ))
+        )).map(Rows::from)
         .unwrap()
         .map(|r| r[0].to_string())
         .collect()

@@ -1,3 +1,4 @@
+use super::rows::Rows;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -637,12 +638,11 @@ fn read_stored_schema_version(db: &Database) -> i64 {
     let Ok(conn) = Connection::new(db) else {
         return 0;
     };
-    let Ok(mut result) =
-        conn.query("MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version")
+    let Ok(result) = conn.query("MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version")
     else {
         return 0;
     };
-    result
+    Rows::from(result)
         .next()
         .and_then(|row| row.first().and_then(|v| v.to_string().parse::<i64>().ok()))
         .unwrap_or(0)
@@ -684,17 +684,25 @@ fn refuse_newer_schema(db: &Database, db_path: &Path) -> Result<()> {
 /// second `infigraph` process opening a graph while a watcher already had
 /// it open would trigger `wipe_graph`, destroying the watcher's live data.
 pub fn is_lock_contention_error(err: &anyhow::Error) -> bool {
-    err.to_string().contains(LOCK_CONTENTION_MESSAGE)
+    says_the_graph_is_held(&err.to_string())
+}
+
+fn says_the_graph_is_held(text: &str) -> bool {
+    text.contains(LOCK_CONTENTION_MESSAGE) || text.contains(ALREADY_OPEN_HERE_MESSAGE)
 }
 
 /// The kuzu text of a lock-contention failure, the one copy of it.
 pub const LOCK_CONTENTION_MESSAGE: &str = "Could not set lock on file";
 
+/// lbug's refusal of a second read-write `Database` on a file this process
+/// already has open: the same contention, with this process as the holder.
+const ALREADY_OPEN_HERE_MESSAGE: &str = "it is already open in this process";
+
 /// `is_lock_contention_error` over the whole chain. `CodeIndex::init` wraps
 /// the lock error in context, which `to_string()` does not show, so the
 /// daemon's open path asks this one.
 pub fn lock_contention_in_chain(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains(LOCK_CONTENTION_MESSAGE)
+    says_the_graph_is_held(&format!("{err:#}"))
 }
 
 /// A `Database::new` open failure (`"failed to open kuzu db"` /
@@ -759,7 +767,9 @@ pub fn open_failure_is_not_a_fault(err: &anyhow::Error) -> bool {
 /// post-write read-only open in `infigraph index` failed on it, including
 /// the registration step.
 pub fn is_checkpoint_in_progress_error(err: &anyhow::Error) -> bool {
-    err.to_string().contains("checkpoint is in progress")
+    let text = err.to_string();
+    // lbug 0.23 says "recovery is pending" where 0.20 said "is in progress".
+    text.contains("checkpoint recovery is pending") || text.contains("checkpoint is in progress")
 }
 
 /// The one list of open failures worth retrying in place: another process
@@ -784,6 +794,18 @@ pub fn lock_contention_context(db_path: &Path) -> String {
     )
 }
 
+/// Context line for an open refused by contention, saying whose handle it is.
+pub fn open_contention_context(err: &anyhow::Error, db_path: &Path) -> String {
+    if err.to_string().contains(ALREADY_OPEN_HERE_MESSAGE) {
+        format!(
+            "{} is already open in this process -- not corrupted, so it was left untouched",
+            db_path.display()
+        )
+    } else {
+        lock_contention_context(db_path)
+    }
+}
+
 /// Context line for a storage-version refusal. lbug's own message (kept as
 /// the cause) already names both versions; this adds which build is
 /// speaking, that nothing was touched, and the two ways out.
@@ -803,7 +825,7 @@ pub fn storage_version_mismatch_context(db_path: &Path) -> String {
 /// alone in the same words `CodeIndex::init` uses.
 pub fn non_corruption_open_context(err: &anyhow::Error, db_path: &Path) -> String {
     if is_lock_contention_error(err) {
-        lock_contention_context(db_path)
+        open_contention_context(err, db_path)
     } else if is_checkpoint_in_progress_error(err) {
         format!(
             "{} is being checkpointed by a live writer -- not corrupted, so it was left \
@@ -2849,6 +2871,7 @@ mod tests {
     #[test]
     #[ignore = "research probe for #183: prints engine capabilities, asserts only the controls"]
     fn does_the_engine_accept_a_compaction_statement() {
+        use crate::graph::rows::Rows;
         let dir = tempfile::tempdir().unwrap();
         let graph = dir.path().join(crate::graph::names::STEM);
         let db = Database::new(&graph, SystemConfig::default()).unwrap();
@@ -2904,9 +2927,9 @@ mod tests {
         ] {
             match conn.query(candidate) {
                 Ok(res) => {
-                    // `QueryResult` *is* an Iterator (see `LocalExec::query_rows`
+                    // The result *is* an Iterator (see `LocalExec::query_rows`
                     // and `existing_ids`), so it is consumed directly.
-                    let rows: Vec<String> = res
+                    let rows: Vec<String> = Rows::from(res)
                         .map(|row| {
                             row.iter()
                                 .map(|v| v.to_string())

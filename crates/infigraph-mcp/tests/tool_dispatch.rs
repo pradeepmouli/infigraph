@@ -464,6 +464,10 @@ fn test_graph_tools() {
         !dot_tg.join(infigraph_core::graph::names::STEM).exists(),
         ".infigraph/graph should be removed"
     );
+
+    // A watcher still running when the project is removed at exit would drop
+    // its lbug `Database` during process teardown, which aborts.
+    support::stop_all_watchers();
 }
 
 #[test]

@@ -76,8 +76,9 @@ pub struct KuzuBackend {
 
 impl KuzuBackend {
     pub fn open(path: &Path) -> Result<Self> {
-        let store = GraphStore::open(path)?;
-        Ok(Self::from_store(store))
+        Ok(Self {
+            store: super::shared::open_writer(path)?,
+        })
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {

@@ -169,24 +169,68 @@ fn test_contracts_none_without_proto() {
 const PROTO_USER_SVC: &str =
     "syntax = \"proto3\";\nservice UserService {\n  rpc GetUser (Req) returns (User);\n}\n";
 
-/// Run a producer(.proto) + consumer(source) group and return the gRPC deps.
-fn grpc_deps_for(consumer_file: &str, consumer_src: &str) -> Vec<multi::CrossServiceDep> {
+/// An indexed and contract-synced producer(.proto) + consumer(source) group.
+struct GrpcGroup {
+    _producer: tempfile::TempDir,
+    consumer: tempfile::TempDir,
+    registry: Registry,
+    name: String,
+}
+
+fn grpc_group(consumer_file: &str, consumer_src: &str) -> GrpcGroup {
     let producer = make_repo(&[("user.proto", PROTO_USER_SVC)]);
     let consumer = make_repo(&[(consumer_file, consumer_src)]);
-    let group = format!("grpc-client-{}", consumer_file.replace(['.', '/'], "-"));
+    let name = format!("grpc-client-{}", consumer_file.replace(['.', '/'], "-"));
     let mut registry = two_repo_group(
         ("user-service", producer.path()),
         ("api-gateway", consumer.path()),
-        &group,
+        &name,
     );
-    multi::index_group(&mut registry, &group, true, bundled_registry).expect("index_group");
-    multi::sync_group_contracts(&mut registry, &group, bundled_registry)
+    multi::index_group(&mut registry, &name, true, bundled_registry).expect("index_group");
+    multi::sync_group_contracts(&mut registry, &name, bundled_registry)
         .expect("sync_group_contracts");
-    multi::detect_cross_service_deps(&registry, &group, bundled_registry)
-        .expect("detect_cross_service_deps")
-        .into_iter()
-        .filter(|d| d.target_method == "GRPC")
-        .collect()
+    GrpcGroup {
+        _producer: producer,
+        consumer,
+        registry,
+        name,
+    }
+}
+
+impl GrpcGroup {
+    fn grpc_deps(&self) -> Vec<multi::CrossServiceDep> {
+        multi::detect_cross_service_deps(&self.registry, &self.name, bundled_registry)
+            .expect("detect_cross_service_deps")
+            .into_iter()
+            .filter(|d| d.target_method == "GRPC")
+            .collect()
+    }
+}
+
+/// Run a producer(.proto) + consumer(source) group and return the gRPC deps.
+fn grpc_deps_for(consumer_file: &str, consumer_src: &str) -> Vec<multi::CrossServiceDep> {
+    grpc_group(consumer_file, consumer_src).grpc_deps()
+}
+
+/// A watcher in this process can hold a member's graph read-write. The scan
+/// only reads it, so that must not drop the member's dependencies: it used
+/// to ask for a second writer, be refused, and skip the repo silently.
+#[test]
+fn test_deps_found_while_a_member_graph_is_held() {
+    let group = grpc_group(
+        "held.py",
+        "from user_service_pb2_grpc import UserServiceStub\n\ndef call(chan):\n    return UserServiceStub(chan)\n",
+    );
+    let mut held =
+        infigraph_core::CodeIndex::open(group.consumer.path(), bundled_registry().unwrap())
+            .unwrap();
+    held.init().unwrap();
+
+    let deps = group.grpc_deps();
+    assert!(
+        deps.iter().any(|d| d.caller_service == "api-gateway"),
+        "a held graph dropped its repo from the scan: {deps:?}"
+    );
 }
 
 #[test]

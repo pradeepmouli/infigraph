@@ -455,6 +455,7 @@ pub fn combined_doc_query(group_name: &str, cypher: &str) -> Result<Vec<Vec<Stri
         let conn = store.connection()?;
         let result = conn
             .query(cypher)
+            .map(infigraph_core::graph::rows::Rows::from)
             .map_err(|error| anyhow::anyhow!("combined document query failed: {error}"))?;
         Ok(result
             .map(|row| row.iter().map(ToString::to_string).collect())
