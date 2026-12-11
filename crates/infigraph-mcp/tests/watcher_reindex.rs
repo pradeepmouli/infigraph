@@ -75,6 +75,7 @@ fn poll_until<F: Fn() -> bool>(check: F, timeout: Duration, desc: &str) -> bool 
 /// Modify an existing file in an existing directory — watcher should detect and reindex.
 #[test]
 fn test_code_watcher_reindexes_modified_file() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -137,6 +138,7 @@ fn test_code_watcher_reindexes_modified_file() {
 /// Create a new file in an existing directory — watcher should detect and reindex.
 #[test]
 fn test_code_watcher_reindexes_new_file_existing_dir() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -182,6 +184,7 @@ fn test_code_watcher_reindexes_new_file_existing_dir() {
 /// This is the branch-switch scenario where new dirs appear.
 #[test]
 fn test_code_watcher_reindexes_new_file_new_dir() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -231,6 +234,7 @@ fn test_code_watcher_reindexes_new_file_new_dir() {
 /// Doc watcher should detect new .md files and reindex them.
 #[test]
 fn test_doc_watcher_reindexes_new_doc() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -290,6 +294,7 @@ fn test_doc_watcher_reindexes_new_doc() {
 /// Doc watcher without concurrent readers — isolates whether WAL error is from concurrency.
 #[test]
 fn test_doc_watcher_reindexes_no_concurrent_read() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -360,6 +365,7 @@ fn test_doc_watcher_reindexes_no_concurrent_read() {
 /// Simulate branch switch: modify existing files, add new files in existing dirs.
 #[test]
 fn test_code_watcher_branch_switch_existing_dirs() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -424,6 +430,7 @@ fn test_code_watcher_branch_switch_existing_dirs() {
 /// Simulate branch switch with NEW directories (new module added on branch B).
 #[test]
 fn test_code_watcher_branch_switch_new_dirs() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -497,6 +504,7 @@ fn test_code_watcher_branch_switch_new_dirs() {
 /// Doc watcher should detect new docs in a NEW subdirectory (recursive mode).
 #[test]
 fn test_doc_watcher_reindexes_new_doc_new_dir() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -551,6 +559,7 @@ fn test_doc_watcher_reindexes_new_doc_new_dir() {
 /// Code watcher should handle directory removal gracefully (no crash/hang).
 #[test]
 fn test_code_watcher_handles_dir_removal() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -637,6 +646,7 @@ fn test_code_watcher_handles_dir_removal() {
 /// Validates that the filter_registry.for_file() check covers ANTLR plug-n-play grammars.
 #[test]
 fn test_code_watcher_grammar_plugin_extensions() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -786,6 +796,7 @@ fn auto_resolve_edit_reindexed() -> (support::TestProject, String, bool) {
 
 #[test]
 fn test_code_watcher_cross_file_auto_resolve() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -807,6 +818,7 @@ fn test_code_watcher_cross_file_auto_resolve() {
 /// `DictionaryColumn::scan`). So: across a watcher reindex, never two at once.
 #[test]
 fn auto_resolve_watcher_holds_one_read_write_database() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -833,6 +845,7 @@ fn auto_resolve_watcher_holds_one_read_write_database() {
 #[test]
 #[ignore = "blocked by pre-existing issue #53 (embeddings-cache race, unrelated to this test's actual purpose); remove once fixed"]
 fn test_code_watcher_ignores_excluded_dirs() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -935,6 +948,7 @@ fn test_code_watcher_ignores_excluded_dirs() {
 /// Sentinel file stop: writing .infigraph/watch.stop should stop the watcher.
 #[test]
 fn test_code_watcher_sentinel_stop() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1001,6 +1015,7 @@ fn test_code_watcher_sentinel_stop() {
 /// no longer appear in search results.
 #[test]
 fn test_doc_watcher_prunes_stale_docs() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1076,6 +1091,7 @@ fn test_doc_watcher_prunes_stale_docs() {
 /// auto_start_watch should not create duplicate watchers when called multiple times.
 #[test]
 fn test_auto_start_watch_no_duplicates() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -1128,6 +1144,7 @@ fn test_auto_start_watch_no_duplicates() {
 /// auto_start_doc_watch should not create duplicate doc watchers.
 #[test]
 fn test_auto_start_doc_watch_no_duplicates() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -1179,6 +1196,7 @@ fn test_auto_start_doc_watch_no_duplicates() {
 /// fallback path started the doc watcher without ever indexing docs first.
 #[test]
 fn test_doc_watch_noop_before_doc_index_then_starts_after() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();
@@ -1224,6 +1242,7 @@ fn test_doc_watch_noop_before_doc_index_then_starts_after() {
 /// is_watching returns false after watchers are stopped.
 #[test]
 fn test_is_watching_lifecycle() {
+    support::allow_auto_watch();
     let _guard = WATCHER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = WatcherCleanup;
     stop_all_watchers();

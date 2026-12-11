@@ -52,6 +52,18 @@ pub fn disable_background_watchers() {
     disable_scip_enrichment();
 }
 
+/// The opposite of [`disable_background_watchers`], for binaries whose
+/// subject is an automatic watcher: clear everything that suppresses one
+/// (CI sets some of these on every runner). Idempotent.
+pub fn allow_auto_watch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for var in infigraph_core::daemon::lifecycle::CI_ENV_VARS {
+            std::env::remove_var(var);
+        }
+    });
+}
+
 /// Opt this whole test process out of implicit SCIP enrichment, inherited by
 /// every `infigraph index` child it spawns. Without it each fixture project
 /// with a language that has an indexer leaves a detached `scip-enrich` child

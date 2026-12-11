@@ -11,6 +11,7 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 /// defaults to unchanged behavior".
 #[test]
 fn daemon_mode_off_by_default_uses_in_process_thread() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
     let tmp = tempfile::tempdir().unwrap();
@@ -45,6 +46,7 @@ fn daemon_mode_off_by_default_uses_in_process_thread() {
 /// is cleaned up before returning so it doesn't leak into other tests.
 #[test]
 fn daemon_mode_on_does_not_populate_in_process_watchers_map() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_BACKEND", "daemon");
     let tmp = tempfile::tempdir().unwrap();
@@ -85,6 +87,7 @@ fn daemon_mode_on_does_not_populate_in_process_watchers_map() {
 /// holding `.infigraph/index.lock` indefinitely.
 #[test]
 fn tool_watch_project_respects_daemon_mode_toggle() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_BACKEND", "daemon");
     let tmp = tempfile::tempdir().unwrap();
@@ -120,6 +123,7 @@ fn tool_watch_project_respects_daemon_mode_toggle() {
 /// tool-call path, not just the opportunistic auto-start ones.
 #[test]
 fn tool_watch_project_respects_watch_enabled_policy() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_BACKEND", "daemon");
     std::env::set_var("INFIGRAPH_WATCH_ENABLED", "0");
@@ -160,6 +164,7 @@ fn tool_watch_project_respects_watch_enabled_policy() {
 /// task-14-review carry-forward finding closed it -- this pins that fix.
 #[test]
 fn tool_watch_project_non_daemon_branch_respects_watch_enabled_policy() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
     std::env::set_var("INFIGRAPH_WATCH_ENABLED", "0");
@@ -188,6 +193,7 @@ fn tool_watch_project_non_daemon_branch_respects_watch_enabled_policy() {
 /// for the doc-watch explicit tool call.
 #[test]
 fn tool_watch_docs_non_daemon_branch_respects_watch_docs_enabled_policy() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
     std::env::set_var("INFIGRAPH_WATCH_DOCS_ENABLED", "0");
@@ -224,6 +230,7 @@ fn tool_watch_docs_non_daemon_branch_respects_watch_docs_enabled_policy() {
 /// spawn (skips otherwise, matching this file's other daemon-spawn tests).
 #[test]
 fn doc_watch_daemon_spawn_not_blocked_by_disabled_code_watch_policy() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let Ok(_cli) = infigraph_core::daemon::lifecycle::resolve_cli_binary_sibling_of(
@@ -265,6 +272,7 @@ fn doc_watch_daemon_spawn_not_blocked_by_disabled_code_watch_policy() {
 
 #[test]
 fn stop_watch_by_path_reports_no_watcher_when_none_running() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -275,6 +283,7 @@ fn stop_watch_by_path_reports_no_watcher_when_none_running() {
 
 #[test]
 fn get_watch_status_by_path_reports_no_watcher_when_none_running() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -287,6 +296,7 @@ fn get_watch_status_by_path_reports_no_watcher_when_none_running() {
 /// macOS a tempdir's `/var/...` canonicalises to `/private/var/...`).
 #[test]
 fn get_watch_status_by_path_echoes_the_callers_path() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join(".infigraph")).unwrap();
     let given = tmp.path().to_string_lossy().to_string();
@@ -297,6 +307,7 @@ fn get_watch_status_by_path_echoes_the_callers_path() {
 
 #[test]
 fn get_watch_status_by_path_reports_holder_identity_when_lock_held() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -353,6 +364,7 @@ fn write_watch_lock_payload(root: &std::path::Path, pid: u32, role: &str) {
 #[cfg(unix)]
 #[test]
 fn listing_all_watchers_includes_other_processes_and_flags_dead_ones() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     let live = tmp.path().join("live");
     let dead = tmp.path().join("dead");
@@ -394,6 +406,7 @@ fn listing_all_watchers_includes_other_processes_and_flags_dead_ones() {
 /// and would report "Watcher active ... Held by PID 999999".
 #[test]
 fn get_watch_status_by_path_ignores_stale_payload_without_live_flock() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let lock_path = root.join(".infigraph").join("watch.lock");
@@ -417,6 +430,7 @@ fn get_watch_status_by_path_ignores_stale_payload_without_live_flock() {
 /// the sentinel.
 #[test]
 fn stop_watch_by_path_ignores_stale_payload_without_live_flock() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let lock_path = root.join(".infigraph").join("watch.lock");
@@ -439,6 +453,7 @@ fn stop_watch_by_path_ignores_stale_payload_without_live_flock() {
 /// its current unconditional in-process-thread behavior.
 #[test]
 fn auto_start_doc_watch_respects_daemon_mode_toggle() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_BACKEND", "daemon");
     let tmp = tempfile::tempdir().unwrap();
@@ -476,6 +491,7 @@ fn auto_start_doc_watch_respects_daemon_mode_toggle() {
 /// opportunistic auto-start path.
 #[test]
 fn auto_start_doc_watch_respects_watch_docs_enabled_policy() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_WATCH_DOCS_ENABLED", "0");
     let tmp = tempfile::tempdir().unwrap();
@@ -505,6 +521,7 @@ fn auto_start_doc_watch_respects_watch_docs_enabled_policy() {
 /// toggle -- mirrors `tool_watch_project_respects_daemon_mode_toggle` above.
 #[test]
 fn tool_watch_docs_respects_daemon_mode_toggle() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_BACKEND", "daemon");
     let tmp = tempfile::tempdir().unwrap();
@@ -539,6 +556,7 @@ fn tool_watch_docs_respects_daemon_mode_toggle() {
 /// rather than ever touching the in-process WATCHERS map.
 #[test]
 fn tool_disable_watch_respects_daemon_mode_toggle() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_BACKEND", "daemon");
     let tmp = tempfile::tempdir().unwrap();
@@ -567,6 +585,7 @@ fn tool_disable_watch_respects_daemon_mode_toggle() {
 /// running (mirrors `tool_watch_project`'s existing no-op-friendly shape).
 #[test]
 fn tool_enable_watch_in_process_mode_writes_config_and_does_not_error() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
     let tmp = tempfile::tempdir().unwrap();
@@ -597,6 +616,7 @@ fn tool_enable_watch_in_process_mode_writes_config_and_does_not_error() {
 /// WatchControl request bridge (or report cleanly if no daemon is running).
 #[test]
 fn tool_disable_watch_docs_respects_daemon_mode_toggle() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("INFIGRAPH_BACKEND", "daemon");
     let tmp = tempfile::tempdir().unwrap();
@@ -624,6 +644,7 @@ fn tool_disable_watch_docs_respects_daemon_mode_toggle() {
 /// running (mirrors `tool_enable_watch_in_process_mode_writes_config_and_does_not_error`).
 #[test]
 fn tool_enable_watch_docs_in_process_mode_writes_config_and_does_not_error() {
+    support::allow_auto_watch();
     let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
     let tmp = tempfile::tempdir().unwrap();
@@ -655,6 +676,7 @@ fn tool_enable_watch_docs_in_process_mode_writes_config_and_does_not_error() {
 
 #[test]
 fn stop_watch_docs_by_path_reports_no_watcher_when_lock_free() {
+    support::allow_auto_watch();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
