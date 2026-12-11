@@ -45,6 +45,7 @@ crate::settings! {
     ignore {
         code: PathList = PathList(Vec::new()),
         docs: PathList = PathList(Vec::new()),
+        vector: PathList = PathList(Vec::new()),
     }
 }
 
@@ -373,34 +374,15 @@ struct DomainRules {
 
 impl DomainRules {
     fn for_walk(root: &Path, project_root: &Path, domain: Domain) -> Self {
-        let mut builder = GitignoreBuilder::new(project_root);
-        for (pattern, _) in configured_domain_patterns(project_root, domain) {
-            let leaves_the_project = Path::new(&pattern)
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir));
-            if leaves_the_project {
-                warn_once(
-                    format!("ignore {pattern}"),
-                    format!(
-                        "warning: [ignore] pattern {pattern:?} has a `..` component and can \
-                         never match inside the project; ignoring it"
-                    ),
-                );
-                continue;
-            }
-            if let Err(e) = builder.add_line(None, &pattern) {
-                warn_once(
-                    format!("ignore {pattern}"),
-                    format!("warning: [ignore] pattern {pattern:?} is not valid: {e}; ignoring it"),
-                );
-            }
-        }
         let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let project_canonical = project_root
             .canonicalize()
             .unwrap_or_else(|_| project_root.to_path_buf());
         DomainRules {
-            rules: builder.build().unwrap_or_else(|_| Gitignore::empty()),
+            rules: compile_ignores(
+                project_root,
+                configured_domain_patterns(project_root, domain),
+            ),
             walk_root: root.to_path_buf(),
             prefix: canonical
                 .strip_prefix(&project_canonical)
@@ -453,6 +435,60 @@ fn configured_domain_patterns(project_root: &Path, domain: Domain) -> Vec<(Strin
             Domain::Docs => Ignore::layers_docs(&[item]),
         })
     })
+}
+
+/// `[ignore]` patterns as one matcher anchored at the project root.
+fn compile_ignores(project_root: &Path, patterns: Vec<(String, Trust)>) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(project_root);
+    for (pattern, _) in patterns {
+        let leaves_the_project = Path::new(&pattern)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if leaves_the_project {
+            warn_once(
+                format!("ignore {pattern}"),
+                format!(
+                    "warning: [ignore] pattern {pattern:?} has a `..` component and can \
+                     never match inside the project; ignoring it"
+                ),
+            );
+            continue;
+        }
+        if let Err(e) = builder.add_line(None, &pattern) {
+            warn_once(
+                format!("ignore {pattern}"),
+                format!("warning: [ignore] pattern {pattern:?} is not valid: {e}; ignoring it"),
+            );
+        }
+    }
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// `[ignore] vector`: files that are indexed like any other but whose symbols
+/// get no vector. Not a [`Domain`]: no walk or watcher leaves anything out,
+/// only the writers and readers of `embeddings.bin` ask.
+pub struct VectorIgnore(Gitignore);
+
+impl VectorIgnore {
+    pub fn load(root: &Path) -> Self {
+        let project_root = crate::project::resolve_project_root(root);
+        let patterns = layered_entries(
+            &project_root,
+            Ignore::env_layer().ignore_vector,
+            EnvLayer::Adds,
+            |item| files_list(Ignore::layers_vector(&[item])),
+        );
+        VectorIgnore(compile_ignores(&project_root, patterns))
+    }
+
+    /// `file` as the graph stores it, relative to the project root. A symbol
+    /// of no file in the project is not matched.
+    pub fn skips(&self, file: &str) -> bool {
+        let file = Path::new(file);
+        !file.as_os_str().is_empty()
+            && !file.has_root()
+            && self.0.matched_path_or_any_parents(file, false).is_ignore()
+    }
 }
 
 /// Installs the shared entry filter on `builder`, plus each include root as

@@ -53,18 +53,22 @@ pub(crate) fn api_search(params: &Value) -> Value {
             let bm25 = infigraph_core::search::BM25Index::build(docs.clone());
             let embedder = embed::best_embedder();
             let emb_path = prism.root().join(".infigraph").join("embeddings.bin");
+            // `[ignore] vector` holds when the vectors are computed here too.
+            let embed_now = || -> Vec<(String, Vec<f32>)> {
+                let ignored = infigraph_core::ignore_rules::VectorIgnore::load(prism.root());
+                docs.iter()
+                    .zip(&rows)
+                    .filter(|(_, row)| !ignored.skips(&row[3]))
+                    .map(|((id, text), _)| (id.clone(), embedder.embed(text).unwrap_or_default()))
+                    .collect()
+            };
             let embs: Vec<(String, Vec<f32>)> = if emb_path.exists() {
                 match embed::load_embeddings_cached(&emb_path) {
                     Ok(e) => e,
-                    Err(_) => docs
-                        .iter()
-                        .map(|(id, text)| (id.clone(), embedder.embed(text).unwrap_or_default()))
-                        .collect(),
+                    Err(_) => embed_now(),
                 }
             } else {
-                docs.iter()
-                    .map(|(id, text)| (id.clone(), embedder.embed(text).unwrap_or_default()))
-                    .collect()
+                embed_now()
             };
 
             let hnsw_path = prism.root().join(".infigraph").join("hnsw_index.usearch");

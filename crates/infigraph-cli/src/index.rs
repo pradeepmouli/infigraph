@@ -526,7 +526,8 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
             let backend = prism.backend().context("graph not initialized")?;
             let pg = infigraph_core::meta::PostgresMetaStore::connect_from_env_cached()?;
             pg.init_schema()?;
-            let count = infigraph_core::embed::update_embeddings_remote(backend, pg, &changed)?;
+            let count =
+                infigraph_core::embed::update_embeddings_remote(backend, root, pg, &changed)?;
             println!("Saved {} embeddings to Postgres pgvector", count);
             done = true;
         }
@@ -1646,7 +1647,7 @@ pub(crate) fn import_scip_results_and_embed(
     #[cfg(feature = "remote")]
     if infigraph_core::daemon::lifecycle::is_remote_backend() {
         if let Ok(pg) = infigraph_core::meta::PostgresMetaStore::connect_from_env_cached() {
-            match infigraph_core::embed::update_embeddings_remote(backend, pg, &[]) {
+            match infigraph_core::embed::update_embeddings_remote(backend, root, pg, &[]) {
                 Ok(n) => {
                     let new = n.saturating_sub(pre_count);
                     if new > 0 {
