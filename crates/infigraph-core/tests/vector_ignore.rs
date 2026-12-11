@@ -187,3 +187,23 @@ fn search_does_not_compute_vectors_for_an_ignored_file() {
     );
     assert_eq!(files_of(vectors), [KEPT]);
 }
+
+/// A `!` entry re-includes a file an earlier pattern skipped, and only that
+/// file: its siblings and everything below its package stay skipped.
+#[test]
+fn a_negated_pattern_keeps_one_file_of_a_skipped_package() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".infigraph")).unwrap();
+    std::fs::write(
+        dir.path().join(".infigraph").join("config.toml"),
+        "[ignore]\nvector = [\"packages/python/*\", \"!packages/*/grammar.sittir.ts\"]\n",
+    )
+    .unwrap();
+
+    let skip = infigraph_core::ignore_rules::VectorIgnore::load(dir.path());
+
+    assert!(!skip.skips("packages/python/grammar.sittir.ts"));
+    assert!(skip.skips("packages/python/base.ts"));
+    assert!(skip.skips("packages/python/src/portable/map.ts"));
+    assert!(!skip.skips("packages/cli/main.ts"), "other packages stay");
+}
