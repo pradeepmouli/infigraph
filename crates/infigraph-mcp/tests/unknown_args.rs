@@ -6,7 +6,9 @@
 //! keys. Tier 2: any other unlisted key is ignored but reported in the
 //! response footer.
 
-use infigraph_mcp::tools::helpers::{check_args, DISPATCH_KEYS};
+use infigraph_mcp::tools::helpers::{
+    apply_arg_aliases, check_args, renamed_args_note, DISPATCH_KEYS,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -187,4 +189,55 @@ fn every_key_a_handler_reads_is_advertised() {
         "keys read but not advertised:\n{}",
         missing.join("\n")
     );
+}
+
+#[test]
+fn an_alias_of_an_advertised_name_is_read_as_that_name() {
+    let (args, renamed) = apply_arg_aliases("get_code_snippet", json!({"symbol": "a.rs::f"}));
+    assert_eq!(args, json!({"symbol_id": "a.rs::f"}));
+    assert_eq!(renamed, ["`symbol` as `symbol_id`"]);
+    assert!(check_args("get_code_snippet", &args).unwrap().is_empty());
+
+    let (args, renamed) =
+        apply_arg_aliases("get_symbols_in_file", json!({"file_path": "src/a.rs"}));
+    assert_eq!(args, json!({"file": "src/a.rs"}));
+    assert_eq!(renamed, ["`file_path` as `file`"]);
+
+    let note = renamed_args_note("get_symbols_in_file", &renamed).unwrap();
+    assert!(note.contains("`file_path` as `file`"), "{note}");
+    assert!(renamed_args_note("search", &[]).is_none());
+}
+
+#[test]
+fn an_alias_never_overrides_the_advertised_name_or_a_tools_own_parameter() {
+    // The advertised name is given: the alias stays, to be reported as ignored.
+    let both = json!({"symbol_id": "a.rs::f", "symbol": "b.rs::g"});
+    let (args, renamed) = apply_arg_aliases("get_code_snippet", both.clone());
+    assert_eq!(args, both);
+    assert!(renamed.is_empty());
+
+    // A tool that takes neither name is left alone.
+    let (args, renamed) = apply_arg_aliases("search", json!({"query": "x", "symbol": "f"}));
+    assert_eq!(args, json!({"query": "x", "symbol": "f"}));
+    assert!(renamed.is_empty());
+
+    // Every tool that advertises an alias as its own parameter keeps it.
+    for tool in infigraph_mcp::build_tools_list() {
+        let name = tool["name"].as_str().unwrap();
+        let props = tool["inputSchema"]["properties"].as_object().unwrap();
+        for own in ["symbol", "symbol_id", "file", "file_path"] {
+            if !props.contains_key(own) {
+                continue;
+            }
+            let (args, _) = apply_arg_aliases(name, json!({ own: "v" }));
+            assert_eq!(args[own], "v", "{name} lost its own `{own}`");
+        }
+    }
+
+    // A tool the list does not know, and non-object arguments, pass through.
+    let (args, renamed) = apply_arg_aliases("no_such_tool", json!({"symbol": "f"}));
+    assert_eq!(args, json!({"symbol": "f"}));
+    assert!(renamed.is_empty());
+    let (args, _) = apply_arg_aliases("get_code_snippet", serde_json::Value::Null);
+    assert!(args.is_null());
 }

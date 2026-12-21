@@ -766,6 +766,9 @@ pub fn handle_tools_call(id: &Value, request: &Value) -> Value {
     let params = request.get("params").cloned().unwrap_or(Value::Null);
     let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let raw_args = params.get("arguments").cloned().unwrap_or(json!({}));
+    // Before the check below, so an argument sent under an alias is used
+    // rather than reported as ignored.
+    let (raw_args, renamed) = tools::helpers::apply_arg_aliases(tool_name, raw_args);
     let ignored = match tools::helpers::check_args(tool_name, &raw_args) {
         Ok(ignored) => ignored,
         Err(refusal) => {
@@ -783,7 +786,14 @@ pub fn handle_tools_call(id: &Value, request: &Value) -> Value {
     // Whether the caller named a project, taken here once, before scoping
     // fills `path` in: the footer's root notice asks it.
     let named = raw_args.get("path").is_some();
-    let args = tools::helpers::scope_to_project(tool_name, raw_args);
+    let given_path = raw_args
+        .get("path")
+        .and_then(|p| p.as_str())
+        .map(str::to_string);
+    let mut args = tools::helpers::scope_to_project(tool_name, raw_args);
+    let mut arg_notes =
+        tools::helpers::fit_paths_to_project(tool_name, given_path.as_deref(), &mut args);
+    arg_notes.extend(tools::helpers::renamed_args_note(tool_name, &renamed));
 
     tools::helpers::log_activity(tool_name, &args);
     let _serving = lifecycle::SERVING.read().unwrap_or_else(|e| e.into_inner());
@@ -818,6 +828,10 @@ pub fn handle_tools_call(id: &Value, request: &Value) -> Value {
                 compressed.push_str(&footer);
             }
             if let Some(note) = &ignored_note {
+                compressed.push('\n');
+                compressed.push_str(note);
+            }
+            for note in &arg_notes {
                 compressed.push('\n');
                 compressed.push_str(note);
             }
