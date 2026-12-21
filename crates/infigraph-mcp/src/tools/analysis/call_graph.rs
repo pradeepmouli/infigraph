@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use infigraph_core::graph::{find_dead_code, GraphBackend};
+use infigraph_core::graph::{find_dead_code, trace, GraphBackend};
 use serde_json::Value;
 use std::path::Path;
 
@@ -90,6 +90,12 @@ pub fn tool_detect_dead_code(args: &Value) -> Result<String> {
     }
 }
 
+fn depth_arg(args: &Value, default: u32) -> u32 {
+    args.get("depth")
+        .and_then(Value::as_u64)
+        .map_or(default, |d| d.min(u64::from(trace::MAX_DEPTH)) as u32)
+}
+
 pub fn tool_trace_callers(args: &Value) -> Result<String> {
     let prism = open_prism(args)?;
     let symbol_id = args
@@ -118,12 +124,10 @@ pub fn tool_trace_callers(args: &Value) -> Result<String> {
         ids_to_query.extend(siblings.iter().cloned());
     }
 
-    let mut callers: Vec<String> = Vec::new();
-    for id in &ids_to_query {
-        callers.extend(backend.callers_of_filtered(id, include_tests)?);
-    }
-    callers.sort();
-    callers.dedup();
+    let depth = depth_arg(args, 1);
+    let found = trace::walk(&ids_to_query, depth, |id| {
+        backend.callers_of_filtered(id, include_tests)
+    })?;
 
     let suffix = if include_tests {
         String::new()
@@ -131,7 +135,7 @@ pub fn tool_trace_callers(args: &Value) -> Result<String> {
         " (excluding tests)".to_string()
     };
 
-    if callers.is_empty() {
+    if found.found.is_empty() {
         return Ok(format!("No callers found for '{}'{}", symbol_id, suffix));
     }
 
@@ -150,7 +154,7 @@ pub fn tool_trace_callers(args: &Value) -> Result<String> {
             siblings.len()
         ));
     }
-    out.push_str(&callers.join("\n"));
+    out.push_str(&trace::render_walk(&found, depth));
     Ok(out)
 }
 
@@ -167,8 +171,11 @@ pub fn tool_trace_callees(args: &Value) -> Result<String> {
         .unwrap_or(true);
 
     let backend = prism.backend().context("not initialized")?;
-    let callees = backend.callees_of_filtered(symbol_id, include_tests)?;
-    if callees.is_empty() {
+    let depth = depth_arg(args, 1);
+    let found = trace::walk(&[symbol_id.to_string()], depth, |id| {
+        backend.callees_of_filtered(id, include_tests)
+    })?;
+    if found.found.is_empty() {
         let suffix = if include_tests {
             String::new()
         } else {
@@ -176,7 +183,7 @@ pub fn tool_trace_callees(args: &Value) -> Result<String> {
         };
         return Ok(format!("No callees found for '{}'{}", symbol_id, suffix));
     }
-    Ok(callees.join("\n"))
+    Ok(trace::render_walk(&found, depth))
 }
 
 pub fn tool_transitive_impact(args: &Value) -> Result<String> {
@@ -185,7 +192,7 @@ pub fn tool_transitive_impact(args: &Value) -> Result<String> {
         .get("symbol_id")
         .and_then(|s| s.as_str())
         .context("missing 'symbol_id'")?;
-    let depth = args.get("depth").and_then(|d| d.as_u64()).unwrap_or(5) as u32;
+    let depth = depth_arg(args, 5);
     // See tool_trace_callers for why this exists: a single method's
     // transitive impact can badly undercount the true blast radius of
     // changing a multi-method interface, since it misses every caller that
@@ -203,15 +210,7 @@ pub fn tool_transitive_impact(args: &Value) -> Result<String> {
         ids_to_query.extend(siblings.iter().cloned());
     }
 
-    let mut impacted = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-    for id in &ids_to_query {
-        for row in backend.transitive_impact(id, depth)? {
-            if seen_ids.insert(row.id.clone()) {
-                impacted.push(row);
-            }
-        }
-    }
+    let impacted = trace::impact(backend, &ids_to_query, depth)?;
 
     if impacted.is_empty() {
         return Ok(format!("No symbols affected by changes to '{}'", symbol_id));
@@ -232,9 +231,7 @@ pub fn tool_transitive_impact(args: &Value) -> Result<String> {
             siblings.len()
         ));
     }
-    for row in &impacted {
-        out.push_str(&format!("{} {} ({})\n", row.kind, row.name, row.file));
-    }
+    out.push_str(&trace::render_impact(&impacted));
     Ok(out)
 }
 

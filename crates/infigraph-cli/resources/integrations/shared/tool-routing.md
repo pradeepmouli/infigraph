@@ -6,8 +6,8 @@
 | Every occurrence of a string or pattern (e.g. all call sites before a rename) | `search` with `regex=true` |
 | Constants, statics or fields defined in a file | `get_symbols_in_file` |
 | A symbol's source; before editing it, its source, callers and callees together | `get_code_snippet` / `get_doc_context` |
-| Who calls a function (direct callers) | `trace_callers` |
-| What a function calls | `trace_callees` |
+| Who calls a function (direct callers) | `trace_callers` (`depth` follows further) |
+| What a function calls | `trace_callees` (`depth` follows further) |
 | Everything a change could affect, through indirect callers | `transitive_impact` |
 | Every reference to a symbol, not only calls (before a rename) | `find_all_references` |
 | Glossary entries that drifted from their code, and what changed | `stale_docs` (read-only) |
