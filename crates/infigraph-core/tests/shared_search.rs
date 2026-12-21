@@ -61,6 +61,7 @@ fn shared_search_reuses_data_observes_writes_and_releases_unused_state() {
         kind: None,
         file_pattern: None,
         regex: false,
+        detail: false,
     };
     let barrier = Arc::new(Barrier::new(2));
     let clients: Vec<_> = (0..2)

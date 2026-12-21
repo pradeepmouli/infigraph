@@ -30,6 +30,10 @@ pub struct SearchRequest {
     pub kind: Option<String>,
     pub file_pattern: Option<String>,
     pub regex: bool,
+    /// The caller asked for everything: match lines are not held to
+    /// [`crate::search::MATCH_LINES_CHAR_BUDGET`].
+    #[serde(default)]
+    pub detail: bool,
 }
 
 impl SearchRequest {
@@ -55,11 +59,12 @@ impl SearchRequest {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             regex: args.get("regex").and_then(Value::as_bool).unwrap_or(false),
+            detail: args.get("detail").and_then(Value::as_bool).unwrap_or(false),
         })
     }
     fn args(&self) -> Value {
         serde_json::json!({"query":self.query,"limit":self.limit,"kind":self.kind,
-            "file_pattern":self.file_pattern,"regex":self.regex})
+            "file_pattern":self.file_pattern,"regex":self.regex,"detail":self.detail})
     }
 }
 
@@ -494,10 +499,15 @@ fn render_unified(args: &Value, ctx: CachedSearchData, path: &str) -> Result<Str
         }
     }
 
+    let detail = args
+        .get("detail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     out.push_str(&render_text_matches(
         &text_hits,
         &rows,
         text_matches_shown(limit, use_regex),
+        (!detail).then_some(crate::search::MATCH_LINES_CHAR_BUDGET),
     ));
 
     Ok(out)
@@ -642,13 +652,19 @@ fn text_matches_shown(limit: usize, regex: bool) -> usize {
 }
 
 /// The `Text matches:` section: every hit up to `limit`, each naming the symbol
-/// it falls in.
+/// it falls in. With a `budget`, lines stop once they fill that many
+/// characters and the rest are counted per file (`unlisted_matches_note`).
 ///
 /// One section rather than a `grep:` line under each symbol: search output is
 /// compressed at `Summary`, and `compress_search` keeps this section but drops
 /// indented lines, so per-symbol lines vanished for exactly the callers who
 /// most needed them.
-fn render_text_matches(hits: &[TextHit<'_>], rows: &[Vec<String>], limit: usize) -> String {
+fn render_text_matches(
+    hits: &[TextHit<'_>],
+    rows: &[Vec<String>],
+    limit: usize,
+    budget: Option<usize>,
+) -> String {
     if hits.is_empty() {
         return String::new();
     }
@@ -661,19 +677,26 @@ fn render_text_matches(hits: &[TextHit<'_>], rows: &[Vec<String>], limit: usize)
         })
         .collect();
     let mut out = String::from("\n---\nText matches:\n");
-    for h in hits.iter().take(limit) {
-        out.push_str(&format!(
+    let window = &hits[..hits.len().min(limit)];
+    let lines = window.iter().map(|h| {
+        let mut line = format!(
             "{}:{}: {}",
             h.hit.file,
             h.hit.line_number,
-            h.hit.line_text.trim()
-        ));
+            crate::search::clip_match_line(h.hit.line_text.trim())
+        );
         if let Some(name) = h.symbol.and_then(|id| names.get(id)) {
-            out.push_str(&format!("  (in {name})"));
+            line.push_str(&format!("  (in {name})"));
         }
-        out.push('\n');
-    }
-    if hits.len() > limit {
+        line.push('\n');
+        line
+    });
+    let listed = crate::search::push_match_lines(&mut out, lines, budget);
+    if listed < window.len() {
+        // Cut by size: every match not listed is still counted, per file.
+        let files: Vec<&str> = hits[listed..].iter().map(|h| h.hit.file.as_str()).collect();
+        out.push_str(&crate::search::unlisted_matches_note(&files));
+    } else if hits.len() > limit {
         out.push_str(&format!(
             "  ... ({} more text matches)\n",
             hits.len() - limit
@@ -1293,7 +1316,7 @@ mod text_match_tests {
         let hits = vec![hit("a.rs", 4, "  inside f  "), hit("b.rs", 7, "top level")];
         let attributed: Vec<TextHit> = attribute_text_hits(&rows, &hits);
 
-        let section = render_text_matches(&attributed, &rows, 10);
+        let section = render_text_matches(&attributed, &rows, 10, None);
 
         assert!(section.starts_with("\n---\nText matches:\n"), "{section}");
         assert!(section.contains("a.rs:4: inside f  (in f)"), "{section}");
@@ -1305,9 +1328,58 @@ mod text_match_tests {
     fn the_rendered_section_is_capped_at_the_limit_and_says_how_many_it_left_out() {
         let rows: Vec<Vec<String>> = Vec::new();
         let hits: Vec<GrepMatch> = (1..=5).map(|n| hit("a.rs", n, "x")).collect();
-        let section = render_text_matches(&attribute_text_hits(&rows, &hits), &rows, 2);
+        let section = render_text_matches(&attribute_text_hits(&rows, &hits), &rows, 2, None);
         assert_eq!(section.matches("a.rs:").count(), 2, "{section}");
         assert!(section.contains("3 more"), "{section}");
+    }
+
+    /// 500 lines of a common pattern ran to 60-80 KB, which an agent's
+    /// context refuses whole. Past the budget the rest are counted per file,
+    /// so the total is still honest and the caller sees where to narrow.
+    #[test]
+    fn past_the_size_budget_the_rest_are_counted_per_file_not_listed() {
+        let rows: Vec<Vec<String>> = Vec::new();
+        let mut hits: Vec<GrepMatch> = (1..=40).map(|n| hit("src/a.rs", n, "let x = 1;")).collect();
+        hits.extend((1..=3).map(|n| hit("src/b.rs", n, "let x = 1;")));
+        let attributed = attribute_text_hits(&rows, &hits);
+
+        let section = render_text_matches(&attributed, &rows, TEXT_MATCH_CAP, Some(200));
+        let listed = section.matches(": let x = 1;").count();
+        assert!((1..43).contains(&listed), "{section}");
+        assert!(
+            section.contains(&format!("{} more text matches not listed", 43 - listed)),
+            "{section}"
+        );
+        assert!(section.contains("    src/b.rs: 3\n"), "{section}");
+        assert!(
+            section.contains(&format!("    src/a.rs: {}\n", 40 - listed)),
+            "{section}"
+        );
+        assert!(section.contains("detail=true"), "{section}");
+
+        // No budget (`detail=true`): every line, no note.
+        let all = render_text_matches(&attributed, &rows, TEXT_MATCH_CAP, None);
+        assert_eq!(all.matches(": let x = 1;").count(), 43, "{all}");
+        assert!(!all.contains("not listed"), "{all}");
+
+        // The first line is listed however small the budget.
+        let one = render_text_matches(&attributed, &rows, TEXT_MATCH_CAP, Some(1));
+        assert_eq!(one.matches(": let x = 1;").count(), 1, "{one}");
+        assert!(one.contains("42 more text matches not listed"), "{one}");
+    }
+
+    #[test]
+    fn an_overlong_match_line_is_cut_and_marked() {
+        let rows: Vec<Vec<String>> = Vec::new();
+        let long = "x".repeat(crate::search::MATCH_LINE_MAX_CHARS + 50);
+        let hits = vec![hit("min.js", 1, &long), hit("a.rs", 2, "short")];
+        let section = render_text_matches(&attribute_text_hits(&rows, &hits), &rows, 10, None);
+        let cut = "x".repeat(crate::search::MATCH_LINE_MAX_CHARS);
+        assert!(
+            section.contains(&format!("min.js:1: {cut} [line cut]\n")),
+            "{section}"
+        );
+        assert!(section.contains("a.rs:2: short\n"), "{section}");
     }
 
     /// `regex: true` is how a caller enumerates -- every call site before a
