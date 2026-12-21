@@ -5,7 +5,11 @@
 | Code related to a name or an idea | `search` |
 | Every occurrence of a string or pattern (e.g. all call sites before a rename) | `search` with `regex=true` |
 | Constants, statics or fields defined in a file | `get_symbols_in_file` |
-| A symbol's source, callers or callees | `get_code_snippet` / `get_doc_context` / `find_all_references` |
+| A symbol's source; before editing it, its source, callers and callees together | `get_code_snippet` / `get_doc_context` |
+| Who calls a function (direct callers) | `trace_callers` |
+| What a function calls | `trace_callees` |
+| Everything a change could affect, through indirect callers | `transitive_impact` |
+| Every reference to a symbol, not only calls (before a rename) | `find_all_references` |
 | Glossary entries that drifted from their code, and what changed | `stale_docs` (read-only) |
 | Symbols this work adds that no glossary entry describes | `missing_docs` (read-only; before you commit) |
 | Change a glossary entry | `doc_entry` |

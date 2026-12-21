@@ -1214,6 +1214,36 @@ resolver = ["./resolve-zed-path.sh"]
         );
     }
 
+    /// Caller and impact questions are routed to the tools that answer them:
+    /// the routing table once sent them all to `find_all_references`, and
+    /// `trace_callers` and `transitive_impact` went unused.
+    #[test]
+    fn routing_sends_caller_and_impact_questions_to_the_call_graph_tools() {
+        let user_dir = tempfile::tempdir().unwrap();
+        let skill = discover_artifacts(BUNDLED_INTEGRATIONS, user_dir.path(), "/bin/infigraph-mcp")
+            .unwrap()
+            .into_iter()
+            .find(|a| {
+                a.target_relative_path.as_deref()
+                    == Some(".claude/skills/infigraph-tool-routing/SKILL.md")
+            })
+            .and_then(|a| a.content)
+            .map(|bytes| String::from_utf8(bytes).unwrap())
+            .expect("the bundled routing skill");
+
+        for row in [
+            "| Who calls a function (direct callers) | `trace_callers`",
+            "| What a function calls | `trace_callees`",
+            "| Everything a change could affect, through indirect callers | `transitive_impact`",
+        ] {
+            assert!(skill.contains(row), "missing routing row {row:?}:\n{skill}");
+        }
+        assert!(
+            !skill.contains("symbol_context"),
+            "symbol_context duplicates get_doc_context and must not be routed to:\n{skill}"
+        );
+    }
+
     /// The periodic reminder hook sources the session lib, so it must work from
     /// an installed copy of both, say the compact policy, and stay silent on
     /// the nine exchanges between reminders.
