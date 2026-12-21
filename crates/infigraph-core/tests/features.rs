@@ -553,6 +553,7 @@ fn test_diff_format() {
         new_ref: "feature".to_string(),
         changes: vec![
             SymbolChange {
+                id: "api.py::new_func".to_string(),
                 name: "new_func".to_string(),
                 kind: "Function".to_string(),
                 file: "api.py".to_string(),
@@ -560,6 +561,7 @@ fn test_diff_format() {
                 caller_count: 0,
             },
             SymbolChange {
+                id: "api.py::old_func".to_string(),
                 name: "old_func".to_string(),
                 kind: "Function".to_string(),
                 file: "api.py".to_string(),
@@ -567,6 +569,7 @@ fn test_diff_format() {
                 caller_count: 2,
             },
             SymbolChange {
+                id: "api.py::changed_func".to_string(),
                 name: "changed_func".to_string(),
                 kind: "Function".to_string(),
                 file: "api.py".to_string(),

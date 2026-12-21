@@ -852,6 +852,7 @@ impl GraphBackend for Neo4jBackend {
                     name: r.get::<String>("name").ok()?,
                     kind: r.get::<String>("kind").ok()?,
                     start_line: r.get::<String>("start_line").ok().unwrap_or_default(),
+                    end_line: String::new(),
                     complexity: r.get::<i64>("complexity").ok().unwrap_or(0) as u32,
                     params: r.get::<String>("params").ok().unwrap_or_default(),
                     return_type: r.get::<String>("return_type").ok().unwrap_or_default(),
@@ -1410,7 +1411,7 @@ impl GraphBackend for Neo4jBackend {
 
             let hub_rows = self.run_query(query(&format!(
                 "MATCH (f:File {{repo: '{r}'}})-[:DEFINES]->(s:Symbol)<-[c:CALLS]-() \
-                 RETURN s.name AS name, s.file AS file, count(c) AS calls \
+                 RETURN s.name AS name, s.file AS file, count(c) AS calls, s.id AS id, s.kind AS kind \
                  ORDER BY calls DESC LIMIT 10"
             )))?;
             let hub_functions: Vec<HubFunction> = hub_rows
@@ -1419,6 +1420,8 @@ impl GraphBackend for Neo4jBackend {
                     name: r.get("name").unwrap_or_default(),
                     file: r.get("file").unwrap_or_default(),
                     calls: r.get::<i64>("calls").unwrap_or(0) as u64,
+                    id: r.get("id").unwrap_or_default(),
+                    kind: r.get("kind").unwrap_or_default(),
                 })
                 .collect();
 
@@ -1482,7 +1485,7 @@ impl GraphBackend for Neo4jBackend {
 
         let hub_rows = self.run_query(query(
             "MATCH ()-[r:CALLS]->(s:Symbol) \
-             RETURN s.name AS name, s.file AS file, count(r) AS calls \
+             RETURN s.name AS name, s.file AS file, count(r) AS calls, s.id AS id, s.kind AS kind \
              ORDER BY calls DESC LIMIT 10",
         ))?;
         let hub_functions: Vec<HubFunction> = hub_rows
@@ -1491,6 +1494,8 @@ impl GraphBackend for Neo4jBackend {
                 name: r.get("name").unwrap_or_default(),
                 file: r.get("file").unwrap_or_default(),
                 calls: r.get::<i64>("calls").unwrap_or(0) as u64,
+                id: r.get("id").unwrap_or_default(),
+                kind: r.get("kind").unwrap_or_default(),
             })
             .collect();
 

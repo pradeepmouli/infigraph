@@ -48,6 +48,10 @@ impl std::fmt::Display for ChangeKind {
 /// A single symbol-level change.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolChange {
+    /// The symbol's id (`file::Owner::name`): what tells two `new` in one
+    /// file apart. Empty in a diff saved before ids were recorded.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub kind: String,
     pub file: String,
@@ -91,6 +95,7 @@ impl SymbolDiff {
 /// A flat symbol record used during diff.
 #[derive(Clone)]
 pub(crate) struct FlatSym {
+    pub(crate) id: String,
     pub(crate) file: String,
     pub(crate) name: String,
     pub(crate) kind: String,

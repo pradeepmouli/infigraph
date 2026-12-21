@@ -12,9 +12,11 @@
 //! hop (`  (score 0.865)`, `  (complexity 8)`). A place in code is
 //! `file:line — in <id of the enclosing symbol>`.
 
+use std::path::Path;
+
 use super::{
-    ApiSymbol, ComplexityRow, DeadCodeRow, ReferenceRow, SymbolDetail, SymbolRow, TestCoverage,
-    TypeHierarchy,
+    ApiSymbol, ArchitectureStats, ComplexityRow, DeadCodeRow, ReferenceRow, SymbolDetail,
+    SymbolRow, TestContext, TestCoverage, TypeHierarchy,
 };
 use crate::clone_detect::find::ClonePair;
 
@@ -242,6 +244,182 @@ pub fn clone_pair(pair: &ClonePair) -> String {
         pair.score,
         pair.signal.label()
     )
+}
+
+/// Languages, kinds, the fullest files, the most-called functions and the
+/// entry points of a project.
+pub fn architecture(stats: &ArchitectureStats) -> String {
+    let mut out = String::new();
+
+    out.push_str("=== Language Breakdown ===\n");
+    if stats.languages.is_empty() {
+        out.push_str("  (no modules indexed)\n");
+    }
+    for l in &stats.languages {
+        out.push_str(&format!("  {:>20}: {} files\n", l.language, l.count));
+    }
+
+    out.push_str("\n=== Symbols by Kind ===\n");
+    if stats.kind_counts.is_empty() {
+        out.push_str("  (no symbols indexed)\n");
+    }
+    for k in &stats.kind_counts {
+        out.push_str(&format!("  {:>20}: {}\n", k.kind, k.count));
+    }
+
+    out.push_str("\n=== Hotspot Files (most symbols) ===\n");
+    if stats.hotspot_files.is_empty() {
+        out.push_str("  (no symbols indexed)\n");
+    }
+    for (i, h) in stats.hotspot_files.iter().enumerate() {
+        out.push_str(&format!(
+            "  {:>2}. {:60} {} symbols\n",
+            i + 1,
+            h.file,
+            h.count
+        ));
+    }
+
+    out.push_str("\n=== Hub Functions (most callers) ===\n");
+    if stats.hub_functions.is_empty() {
+        out.push_str("  (no call edges found)\n");
+    }
+    for (i, h) in stats.hub_functions.iter().enumerate() {
+        out.push_str(&format!(
+            "  {:>2}. {}\n",
+            i + 1,
+            with_extra(
+                &symbol_line(&h.kind, &h.id, 0, 0),
+                &format!("{} callers", h.calls)
+            )
+        ));
+    }
+
+    out.push_str("\n=== Entry Points (call others, never called) ===\n");
+    if stats.entry_points.is_empty() {
+        out.push_str("  (none found)\n");
+    }
+    for row in &stats.entry_points {
+        out.push_str(&format!("  {}\n", symbol_line(&row.kind, &row.id, 0, 0)));
+    }
+    out
+}
+
+/// Lines `start..=end` of `file` under `root`, numbered, in a code fence
+/// indented by `indent`; nothing when the file cannot be read.
+fn numbered_source(root: &Path, file: &str, start: u32, end: u32, indent: &str) -> String {
+    let path = if Path::new(file).is_absolute() {
+        Path::new(file).to_path_buf()
+    } else {
+        root.join(file)
+    };
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = source.lines().collect();
+    let first = (start as usize).saturating_sub(1);
+    let last = (end as usize).min(lines.len());
+    if first >= last {
+        return String::new();
+    }
+    let mut out = format!("{indent}```\n");
+    for (i, line) in lines[first..last].iter().enumerate() {
+        out.push_str(&format!("{indent}{:4}  {}\n", first + i + 1, line));
+    }
+    out.push_str(&format!("{indent}```\n"));
+    out
+}
+
+/// What a test writer needs: an existing test to copy the style of, then the
+/// untested symbols with their source, read under `root`.
+pub fn test_context(ctx: &TestContext, root: &Path) -> String {
+    let mut out = format!(
+        "## Test Generation Context\n\nFramework: {}\n",
+        ctx.framework
+    );
+
+    if let Some(ex) = &ctx.example_test {
+        out.push_str("\n### Example Test (style reference)\n");
+        out.push_str(&format!(
+            "  {}\n",
+            symbol_line("", &ex.symbol_id, ex.start_line, ex.end_line)
+        ));
+        out.push_str(&numbered_source(
+            root,
+            &ex.file,
+            ex.start_line,
+            ex.end_line,
+            "",
+        ));
+    }
+
+    out.push_str(&format!(
+        "\n### Targets ({} uncovered symbols, priority-ranked)\n\n",
+        ctx.targets.len()
+    ));
+
+    for (i, t) in ctx.targets.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. {}\n",
+            i + 1,
+            with_extra(
+                &symbol_line(&t.kind, &t.symbol_id, t.start_line, t.end_line),
+                &format!("priority {}", t.priority_score)
+            )
+        ));
+        if !t.visibility.is_empty() {
+            out.push_str(&format!("   visibility: {}\n", t.visibility));
+        }
+        if !t.parameters.is_empty() {
+            out.push_str(&format!("   params: {}\n", t.parameters));
+        }
+        if !t.return_type.is_empty() {
+            out.push_str(&format!("   returns: {}\n", t.return_type));
+        }
+        if t.complexity > 1 {
+            out.push_str(&format!("   complexity: {}\n", t.complexity));
+        }
+        if !t.callers.is_empty() {
+            out.push_str(&format!("   callers: {}\n", t.callers.join(", ")));
+        }
+        if !t.callees.is_empty() {
+            out.push_str(&format!("   callees: {}\n", t.callees.join(", ")));
+        }
+        if !t.branches.is_empty() {
+            out.push_str(&format!("   branches ({}):\n", t.branches.len()));
+            for b in &t.branches {
+                let indent = "   ".repeat(b.depth as usize + 2);
+                if b.condition.is_empty() {
+                    out.push_str(&format!("{}L{}: {}\n", indent, b.line, b.kind));
+                } else {
+                    out.push_str(&format!(
+                        "{}L{}: {} ({})\n",
+                        indent, b.line, b.kind, b.condition
+                    ));
+                }
+            }
+        }
+        out.push_str(&numbered_source(
+            root,
+            &t.file,
+            t.start_line,
+            t.end_line,
+            "   ",
+        ));
+        out.push('\n');
+    }
+
+    if !ctx.templates.is_empty() {
+        out.push_str("\n### Framework Templates\n\n");
+        for tpl in &ctx.templates {
+            out.push_str(&format!("#### {} test\n", tpl.test_type));
+            out.push_str(&format!("**Conventions:** {}\n\n", tpl.conventions));
+            out.push_str("**Scaffold:**\n```\n");
+            out.push_str(&tpl.scaffold);
+            out.push_str("\n```\n\n");
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -595,6 +773,127 @@ mod tests {
         assert_eq!(
             clone_pair(&pair),
             "src/a.rs::load <-> src/b.rs::Store::load  (score 0.953, body-embedding)\n"
+        );
+    }
+
+    #[test]
+    fn hub_functions_and_entry_points_are_named_by_id() {
+        use crate::graph::{FileHotspot, HubFunction, KindCount, LanguageCount};
+        let stats = ArchitectureStats {
+            languages: vec![LanguageCount {
+                language: "rust".into(),
+                count: 3,
+            }],
+            kind_counts: vec![KindCount {
+                kind: "Function".into(),
+                count: 9,
+            }],
+            hotspot_files: vec![FileHotspot {
+                file: "src/a.rs".into(),
+                count: 7,
+            }],
+            hub_functions: vec![HubFunction {
+                id: "src/a.rs::Walk::new".into(),
+                kind: "Method".into(),
+                name: "new".into(),
+                file: "src/a.rs".into(),
+                calls: 12,
+            }],
+            entry_points: vec![dead("src/main.rs::main", "Function")],
+        };
+        assert_eq!(
+            architecture(&stats),
+            "=== Language Breakdown ===\n                  rust: 3 files\n\n\
+             === Symbols by Kind ===\n              Function: 9\n\n\
+             === Hotspot Files (most symbols) ===\n   \
+             1. src/a.rs                                                     7 symbols\n\n\
+             === Hub Functions (most callers) ===\n   \
+             1. Method src/a.rs::Walk::new  (12 callers)\n\n\
+             === Entry Points (call others, never called) ===\n  \
+             Function src/main.rs::main\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_project_says_so_in_each_section() {
+        let stats = ArchitectureStats {
+            languages: vec![],
+            kind_counts: vec![],
+            hotspot_files: vec![],
+            hub_functions: vec![],
+            entry_points: vec![],
+        };
+        assert_eq!(
+            architecture(&stats),
+            "=== Language Breakdown ===\n  (no modules indexed)\n\n\
+             === Symbols by Kind ===\n  (no symbols indexed)\n\n\
+             === Hotspot Files (most symbols) ===\n  (no symbols indexed)\n\n\
+             === Hub Functions (most callers) ===\n  (no call edges found)\n\n\
+             === Entry Points (call others, never called) ===\n  (none found)\n"
+        );
+    }
+
+    #[test]
+    fn a_test_target_is_named_by_id_and_shown_with_its_source() {
+        use crate::graph::{BranchInfo, ExampleTest, TestTarget};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/a.py"),
+            "def walk(n):\n    if n:\n        return 1\n    return 0\n",
+        )
+        .unwrap();
+        let ctx = TestContext {
+            framework: "pytest".into(),
+            example_test: Some(ExampleTest {
+                symbol_id: "tests/test_b.py::test_other".into(),
+                name: "test_other".into(),
+                file: "tests/test_b.py".into(),
+                start_line: 1,
+                end_line: 2,
+            }),
+            targets: vec![TestTarget {
+                symbol_id: "src/a.py::walk".into(),
+                name: "walk".into(),
+                kind: "Function".into(),
+                file: "src/a.py".into(),
+                start_line: 1,
+                end_line: 4,
+                visibility: "public".into(),
+                parameters: "(n)".into(),
+                return_type: String::new(),
+                complexity: 2,
+                callers: vec!["src/b.py::run".into()],
+                callees: vec![],
+                branches: vec![BranchInfo {
+                    kind: "If".into(),
+                    condition: "n".into(),
+                    line: 2,
+                    depth: 0,
+                }],
+                priority_score: 7,
+            }],
+            templates: vec![],
+        };
+        assert_eq!(
+            test_context(&ctx, dir.path()),
+            "## Test Generation Context\n\nFramework: pytest\n\n\
+             ### Example Test (style reference)\n  \
+             tests/test_b.py::test_other  L1-2\n\n\
+             ### Targets (1 uncovered symbols, priority-ranked)\n\n\
+             1. Function src/a.py::walk  L1-4  (priority 7)\n   \
+             visibility: public\n   \
+             params: (n)\n   \
+             complexity: 2\n   \
+             callers: src/b.py::run\n   \
+             branches (1):\n      \
+             L2: If (n)\n   \
+             ```\n   \
+             \x20  1  def walk(n):\n   \
+             \x20  2      if n:\n   \
+             \x20  3          return 1\n   \
+             \x20  4      return 0\n   \
+             ```\n\n"
         );
     }
 }

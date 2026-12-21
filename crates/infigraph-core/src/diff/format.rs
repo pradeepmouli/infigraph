@@ -1,4 +1,5 @@
 use super::SymbolDiff;
+use crate::graph::symbol_text;
 
 pub fn format_diff(diff: &SymbolDiff) -> String {
     if diff.changes.is_empty() {
@@ -28,14 +29,60 @@ pub fn format_diff(diff: &SymbolDiff) -> String {
         } else {
             String::new()
         };
+        // A diff recorded before ids were kept has only the name.
+        let id = if c.id.is_empty() { &c.name } else { &c.id };
         out.push_str(&format!(
-            "    {:>20}  {:<10} {}{}\n",
-            c.change.to_string(),
-            c.kind,
-            c.name,
+            "    {}  {}{}\n",
+            c.change,
+            symbol_text::symbol_line(&c.kind, id, 0, 0),
             callers
         ));
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_diff;
+    use crate::diff::{ChangeKind, SymbolChange, SymbolDiff};
+
+    fn change(id: &str, kind: &str, change: ChangeKind, caller_count: usize) -> SymbolChange {
+        SymbolChange {
+            id: id.into(),
+            name: id.rsplit("::").next().unwrap().into(),
+            kind: kind.into(),
+            file: id.split("::").next().unwrap().into(),
+            change,
+            caller_count,
+        }
+    }
+
+    /// Two methods of one name in one file are told apart by their ids.
+    #[test]
+    fn a_change_names_its_symbol_by_id_under_the_file_heading() {
+        let diff = SymbolDiff {
+            old_ref: "main".into(),
+            new_ref: "HEAD".into(),
+            changes: vec![
+                change("src/a.rs::Walk::new", "Method", ChangeKind::Removed, 0),
+                change(
+                    "src/a.rs::Impact::new",
+                    "Method",
+                    ChangeKind::BodyChanged,
+                    2,
+                ),
+                change("src/b.rs::run", "Function", ChangeKind::Added, 0),
+            ],
+        };
+        assert_eq!(
+            format_diff(&diff),
+            "Semantic diff main → HEAD  [+1 added  -1 removed  ~1 modified]\n\n  \
+             src/a.rs\n    \
+             REMOVED  Method src/a.rs::Walk::new\n    \
+             BODY_CHANGED  Method src/a.rs::Impact::new  [2 callers]\n  \
+             src/b.rs\n    \
+             ADDED  Function src/b.rs::run\n"
+        );
+    }
 }

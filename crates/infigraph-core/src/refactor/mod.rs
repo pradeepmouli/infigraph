@@ -129,6 +129,11 @@ struct SymbolInfo {
     end_line: u32,
 }
 
+/// A symbol as a recommendation's target: the wording every output shares.
+fn symbol_target(sym: &SymbolInfo) -> String {
+    crate::graph::symbol_text::symbol_line(&sym.kind, &sym.id, sym.start_line, sym.end_line)
+}
+
 pub fn analyze(
     backend: &dyn GraphBackend,
     embeddings_path: Option<&std::path::Path>,
@@ -264,7 +269,7 @@ fn analyze_complexity(symbols: &[SymbolInfo], recs: &mut Vec<Recommendation>) {
 
         recs.push(Recommendation {
             category,
-            target: format!("{} ({}:{})", sym.name, sym.file, sym.start_line),
+            target: symbol_target(sym),
             impact,
             effort,
             rationale: format!(
@@ -313,7 +318,7 @@ fn analyze_coupling(
             };
             recs.push(Recommendation {
                 category: Category::ReduceCoupling,
-                target: format!("{} ({}:{})", sym.name, sym.file, sym.start_line),
+                target: symbol_target(sym),
                 impact,
                 effort: Effort::Medium,
                 rationale: format!(
@@ -333,7 +338,7 @@ fn analyze_coupling(
         if let Some(sym) = sym_lookup.get(id.as_str()) {
             recs.push(Recommendation {
                 category: Category::ReduceCoupling,
-                target: format!("{} ({}:{})", sym.name, sym.file, sym.start_line),
+                target: symbol_target(sym),
                 impact: Impact::High,
                 effort: Effort::High,
                 rationale: format!(
@@ -412,17 +417,10 @@ fn analyze_duplication(
         };
         recs.push(Recommendation {
             category: Category::MergeDuplicates,
-            target: format!("{} ↔ {}", sym_vecs[*i].0.name, sym_vecs[*j].0.name),
+            target: format!("{} ↔ {}", sym_vecs[*i].0.id, sym_vecs[*j].0.id),
             impact,
             effort,
-            rationale: format!(
-                "{:.0}% similar. {} ({}) and {} ({}). Extract shared logic.",
-                sim * 100.0,
-                sym_vecs[*i].0.name,
-                sym_vecs[*i].0.file,
-                sym_vecs[*j].0.name,
-                sym_vecs[*j].0.file,
-            ),
+            rationale: format!("{:.0}% similar. Extract shared logic.", sim * 100.0),
         });
     }
 
@@ -456,12 +454,13 @@ fn analyze_dead_code(
         return Ok(());
     }
 
+    // Each dead function by its id, under its file.
     let mut by_file: HashMap<&str, Vec<&str>> = HashMap::new();
     for row in &dead {
         by_file
             .entry(row[2].as_str())
             .or_default()
-            .push(row[1].as_str());
+            .push(row[0].as_str());
     }
 
     for (file, names) in &by_file {
@@ -478,10 +477,10 @@ fn analyze_dead_code(
                 ),
             });
         } else {
-            for name in names {
+            for id in names {
                 recs.push(Recommendation {
                     category: Category::RemoveDeadCode,
-                    target: format!("{} ({})", name, file),
+                    target: id.to_string(),
                     impact: Impact::Low,
                     effort: Effort::Low,
                     rationale: "Zero callers. Safe to remove (verify no dynamic dispatch)."
@@ -533,4 +532,28 @@ pub fn format_recommendations(recs: &[Recommendation], target: Option<&str>) -> 
     }
 
     out
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    /// A recommendation about one symbol names it the way every other output
+    /// does, so it can be handed to the next call.
+    #[test]
+    fn a_complex_function_is_named_by_its_id() {
+        let symbols = [SymbolInfo {
+            id: "src/app.py::Api::handler".into(),
+            name: "handler".into(),
+            kind: "Method".into(),
+            file: "src/app.py".into(),
+            complexity: 25,
+            start_line: 52,
+            end_line: 70,
+        }];
+        let mut recs = Vec::new();
+        analyze_complexity(&symbols, &mut recs);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].target, "Method src/app.py::Api::handler  L52-70");
+    }
 }

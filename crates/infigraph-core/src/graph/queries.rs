@@ -610,7 +610,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             .collect();
 
         let hub_rows = self.raw_query(
-            "MATCH ()-[r:CALLS]->(s:Symbol) RETURN s.name, s.file, count(r) AS calls \
+            "MATCH ()-[r:CALLS]->(s:Symbol) \
+             RETURN s.name, s.file, count(r) AS calls, s.id, s.kind \
              ORDER BY calls DESC LIMIT 10",
         )?;
         let hub_functions: Vec<HubFunction> = hub_rows
@@ -620,6 +621,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
                     name: r.first()?.clone(),
                     file: r.get(1)?.clone(),
                     calls: r.get(2)?.parse().unwrap_or(0),
+                    id: r.get(3)?.clone(),
+                    kind: r.get(4)?.clone(),
                 })
             })
             .collect();
@@ -803,6 +806,7 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
                     name: row.get(1).cloned().unwrap_or_default(),
                     kind: row.get(2).cloned().unwrap_or_default(),
                     start_line: row.get(3).cloned().unwrap_or_default(),
+                    end_line: row.get(4).cloned().unwrap_or_default(),
                     complexity: row.get(5).and_then(|s| s.parse().ok()).unwrap_or(0),
                     params: row.get(6).cloned().unwrap_or_default(),
                     return_type: row.get(7).cloned().unwrap_or_default(),
@@ -1255,6 +1259,8 @@ pub struct FileHotspot {
 
 #[derive(Debug, Serialize)]
 pub struct HubFunction {
+    pub id: String,
+    pub kind: String,
     pub name: String,
     pub file: String,
     pub calls: u64,
@@ -1285,6 +1291,8 @@ pub struct SkeletonSymbol {
     pub name: String,
     pub kind: String,
     pub start_line: String,
+    /// Empty when the backend does not give one.
+    pub end_line: String,
     pub complexity: u32,
     pub params: String,
     pub return_type: String,
@@ -1319,38 +1327,114 @@ pub fn format_skeleton(file: &str, symbols: &[SkeletonSymbol]) -> String {
             String::new()
         };
 
-        let vis_prefix = if s.visibility.is_empty() || s.visibility == "public" {
-            String::new()
+        let vis = match s.visibility.as_str() {
+            "" | "public" => "",
+            vis => vis,
+        };
+        let is_callable = matches!(s.kind.as_str(), "Function" | "Method" | "Test");
+        // After the symbol, what the id does not say: a callable's parameters
+        // and return type, and a visibility that is not public.
+        let signature = if is_callable {
+            let params = if s.params.is_empty() { "()" } else { &s.params };
+            let returns = match s.return_type.as_str() {
+                "" => String::new(),
+                ty => format!(" -> {ty}"),
+            };
+            match vis {
+                "" => format!("  {params}{returns}"),
+                vis => format!("  {vis} {params}{returns}"),
+            }
         } else {
-            format!("{} ", s.visibility)
-        };
-
-        let sig = match s.kind.as_str() {
-            "Function" | "Method" | "Test" => {
-                let p = if s.params.is_empty() { "()" } else { &s.params };
-                let r = if s.return_type.is_empty() {
-                    String::new()
-                } else {
-                    format!(" -> {}", s.return_type)
-                };
-                format!("{vis_prefix}{}{p}{r}", s.name)
-            }
-            "Class" | "Struct" | "Interface" | "Trait" | "Enum" => {
+            if matches!(
+                s.kind.as_str(),
+                "Class" | "Struct" | "Interface" | "Trait" | "Enum"
+            ) {
                 indent_stack.push(s.id.clone());
-                format!("{vis_prefix}{} {}", s.kind.to_lowercase(), s.name)
             }
-            _ => format!("{vis_prefix}{} {}", s.kind, s.name),
+            match vis {
+                "" => String::new(),
+                vis => format!("  {vis}"),
+            }
         };
 
-        out.push_str(&format!("{:>4}: {indent}{sig}\n", s.start_line));
+        let symbol = super::symbol_text::symbol_line(
+            &s.kind,
+            &s.id,
+            s.start_line.parse().unwrap_or(0),
+            s.end_line.parse().unwrap_or(0),
+        );
+        out.push_str(&format!("{indent}{symbol}{signature}\n"));
 
-        if matches!(s.kind.as_str(), "Function" | "Method" | "Test") {
+        if is_callable {
             out.push_str(&format!(
-                "       {indent}# complexity: {} | nesting: {} | stmts: {} | fan-in: {}\n",
+                "{indent}  # complexity: {} | nesting: {} | stmts: {} | fan-in: {}\n",
                 s.complexity, s.nesting, s.stmt_count, s.fan_in
             ));
         }
     }
 
     out
+}
+
+#[cfg(test)]
+mod skeleton_tests {
+    use super::{format_skeleton, SkeletonSymbol};
+
+    fn symbol(id: &str, kind: &str, lines: (&str, &str), parent: &str) -> SkeletonSymbol {
+        SkeletonSymbol {
+            id: id.into(),
+            name: id.rsplit("::").next().unwrap().into(),
+            kind: kind.into(),
+            start_line: lines.0.into(),
+            end_line: lines.1.into(),
+            complexity: 1,
+            params: String::new(),
+            return_type: String::new(),
+            visibility: "public".into(),
+            parent: parent.into(),
+            fan_in: 0,
+            stmt_count: 0,
+            nesting: 0,
+        }
+    }
+
+    /// Every line names its symbol as kind, id, lines; a function's
+    /// parameters and return type follow, and a member sits under its owner.
+    #[test]
+    fn a_skeleton_line_is_the_symbol_then_its_signature() {
+        let mut run = symbol(
+            "src/a.py::Base::run",
+            "Method",
+            ("3", "9"),
+            "src/a.py::Base",
+        );
+        run.params = "(self, n: int)".into();
+        run.return_type = "int".into();
+        run.complexity = 4;
+        run.nesting = 2;
+        run.stmt_count = 5;
+        run.fan_in = 3;
+        let mut helper = symbol("src/a.py::_helper", "Function", ("22", "30"), "");
+        helper.visibility = "private".into();
+        let mut hidden = symbol("src/a.py::_Hidden", "Class", ("34", ""), "");
+        hidden.visibility = "private".into();
+        let symbols = [
+            symbol("src/a.py::Base", "Class", ("1", "20"), ""),
+            run,
+            helper,
+            symbol("src/a.py::LIMIT", "Variable", ("32", "32"), ""),
+            hidden,
+        ];
+        assert_eq!(
+            format_skeleton("src/a.py", &symbols),
+            "# src/a.py\n\n\
+             Class src/a.py::Base  L1-20\n  \
+             Method src/a.py::Base::run  L3-9  (self, n: int) -> int\n    \
+             # complexity: 4 | nesting: 2 | stmts: 5 | fan-in: 3\n\
+             Function src/a.py::_helper  L22-30  private ()\n  \
+             # complexity: 1 | nesting: 0 | stmts: 0 | fan-in: 0\n\
+             Variable src/a.py::LIMIT  L32-32\n\
+             Class src/a.py::_Hidden  L34  private\n"
+        );
+    }
 }

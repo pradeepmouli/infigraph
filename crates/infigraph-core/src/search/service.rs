@@ -3,6 +3,7 @@
 
 use super::{find_containing_symbol, BM25Index};
 use crate::embed;
+use crate::graph::symbol_text;
 use crate::idle_cache::IdleCache;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -484,18 +485,8 @@ fn render_unified(args: &Value, ctx: CachedSearchData, path: &str) -> Result<Str
 
     for r in &symbol_results {
         if let Some(row) = row_map.get(r.symbol_id.as_str()) {
-            let lines = match (
-                row.get(5).filter(|s| !s.is_empty()),
-                row.get(6).filter(|s| !s.is_empty()),
-            ) {
-                (Some(s), Some(e)) => format!(":L{}-{}", s, e),
-                (Some(s), None) => format!(":L{}", s),
-                _ => String::new(),
-            };
-            out.push_str(&format!(
-                "{:.3}  {} {} ({}{})  id={}\n",
-                r.score, row[2], row[1], row[3], lines, r.symbol_id
-            ));
+            out.push_str(&hit_line(row, r.score));
+            out.push('\n');
             if let Some(doc) = row.get(4).filter(|s| !s.is_empty()) {
                 let preview: String = doc.chars().take(120).collect();
                 out.push_str(&format!("       \"{}\"\n", preview));
@@ -515,6 +506,17 @@ fn render_unified(args: &Value, ctx: CachedSearchData, path: &str) -> Result<Str
     ));
 
     Ok(out)
+}
+
+/// A search hit: the symbol of `row` (id, name, kind, file, docstring, first
+/// line, last line), then its score.
+pub fn hit_line(row: &[String], score: f32) -> String {
+    let field = |i: usize| row.get(i).map(String::as_str).unwrap_or("");
+    let line = |i: usize| field(i).parse().unwrap_or(0);
+    symbol_text::with_extra(
+        &symbol_text::symbol_line(field(2), field(0), line(5), line(6)),
+        &format!("score {score:.3}"),
+    )
 }
 
 /// Most lines one search collects from its text leg. Far above any display
@@ -865,18 +867,8 @@ fn render_search_symbols(args: &Value, ctx: CachedSearchData, path: &str) -> Res
     let mut out = String::new();
     for r in &results {
         if let Some(row) = rows.iter().find(|row| row[0] == r.symbol_id) {
-            let lines = match (
-                row.get(5).filter(|s| !s.is_empty()),
-                row.get(6).filter(|s| !s.is_empty()),
-            ) {
-                (Some(s), Some(e)) => format!(":L{}-{}", s, e),
-                (Some(s), None) => format!(":L{}", s),
-                _ => String::new(),
-            };
-            out.push_str(&format!(
-                "{:.3}  {} {} ({}{})  id={}\n",
-                r.score, row[2], row[1], row[3], lines, r.symbol_id
-            ));
+            out.push_str(&hit_line(row, r.score));
+            out.push('\n');
         }
     }
     if out.is_empty() {
@@ -976,16 +968,12 @@ fn render_semantic_search(args: &Value, ctx: CachedSearchData, path: &str) -> Re
     let mut out = format!("Semantic search: '{}'\n\n", query);
     for r in &results {
         if let Some(row) = row_map.get(r.symbol_id.as_str()) {
-            let line = row.get(5).map(|s| s.as_str()).unwrap_or("?");
             let doc = row
                 .get(4)
                 .filter(|s| !s.is_empty())
                 .map(|s| format!("\n     {}", s.chars().take(120).collect::<String>()))
                 .unwrap_or_default();
-            out.push_str(&format!(
-                "{:.3}  {} {} ({}:{}){}\n",
-                r.score, row[2], row[1], row[3], line, doc
-            ));
+            out.push_str(&format!("{}{}\n", hit_line(row, r.score), doc));
         }
     }
     if out.trim_end().ends_with('\'') {
@@ -1484,7 +1472,7 @@ mod text_match_tests {
     /// looking.
     #[test]
     fn a_changed_file_is_in_scope_when_the_answer_shows_it_or_the_caller_looks_there() {
-        let answer = "1.000  Function f (src/a.rs:L1-9)  id=src/a.rs::f\nsrc/data.py:3: x\n";
+        let answer = "Function src/a.rs::f  L1-9  (score 1.000)\nsrc/data.py:3: x\n";
 
         // Shown in the answer: always.
         assert!(changed_file_in_scope(
@@ -1635,4 +1623,41 @@ fn merge_ranked(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     results
+}
+
+#[cfg(test)]
+mod hit_line_tests {
+    use super::hit_line;
+
+    fn row(fields: &[&str]) -> Vec<String> {
+        fields.iter().map(|f| f.to_string()).collect()
+    }
+
+    #[test]
+    fn a_hit_is_its_symbol_then_its_score() {
+        let hit = row(&[
+            "src/a.rs::T::f",
+            "f",
+            "Method",
+            "src/a.rs",
+            "Does f.",
+            "3",
+            "9",
+        ]);
+        assert_eq!(
+            hit_line(&hit, 0.8651),
+            "Method src/a.rs::T::f  L3-9  (score 0.865)"
+        );
+    }
+
+    #[test]
+    fn a_hit_without_lines_has_none() {
+        let no_end = row(&["src/a.rs::f", "f", "Function", "src/a.rs", "", "3", ""]);
+        assert_eq!(
+            hit_line(&no_end, 1.0),
+            "Function src/a.rs::f  L3  (score 1.000)"
+        );
+        let short = row(&["src/a.rs::f", "f", "Function", "src/a.rs"]);
+        assert_eq!(hit_line(&short, 1.0), "Function src/a.rs::f  (score 1.000)");
+    }
 }

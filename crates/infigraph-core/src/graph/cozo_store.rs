@@ -177,6 +177,7 @@ impl CozoStore {
                     name: dv_str(&row[1]),
                     kind: dv_str(&row[2]),
                     start_line: dv_str(&row[3]),
+                    end_line: String::new(),
                     complexity: dv_u32(&row[4]),
                     params: dv_str(&row[5]),
                     return_type: dv_str(&row[6]),
