@@ -16,6 +16,7 @@ use infigraph_mcp::tools::graph::{
     tool_get_code_snippet, tool_get_complexity, tool_get_doc_context, tool_get_skeleton,
     tool_get_symbols_in_file, tool_get_test_coverage, tool_get_type_hierarchy,
 };
+use infigraph_mcp::tools::memory_context::tool_memory_context;
 use infigraph_mcp::tools::search::{tool_search, tool_search_symbols, tool_semantic_search};
 
 mod support;
@@ -278,4 +279,18 @@ fn a_search_hit_is_the_symbol_then_its_score() {
         );
         assert!(!out.contains("id="), "{name}: {out}");
     }
+}
+
+/// `memory_context` heads each symbol with its id as the graph has it, not
+/// with the file and the bare name put together: a method's id has its owner.
+#[test]
+fn memory_context_heads_a_method_with_its_real_id() {
+    let dir = shop();
+    let out = tool_memory_context(&args(
+        dir.path(),
+        json!({"query": "basket add item", "file": "src/shop.py", "sources": "code"}),
+    ))
+    .unwrap();
+    assert_has(&out, "#### src/shop.py::Basket::add (");
+    assert!(!out.contains("#### src/shop.py::add ("), "{out}");
 }
