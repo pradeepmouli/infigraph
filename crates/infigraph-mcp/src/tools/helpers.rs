@@ -157,6 +157,55 @@ pub fn ignored_args_note(tool_name: &str, ignored: &[String]) -> Option<String> 
     ))
 }
 
+/// Names agents send for a parameter in place of the advertised one. A
+/// tool's schema is often not in the agent's prompt when it calls (deferred
+/// tool loading), so it writes the name another tool uses: `symbol` for
+/// `symbol_id`, `file_path` for `file`. Unlike a near-miss of `path`, each
+/// has one possible meaning, so the call is answered instead of refused.
+const ARG_ALIASES: &[(&str, &[&str])] = &[
+    ("symbol_id", &["symbol"]),
+    ("symbol", &["symbol_id"]),
+    ("file", &["file_path"]),
+];
+
+/// Reads each argument sent under an alias (`ARG_ALIASES`) as the advertised
+/// parameter, when the tool advertises that parameter, the call does not
+/// give it, and the tool does not advertise the alias itself. Returns the
+/// arguments and one "`alias` as `name`" entry per rename.
+pub fn apply_arg_aliases(tool_name: &str, mut args: Value) -> (Value, Vec<String>) {
+    let mut renamed = Vec::new();
+    let Some(valid) = advertised_keys(tool_name) else {
+        return (args, renamed);
+    };
+    let listed = |k: &str| valid.iter().any(|v| v == k);
+    if let Some(given) = args.as_object_mut() {
+        for (wanted, aliases) in ARG_ALIASES {
+            if !listed(wanted) || given.contains_key(*wanted) {
+                continue;
+            }
+            for alias in aliases.iter().filter(|a| !listed(a)) {
+                if let Some(value) = given.remove(*alias) {
+                    given.insert((*wanted).to_string(), value);
+                    renamed.push(format!("`{alias}` as `{wanted}`"));
+                    break;
+                }
+            }
+        }
+    }
+    (args, renamed)
+}
+
+/// The footer line for the renames `apply_arg_aliases` made.
+pub fn renamed_args_note(tool_name: &str, renamed: &[String]) -> Option<String> {
+    if renamed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\u{2139} `{tool_name}` read {}; send the advertised name next time",
+        renamed.join(", ")
+    ))
+}
+
 /// Scope a tool call to its project, once, before anything acts on it
 /// (#196). Every tool's `path` names the project the call is about, but
 /// agents pass whatever directory they are working in, and each helper that
