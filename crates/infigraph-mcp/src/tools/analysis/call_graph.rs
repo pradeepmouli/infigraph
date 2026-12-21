@@ -3,7 +3,7 @@ use infigraph_core::graph::{find_dead_code, trace, GraphBackend};
 use serde_json::Value;
 use std::path::Path;
 
-use super::super::helpers::{open_prism, path_scope, save_analysis};
+use super::super::helpers::{depth_arg, open_prism, path_scope, save_analysis};
 
 /// Names referenced anywhere in a `.xaml` file's markup — command bindings
 /// (`Command="{x:Static ...}"`, `{Binding SomeCommand}`) and event-sink
@@ -88,12 +88,6 @@ pub fn tool_detect_dead_code(args: &Value) -> Result<String> {
         Ok(receipt) => Ok(receipt),
         Err(_) => Ok(out),
     }
-}
-
-fn depth_arg(args: &Value, default: u32) -> u32 {
-    args.get("depth")
-        .and_then(Value::as_u64)
-        .map_or(default, |d| d.min(u64::from(trace::MAX_DEPTH)) as u32)
 }
 
 pub fn tool_trace_callers(args: &Value) -> Result<String> {

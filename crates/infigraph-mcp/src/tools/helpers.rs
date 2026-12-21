@@ -1,3 +1,4 @@
+use infigraph_core::graph::trace;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -561,4 +562,11 @@ pub fn glob_match_inner(glob: &[char], path: &[char]) -> bool {
         (Some(g), Some(p)) if g.eq_ignore_ascii_case(p) => glob_match_inner(&glob[1..], &path[1..]),
         _ => false,
     }
+}
+
+/// The `depth` argument of a call-graph walk, held to what the walk can do.
+pub(crate) fn depth_arg(args: &Value, default: u32) -> u32 {
+    args.get("depth")
+        .and_then(Value::as_u64)
+        .map_or(default, |d| d.min(u64::from(trace::MAX_DEPTH)) as u32)
 }
