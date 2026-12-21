@@ -2,6 +2,8 @@
 
 **Date:** 2026-12-21
 **Status:** Draft for review. Nothing here is built.
+**Revised:** 2026-12-21, after measurements on a machine with ten worktrees
+of one repo, and after finding that Part 1 already exists. See "Revisions".
 **Scope:** Local (Kuzu/DaemonKuzu) mode only, like the worktree lifecycle
 design (`2026-08-09-worktree-lifecycle-hooks-design.md`).
 
@@ -20,12 +22,12 @@ The question this note answers: what should worktrees of one repo share, and
 what should they not.
 
 Separately, a usage sample of Claude Code sessions on indexed projects (9,084
-tool calls, 2026-11-15 to 2026-12-21) shows a correctness gap that sharing
-does not touch: 469 of 1,266 infigraph calls gave no `path`, and of the 797
-that did, 683 pointed at a linked worktree. A call with no `path` is answered
-by the project the MCP server was launched in (`scope_to_project`,
+tool calls, 2026-11-15 to 2026-12-21) shows how often the checkout question
+comes up: 469 of 1,266 infigraph calls gave no `path`, and of the 797 that
+did, 683 pointed at a linked worktree. A call with no `path` is answered by
+the project the MCP server was launched in (`scope_to_project`,
 `startup_project`). Whether the 469 hit the checkout the session was editing
-was not measured; nothing in the answer says which checkout it came from.
+was not measured.
 
 ## What the daemon logs say
 
@@ -108,36 +110,32 @@ User, 2026-12-21:
 Mine, for review:
 
 2. Share vector storage only. No shared parse cache, no shared embedding
-   cache, no shared graph.
+   cache, no shared graph. (The graph part is reopened; see "The graph: two
+   options".)
 3. Share by linking files that are never modified, not by a store that
    several daemons write. No cross-daemon lock, no garbage collector; the
    filesystem's link count is the reference count.
-4. Part 1 (answers name their checkout) ships first and on its own. It is
-   small and it is about correct answers, not cost.
-5. Nothing in Part 2 or 3 is built until the measurements below are taken on
-   a machine that runs several worktrees.
+4. ~~Part 1 (answers name their checkout) ships first and on its own.~~
+   Withdrawn: it already exists (see Part 1).
+5. ~~Nothing in Part 2 or 3 is built until the measurements below are
+   taken.~~ Taken on 2026-12-21; see "Measured".
 
 ## Design
 
-### Part 1: an answer names its checkout
+### Part 1: an answer names its checkout (already built)
 
-`scope_to_project` is the one place an omitted `path` becomes "this server's
-own project". When that happens and the project's repo has linked worktrees
-(`worktree::linked_worktrees`, which costs a stat when there are none), the
-answer starts with one line:
+The first draft of this note proposed a line naming the checkout on answers
+to calls with no `path`. That was a miss: the fork has had it since
+2026-11-15 (cd2be79, `health::unnamed_root_notice`). A call with no `path`,
+answered for a project that has linked worktrees, carries a footer line
+saying which project answered, how many linked worktrees it has and which
+are indexed, at most once per 30 minutes per project
+(`ROOT_NOTICE_REPEAT_AFTER`). In the usage sample the line appears in 12 of
+the 13 sessions.
 
-```
-[checkout: <directory name> on <branch>, <n> other worktrees; pass `path` for another]
-```
-
-- Only when `path` was omitted and the repo has linked worktrees. A call that
-  names its checkout, or a repo with one checkout, gets nothing.
-- Directory name and branch only, never an absolute path.
-- Attached the way the stale banner is, so it obeys the same size rules.
-
-This does not change which checkout answers. Changing the default (for
-example to the worktree named by the session's working directory) needs a
-signal the MCP server does not have today, and is left out.
+Nothing is proposed here. Whether sessions act on the line (the 469 calls
+with no `path` happened with it in place) is a question for the usage
+audit, not for this design.
 
 ### Part 2: vector files become a base and a delta
 
@@ -207,9 +205,37 @@ about the graph file). Enforcement:
 - a test opens a store, clones it, runs updates and a compaction on both
   sides, and asserts the other side's results never change.
 
-### What stays per worktree
+### The graph: two options (open)
 
-**The graph.** Not shared, not linked.
+The first draft kept the graph per worktree and stopped there. The
+measurements above, and a look at how another tool handles it, reopen that.
+
+GitNexus documents a shared store for linked worktrees: one immutable graph
+per commit, a private graph for a checkout that has local edits, and a parse
+cache keyed by path and content hash. Cross-file resolution still runs over
+all current facts. It does not merge worktrees into one graph. (Read from its
+architecture document, a copy dated 2026-11-23.)
+
+1. **Graphs shared by commit.** A clean checkout on a commit that is already
+   indexed opens that commit's graph read-only; a checkout with edits keeps a
+   private graph, as today. Small. Saves nothing for a worktree that is being
+   edited, which is every indexed worktree in the measurements.
+2. **One graph per repo.** Facts that depend only on a file's content
+   (symbols, definitions) are stored once per file version; a worktree is the
+   set of file versions it holds; resolved edges are per worktree or carry
+   the versions they depend on. One store and one daemon per repo. Saves most
+   of the graph disk and most of the buffer pools, at the cost of a schema
+   change, a membership filter in every query, one writer for all worktrees,
+   and one crash stopping all of them.
+
+Which of the two to design is with the user. Until that is answered, Part 3
+is on hold, because option 2 replaces it: with one store per repo there is
+nothing to link. Part 2 holds under either.
+
+### What stays per worktree today
+
+**The graph.** Not shared, not linked, pending the choice above. The reasons
+the first draft gave:
 
 - Edges are resolved against the whole tree. One changed file can change
   edges in files that did not change, so a per-file overlay on a shared graph
@@ -228,9 +254,39 @@ about the graph file). Enforcement:
 would share little (the embedder table, thread pools) and would put every
 checkout behind one process's crashes.
 
-## Measure first
+## Measured
 
-On a machine with several worktrees of one repo, before building Part 2 or 3:
+Taken read-only on 2026-12-21 on a machine with ten worktrees of one repo
+(six of them indexed), all on one APFS volume. Numbers as reported by the
+session that took them.
+
+- **Disk.** The six indexed checkouts hold 3.6 GB of live graph files, 1.4 GB
+  of `embeddings.bin` and 1.2 GB of HNSW indexes. Vectors per checkout: 153,000
+  to 265,000. Two checkouts have no HNSW file.
+- **Leftover graph copies.** `code.kuzu.previous.*` files in the same six
+  checkouts add 6.2 GB, more than the live graphs. That is retention, not
+  sharing, and is the largest single item on a volume that was 97% full.
+- **Divergence.** Four of the five indexed worktrees differ from the main
+  branch by 4 to 29 files out of about 6,600. One differs by 908.
+- **Update cost over 24 hours.** In every checkout, write + HNSW is the
+  largest phase of embedding updates and embed the smallest (for example
+  5,170 s of 6,685 s in one worktree). In drains, upsert is the largest phase
+  and resolve the second.
+- **Memory.** Five daemons of that repo held 2.7, 2.2, 1.0, 0.7 and 0.3 GB;
+  the two largest were importing SCIP.
+- **Not measured.** Whether the copy made by `worktree init` is
+  copy-on-write (it needs a new worktree). Indexed file counts.
+
+What this changes:
+
+- Gate for Part 2 is met: rewriting vector files is still most of an
+  embedding update after the vector cut.
+- Gate for Part 3 is met on divergence (most worktrees are far under the
+  compaction limit) but vectors are the smaller prize: 2.6 GB against 3.6 GB
+  of graphs.
+- The graph is therefore back on the table. See "The graph: two options".
+
+The measurements as first listed:
 
 1. **Disk per checkout.** `ls -l .infigraph/embeddings.bin
    .infigraph/hnsw_index.usearch` and the size of the graph file, in the main
@@ -259,9 +315,8 @@ On a machine with several worktrees of one repo, before building Part 2 or 3:
 
 ## Not in this design
 
-- A shared graph or a base-plus-overlay graph. Revisit only if measurement 1
-  and 2 show graph disk is the dominant cost and is not already cloned.
-- One daemon for all worktrees of a repo.
+- The design of either graph option. This note only names them; the chosen
+  one gets its own note.
 - Reusing SCIP output across worktrees. Among the same quoted log lines, 21
   SCIP imports took 752 s, more than the drains and embedding updates
   together, and each worktree runs its own. Whether a worktree should enrich
@@ -294,8 +349,7 @@ On a machine with several worktrees of one repo, before building Part 2 or 3:
 
 ## Open questions
 
-1. Part 1: should the line appear on every answer with no `path`, or once per
-   MCP process and again when the branch changes?
+1. The graph: option 1 or option 2 above.
 2. Part 2: is one tenth the right compaction limit when the delta is scanned
    on every search, or should it be a row count?
 3. Part 3: link on `infigraph clone` in general, or only when source and
@@ -303,8 +357,6 @@ On a machine with several worktrees of one repo, before building Part 2 or 3:
 
 ## Tests
 
-- Part 1: a call with no `path` in a repo with a linked worktree carries the
-  line; a call with `path`, and a repo with one checkout, do not.
 - Part 2: update, search and compaction give the same ids and scores as a
   brute-force scan of the same vectors; an update that changes one file
   writes only `delta.vec`; migration from `embeddings.bin` keeps every
@@ -313,3 +365,11 @@ On a machine with several worktrees of one repo, before building Part 2 or 3:
 - Part 3: the clone links base files on one volume and copies across
   volumes; nothing outside the link list is ever linked; updates and
   compaction on either side leave the other side's search results unchanged.
+
+## Revisions
+
+- 2026-12-21, first draft: proposed Part 1 as new work, kept the graph per
+  worktree, and gated Parts 2 and 3 on measurements.
+- 2026-12-21, revised: Part 1 withdrawn (already built in cd2be79);
+  measurements added; the graph reopened with two options; Part 3 on hold
+  until one is chosen.
