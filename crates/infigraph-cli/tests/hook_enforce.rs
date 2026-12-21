@@ -1,6 +1,9 @@
 //! Runs the Claude Code enforcement hook (`infigraph-enforce.sh`) the way
-//! Claude Code does -- a tool call as JSON on stdin, a deny as JSON on stdout
-//! -- to hold the two checks it makes on a file path to what they say:
+//! Claude Code does -- a tool call as JSON on stdin, a deny or a changed tool
+//! input as JSON on stdout -- to hold what it does with a search (the Grep
+//! tool is denied over indexed code; a `grep`/`rg` in Bash never is, and one
+//! over the tree is rewritten into `infigraph grep`) and the two checks it
+//! makes on a file path to what they say:
 //!
 //! * a Read of source code is denied, a Read of anything else is not;
 //! * a Write/Edit of a *test* in the project is denied until
@@ -24,8 +27,19 @@ fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok()
 }
 
-/// A project (with `.infigraph/`) and a `pgrep` that says an MCP server is
-/// running: the hook allows everything when none is.
+/// What the hook answered.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    /// Nothing: the call runs as written.
+    AsWritten,
+    Denied(String),
+    /// A Bash call's command, changed.
+    Rewritten(String),
+}
+
+/// A project (with `.infigraph/`), a `pgrep` that says an MCP server is
+/// running (the hook allows everything when none is) and the `infigraph` this
+/// crate builds on `PATH`.
 struct Fixture {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -44,6 +58,7 @@ impl Fixture {
         std::fs::write(&pgrep, "#!/bin/sh\nexit 0\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&pgrep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_infigraph"), bin.join("infigraph")).unwrap();
         Fixture {
             _dir: dir,
             root,
@@ -51,15 +66,26 @@ impl Fixture {
         }
     }
 
-    /// Whether the hook denies a tool call given as the JSON Claude Code
-    /// sends it (`cwd` is added).
-    fn denies_input(&self, mut input: serde_json::Value) -> bool {
-        input["cwd"] = serde_json::json!(self.root);
-        let path = format!(
+    /// `PATH` with the fixture's `pgrep` and `infigraph` first.
+    fn path(&self) -> String {
+        format!(
             "{}:{}",
             self.bin.display(),
             std::env::var("PATH").unwrap_or_default()
-        );
+        )
+    }
+
+    /// Whether the hook denies a tool call given as the JSON Claude Code
+    /// sends it (`cwd` is added).
+    fn denies_input(&self, input: serde_json::Value) -> bool {
+        matches!(self.answer(input), Answer::Denied(_))
+    }
+
+    /// What the hook answers to a tool call given as the JSON Claude Code
+    /// sends it (`cwd` is added).
+    fn answer(&self, mut input: serde_json::Value) -> Answer {
+        input["cwd"] = serde_json::json!(self.root);
+        let path = self.path();
         let mut child = Command::new("bash")
             .arg(hook())
             .current_dir(&self.root)
@@ -76,7 +102,33 @@ impl Fixture {
             .write_all(input.to_string().as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
-        String::from_utf8_lossy(&out.stdout).contains("\"deny\"")
+        let out = String::from_utf8_lossy(&out.stdout);
+        if out.trim().is_empty() {
+            return Answer::AsWritten;
+        }
+        let decision: serde_json::Value = serde_json::from_str(&out).expect("the hook prints JSON");
+        let decision = &decision["hookSpecificOutput"];
+        match decision["permissionDecision"].as_str() {
+            Some("deny") => Answer::Denied(
+                decision["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            // A rewrite carries no decision of its own: the changed command
+            // goes through the session's permission rules like any other.
+            None => {
+                // `updatedInput` replaces the whole input: the rest is kept.
+                assert_eq!(decision["updatedInput"]["description"], "kept", "{out}");
+                Answer::Rewritten(
+                    decision["updatedInput"]["command"]
+                        .as_str()
+                        .expect("a changed command")
+                        .to_string(),
+                )
+            }
+            other => panic!("unexpected permission decision {other:?}: {out}"),
+        }
     }
 
     /// Whether the hook denies `tool` on `file`.
@@ -87,10 +139,11 @@ impl Fixture {
         }))
     }
 
-    fn bash_denied(&self, command: &str) -> bool {
-        self.denies_input(serde_json::json!({
+    /// What the hook answers to a Bash call of `command`.
+    fn bash(&self, command: &str) -> Answer {
+        self.answer(serde_json::json!({
             "tool_name": "Bash",
-            "tool_input": { "command": command },
+            "tool_input": { "command": command, "description": "kept" },
         }))
     }
 
@@ -212,84 +265,255 @@ fn a_read_is_denied_for_source_code_and_allowed_for_everything_else() {
 /// project tree by default, or a target the hook cannot determine. Docs,
 /// configs, files outside the project, ignored directories and stdin are not
 /// denied.
+/// `infigraph grep --like <tool> --` in place of the command word.
+fn via(tool: &str) -> String {
+    format!("infigraph grep --like {tool} --")
+}
+
+/// A `grep`/`rg` in Bash is never denied. One over the tree of indexed code,
+/// whose answer the agent reads and `infigraph grep` gives exactly, is
+/// rewritten; every other runs as written.
 #[test]
-fn a_search_is_denied_only_where_it_can_reach_source_code() {
+fn a_bash_search_is_never_denied_and_a_tree_search_of_code_is_rewritten() {
     if !have("jq") {
         eprintln!("skipped: jq is not installed");
         return;
     }
     let f = Fixture::new().with_search_files();
-    let bash_cases: &[(bool, &str)] = &[
-        // Non-code targets, outside the project, ignored, stdin.
-        (false, "grep -n foo README.md"),
-        (false, "grep foo Cargo.toml"),
-        (false, "rg foo package.json"),
-        (false, "grep -rn foo docs/a.md"),
-        (false, "grep foo /etc/hosts"),
-        (false, "grep foo ~/.zshrc"),
-        (false, "grep -r foo node_modules"),
-        (false, "cat README.md | grep foo"),
-        (false, "git log --oneline | rg fix"),
-        (false, "grep foo < README.md"),
-        (false, "grep foo <<EOF\nline\nEOF"),
-        (false, "grep -e foo -e bar README.md"),
-        (false, "grep -A 3 foo README.md"),
-        (false, "grep foo README.md > /tmp/out"),
-        (false, "grep foo README.md 2>&1"),
-        // A glob, include or type that holds it to non-code.
-        (false, "grep -r --include=*.md foo docs"),
-        (false, "rg -g \"*.md\" foo"),
-        (false, "rg -t md foo"),
-        (false, "git grep foo -- '*.md'"),
-        // A command word that is not a search.
-        (false, "echo grep is great"),
-        (false, "gh issue create --title \"grep is blocked\""),
-        (false, "cargo build --release"),
-        (false, ""),
-        // Source code, a directory, the project tree.
-        (true, "grep foo src/main.rs"),
-        (true, "grep \"foo bar\" src/main.rs"),
-        (true, "grep foo README.md src/main.rs"),
-        (true, "grep foo < src/main.rs"),
-        (true, "grep -r foo ."),
-        (true, "grep -r foo docs"),
-        (true, "grep -rn foo not_there"),
-        (false, "grep -r --include=*.md foo not_there"),
-        (true, "rg foo"),
-        (true, "rg foo README.md src/"),
-        (true, "rg -g \"*\" foo"),
-        (true, "rg -t rust foo"),
-        (true, "git grep foo"),
-        (true, "git grep foo -- src/"),
-        (true, "grep foo README.md; grep foo src/main.rs"),
-        // Targets the hook cannot determine.
-        (true, "grep foo \"$FILE\""),
-        // Brace expansion: the shell expands what the hook cannot judge.
-        (true, "grep foo {README.md,src/main.rs}"),
-        (true, "grep foo src/{a,b}.rs"),
-        (true, "grep foo docs/{a,b}.md"),
-        (true, "grep foo < {README.md,src/main.rs}"),
-        // The pattern is not a target, quoted or not.
-        (false, "grep 'a{2}' README.md"),
-        (false, "grep a{2} README.md"),
-        // A process substitution is another command's output, like a pipe.
-        (false, "grep foo <(cat src/main.rs)"),
-        // A joined `-tmd` is not parsed as a type: the tree is unrestricted.
-        (true, "rg -tmd foo"),
-        (true, "grep foo $(ls)"),
-        (true, "grep foo \"src/main.rs"),
-        (true, "ls | xargs grep foo"),
-        (true, "for f in a b; do grep -n foo \"$f\"; done"),
+    let (grep, rg) = (via("grep"), via("rg"));
+
+    // Rewritten: (the command, the same with its searches answered here).
+    let rewritten: &[(&str, String)] = &[
+        // A directory, the project tree.
+        ("grep -r foo .", format!("{grep} -r foo .")),
+        ("grep -rn foo docs", format!("{grep} -rn foo docs")),
+        (
+            "grep -rn foo not_there",
+            format!("{grep} -rn foo not_there"),
+        ),
+        ("rg foo", format!("{rg} foo")),
+        ("rg foo README.md src/", format!("{rg} foo README.md src/")),
+        ("rg -g \"*\" foo", format!("{rg} -g \"*\" foo")),
+        ("rg -t rust foo", format!("{rg} -t rust foo")),
+        // Quoting is left exactly as written: only the command word changes.
+        (
+            "grep -rn \"foo bar\" src --include='*.rs'",
+            format!("{grep} -rn \"foo bar\" src --include='*.rs'"),
+        ),
+        (
+            "rg -n 'it'\"'\"'s' src",
+            format!("{rg} -n 'it'\"'\"'s' src"),
+        ),
+        (
+            "rg -n \"é×\" src; rg ü src",
+            format!("{rg} -n \"é×\" src; {rg} ü src"),
+        ),
+        // Output the agent reads: straight, or through head, tail and cut.
+        (
+            "rg -n foo src | head -20",
+            format!("{rg} -n foo src | head -20"),
+        ),
+        (
+            "rg -n foo src 2>/dev/null | cut -c1-200 | tail -5",
+            format!("{rg} -n foo src 2>/dev/null | cut -c1-200 | tail -5"),
+        ),
+        ("rg -n foo src 2>&1", format!("{rg} -n foo src 2>&1")),
+        (
+            "rg -n foo src |\n  head -3",
+            format!("{rg} -n foo src |\n  head -3"),
+        ),
+        ("rg -n foo \\\n  src", format!("{rg} -n foo \\\n  src")),
+        // Each search of a longer command by itself; the rest untouched.
+        (
+            "cd sub && rg -n foo src; echo \"rg foo\"; grep -rn bar . || true",
+            format!("cd sub && {rg} -n foo src; echo \"rg foo\"; {grep} -rn bar . || true"),
+        ),
+        (
+            "grep foo README.md; rg foo; grep foo src/main.rs",
+            format!("grep foo README.md; {rg} foo; grep foo src/main.rs"),
+        ),
+        (
+            "cat <<EOF\nrg foo src\nEOF\nrg -n foo src",
+            format!("cat <<EOF\nrg foo src\nEOF\n{rg} -n foo src"),
+        ),
+        (
+            "INFIGRAPH_GREP_ALL=1 rg -n foo src",
+            format!("INFIGRAPH_GREP_ALL=1 {rg} -n foo src"),
+        ),
+        ("time rg foo src", format!("time {rg} foo src")),
     ];
-    for (denied, command) in bash_cases {
+    for (command, expected) in rewritten {
         assert_eq!(
-            f.bash_denied(command),
-            *denied,
-            "`{command}` should be {}",
-            if *denied { "denied" } else { "allowed" }
+            f.bash(command),
+            Answer::Rewritten(expected.clone()),
+            "`{command}`"
         );
     }
 
+    let as_written: &[&str] = &[
+        // Non-code targets, outside the project, ignored, stdin.
+        "grep -n foo README.md",
+        "grep foo Cargo.toml",
+        "rg foo package.json",
+        "grep -rn foo docs/a.md",
+        "grep foo /etc/hosts",
+        "grep foo ~/.zshrc",
+        "grep -r foo node_modules",
+        "cat README.md | grep foo",
+        "git log --oneline | rg fix",
+        "grep foo < README.md",
+        "grep foo <<EOF\nline\nEOF",
+        "grep -e foo -e bar README.md",
+        "grep -A 3 foo README.md",
+        "grep foo README.md > /tmp/out",
+        "grep foo README.md 2>&1",
+        // A glob, include or type that holds it to non-code.
+        "grep -r --include=*.md foo docs",
+        "grep -r --include=*.md foo not_there",
+        "rg -g \"*.md\" foo",
+        "rg -t md foo",
+        "git grep foo -- '*.md'",
+        // A command word that is not a search.
+        "echo grep is great",
+        "gh issue create --title \"grep is blocked\"",
+        "cargo build --release",
+        "",
+        // Named files: their lines are a read, not a search of the tree.
+        "grep foo src/main.rs",
+        "grep \"foo bar\" src/main.rs",
+        "grep foo README.md src/main.rs",
+        "rg -n foo src/main.rs",
+        "grep foo < src/main.rs",
+        // Output another command parses, a file, a substitution, a subshell.
+        "rg -n foo src | wc -l",
+        "rg -l foo src | xargs sed -i s/a/b/",
+        "rg -n foo src | head -5 | sort",
+        "rg -n foo src \\\n  | wc -l",
+        "rg -n foo src > /tmp/out",
+        "rg -n foo src &> /tmp/out",
+        "for f in $(rg -l foo src); do echo \"$f\"; done",
+        "(rg -n foo src)",
+        // Arguments `infigraph grep` does not answer exactly.
+        "grep -rn -A 3 foo src",
+        "grep -rvn foo src",
+        "rg -U foo src",
+        "rg -tmd foo",
+        "grep -rn '\\(a\\)\\1' src",
+        "grep -rn \"multi\nline\" src",
+        // Not a plain grep or rg: a path, another tool, a wrapper.
+        "/usr/bin/grep -rn foo src",
+        "git grep foo",
+        "git grep foo -- src/",
+        "ls | xargs grep foo",
+        // Targets the hook cannot determine.
+        "grep foo \"$FILE\"",
+        "grep -rn foo \"$DIR\"",
+        "grep foo {README.md,src/main.rs}",
+        "grep foo src/{a,b}.rs",
+        "grep foo < {README.md,src/main.rs}",
+        "grep foo $(ls)",
+        "grep foo \"src/main.rs",
+        "for f in a b; do grep -n foo \"$f\"; done",
+        // The pattern is not a target, quoted or not.
+        "grep 'a{2}' README.md",
+        "grep a{2} README.md",
+        // A process substitution is another command's output, like a pipe.
+        "grep foo <(cat src/main.rs)",
+    ];
+    for command in as_written {
+        assert_eq!(f.bash(command), Answer::AsWritten, "`{command}`");
+    }
+}
+
+/// The rewritten command, run by the shell where the agent's would have run,
+/// prints what the grep would have: the same lines, the same exit status.
+#[test]
+fn a_rewritten_search_prints_what_the_grep_would_have() {
+    if !have("jq") {
+        return;
+    }
+    let f = Fixture::new().with_search_files();
+    std::fs::write(f.root.join("src/lib.rs"), "fn one() {}\nfn two() {}\n").unwrap();
+    let run = |command: &str| {
+        let Answer::Rewritten(rewritten) = f.bash(command) else {
+            panic!("`{command}` was not rewritten");
+        };
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&rewritten)
+            .current_dir(&f.root)
+            .env("PATH", f.path())
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+
+    let (status, out, err) = run("rg -n 'fn (one|main)' src");
+    assert_eq!(
+        (status, out.as_str(), err.as_str()),
+        (
+            Some(0),
+            "src/lib.rs:1:fn one() {}\nsrc/main.rs:1:fn main() {}\n",
+            ""
+        )
+    );
+    // A basic pattern, in grep's own dialect; what `grep -r` would also have
+    // searched and this does not is said once.
+    let (status, out, err) = run("grep -rn 'fn \\(one\\|two\\)' . | head -1");
+    assert_eq!(
+        (status, out.as_str()),
+        (Some(0), "src/lib.rs:1:fn one() {}\n")
+    );
+    assert!(
+        err.contains("hidden and ignored files were not searched"),
+        "{err}"
+    );
+    let (status, out, _) = run("rg -l fn");
+    assert_eq!(
+        (status, out.as_str()),
+        (Some(0), "src/lib.rs\nsrc/main.rs\n")
+    );
+    // No match: grep's exit status, so `|| echo none` still works.
+    let (status, out, _) = run("rg -n absent src || echo none");
+    assert_eq!((status, out.as_str()), (Some(0), "none\n"));
+}
+
+/// Without `infigraph` on `PATH` (or with one too old to have `grep`) there
+/// is nothing to rewrite into: the search runs as written, not denied.
+#[test]
+fn without_infigraph_on_path_a_search_runs_as_written() {
+    if !have("jq") {
+        return;
+    }
+    let f = Fixture::new().with_search_files();
+    std::fs::remove_file(f.bin.join("infigraph")).unwrap();
+    if have("infigraph") {
+        eprintln!("skipped: an infigraph is installed on this machine");
+        return;
+    }
+    assert_eq!(f.bash("rg foo"), Answer::AsWritten);
+    std::fs::write(f.bin.join("infigraph"), "#!/bin/sh\nexit 2\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        f.bin.join("infigraph"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(f.bash("rg foo"), Answer::AsWritten);
+}
+
+/// The Grep tool cannot be rewritten into another tool: over indexed code it
+/// is denied, unless it names files only.
+#[test]
+fn the_grep_tool_is_denied_only_over_a_tree_that_can_hold_source_code() {
+    if !have("jq") {
+        return;
+    }
+    let f = Fixture::new().with_search_files();
     let grep_tool_cases: &[(bool, serde_json::Value)] = &[
         (
             false,
@@ -298,6 +522,11 @@ fn a_search_is_denied_only_where_it_can_reach_source_code() {
         (false, serde_json::json!({"pattern": "foo", "glob": "*.md"})),
         (false, serde_json::json!({"pattern": "foo", "type": "md"})),
         (false, serde_json::json!({"pattern": "foo", "path": "/etc"})),
+        // A named source file: its lines are a read.
+        (
+            false,
+            serde_json::json!({"pattern": "foo", "path": "src/main.rs"}),
+        ),
         (true, serde_json::json!({"pattern": "foo"})),
         (true, serde_json::json!({"pattern": "foo", "path": "src"})),
         (true, serde_json::json!({"pattern": "foo", "type": "rust"})),
@@ -313,41 +542,22 @@ fn a_search_is_denied_only_where_it_can_reach_source_code() {
     }
 }
 
-/// The denial still names the tool to use, and says how a search of non-code
-/// files gets through.
+/// The denial still names the tool to use, and says what gets through.
 #[test]
 fn a_denied_search_names_the_tool_and_the_way_through() {
     if !have("jq") {
         return;
     }
     let f = Fixture::new().with_search_files();
-    let input = serde_json::json!({
-        "tool_name": "Bash",
-        "cwd": f.root,
-        "tool_input": { "command": "grep foo src/main.rs" },
-    });
-    let path = format!(
-        "{}:{}",
-        f.bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut child = Command::new("bash")
-        .arg(hook())
-        .env("PATH", path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.to_string().as_bytes())
-        .unwrap();
-    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
-    assert!(out.contains("mcp__infigraph__search"), "{out}");
-    assert!(out.contains("--include='*.md'"), "{out}");
-    assert!(out.contains("do not work around this hook"), "{out}");
+    let Answer::Denied(reason) = f.answer(serde_json::json!({
+        "tool_name": "Grep",
+        "tool_input": { "pattern": "foo", "path": "src" },
+    })) else {
+        panic!("a Grep of a source directory is denied");
+    };
+    assert!(reason.contains("mcp__infigraph__search"), "{reason}");
+    assert!(reason.contains("a search of named files"), "{reason}");
+    assert!(reason.contains("do not work around this hook"), "{reason}");
 }
 
 /// The hook failing is not a denial: input it cannot read allows.

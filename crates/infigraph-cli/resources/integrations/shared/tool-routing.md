@@ -33,4 +33,4 @@ MCP tools answer questions about code; these commands manage the index and its p
 
 Everything else: `infigraph --help`, `infigraph <command> --help`. Most analysis commands (`callers`, `impact`, `search`, …) duplicate MCP tools; prefer the tools.
 
-**When a tool is unavailable or errors,** tell the user — for example, to reconnect the infigraph MCP server (`/mcp` in Claude Code). Do not work around the enforcement hook: it blocks raw grep/find/Read on indexed code on purpose, and each block message names the tool to use instead.
+**When a tool is unavailable or errors,** tell the user — for example, to reconnect the infigraph MCP server (`/mcp` in Claude Code). Do not work around the enforcement hook: it blocks the Grep tool, `find` and Read on indexed code on purpose, and each block message names the tool to use instead. A `grep` or `rg` you run in Bash is not blocked: over the tree it is answered by the text search `search` runs, over named files it runs as written.
