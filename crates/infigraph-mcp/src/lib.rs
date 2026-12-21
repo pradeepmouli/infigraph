@@ -786,10 +786,14 @@ pub fn handle_tools_call(id: &Value, request: &Value) -> Value {
     // Whether the caller named a project, taken here once, before scoping
     // fills `path` in: the footer's root notice asks it.
     let named = raw_args.get("path").is_some();
-    let args = tools::helpers::scope_to_project(tool_name, raw_args);
-    let arg_notes: Vec<String> = tools::helpers::renamed_args_note(tool_name, &renamed)
-        .into_iter()
-        .collect();
+    let given_path = raw_args
+        .get("path")
+        .and_then(|p| p.as_str())
+        .map(str::to_string);
+    let mut args = tools::helpers::scope_to_project(tool_name, raw_args);
+    let mut arg_notes =
+        tools::helpers::fit_paths_to_project(tool_name, given_path.as_deref(), &mut args);
+    arg_notes.extend(tools::helpers::renamed_args_note(tool_name, &renamed));
 
     tools::helpers::log_activity(tool_name, &args);
     let _serving = lifecycle::SERVING.read().unwrap_or_else(|e| e.into_inner());

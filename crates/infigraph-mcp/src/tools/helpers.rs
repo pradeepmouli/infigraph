@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -204,6 +204,85 @@ pub fn renamed_args_note(tool_name: &str, renamed: &[String]) -> Option<String> 
         "\u{2139} `{tool_name}` read {}; send the advertised name next time",
         renamed.join(", ")
     ))
+}
+
+/// `path` relative to `root`, with `/` separators, when it lies strictly
+/// inside it. The root comes back canonical from `resolve_project_root`, so
+/// a path that only differs by a symlink is retried in canonical form.
+fn inside_project(root: &Path, path: &Path) -> Option<String> {
+    let rel = match path.strip_prefix(root) {
+        Ok(rel) => rel.to_path_buf(),
+        Err(_) => path
+            .canonicalize()
+            .ok()?
+            .strip_prefix(root)
+            .ok()?
+            .to_path_buf(),
+    };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    (!rel.is_empty()).then_some(rel)
+}
+
+/// Fits what a call said about files to the project `scope_to_project`
+/// resolved, and returns a footer line for each change:
+///
+/// - `path` named a subdirectory or a file of the project and the tool takes
+///   a `file_pattern` the call left out: the text search is held to that
+///   subdirectory or file. Agents pass the directory they mean to search;
+///   resolving it to the project alone answered from the whole repository.
+/// - `file` is absolute: it is made relative to the project, the form the
+///   graph stores.
+///
+/// `given_path` is the call's own `path`, read before scoping replaced it.
+pub fn fit_paths_to_project(
+    tool_name: &str,
+    given_path: Option<&str>,
+    args: &mut Value,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Some(valid) = advertised_keys(tool_name) else {
+        return notes;
+    };
+    let listed = |k: &str| valid.iter().any(|v| v == k);
+    let Some(root) = args.get("path").and_then(|p| p.as_str()).map(PathBuf::from) else {
+        return notes;
+    };
+
+    if listed("file") {
+        let relative = args
+            .get("file")
+            .and_then(|f| f.as_str())
+            .map(Path::new)
+            .filter(|f| f.is_absolute())
+            .and_then(|f| inside_project(&root, f));
+        if let (Some(relative), Some(obj)) = (relative, args.as_object_mut()) {
+            obj.insert("file".to_string(), json!(relative));
+        }
+    }
+
+    let has_pattern = args
+        .get("file_pattern")
+        .and_then(|f| f.as_str())
+        .is_some_and(|f| !f.is_empty());
+    if listed("file_pattern") && !has_pattern {
+        let given = given_path.map(Path::new).filter(|g| g.is_absolute());
+        if let Some((given, rel)) = given.and_then(|g| Some((g, inside_project(&root, g)?))) {
+            let (what, pattern) = if given.is_file() {
+                ("a file", rel)
+            } else {
+                ("a subdirectory", format!("{rel}/**"))
+            };
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("file_pattern".to_string(), json!(pattern));
+            }
+            notes.push(format!(
+                "\u{2139} `path` named {what} of the project at {}: text matches are \
+                 limited to `{pattern}`. Pass the project root as `path` to search all of it.",
+                root.display()
+            ));
+        }
+    }
+    notes
 }
 
 /// Scope a tool call to its project, once, before anything acts on it
