@@ -1282,7 +1282,7 @@ impl GraphBackend for Neo4jBackend {
                 query(&format!(
                     "MATCH (fi:File {{repo: '{r}'}})-[:DEFINES]->(s:Symbol) \
                      WHERE s.kind IN ['Function', 'Method', 'Test'] AND s.file CONTAINS $file \
-                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity \
+                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity, s.id AS id, s.kind AS kind \
                      ORDER BY s.complexity DESC"
                 )).param("file", f)
             }
@@ -1291,7 +1291,7 @@ impl GraphBackend for Neo4jBackend {
                 query(&format!(
                     "MATCH (fi:File {{repo: '{r}'}})-[:DEFINES]->(s:Symbol) \
                      WHERE s.kind IN ['Function', 'Method', 'Test'] \
-                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity \
+                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity, s.id AS id, s.kind AS kind \
                      ORDER BY s.complexity DESC"
                 ))
             }
@@ -1299,7 +1299,7 @@ impl GraphBackend for Neo4jBackend {
                 query(
                     "MATCH (s:Symbol) \
                      WHERE s.kind IN ['Function', 'Method', 'Test'] AND s.file CONTAINS $file \
-                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity \
+                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity, s.id AS id, s.kind AS kind \
                      ORDER BY s.complexity DESC"
                 ).param("file", f)
             }
@@ -1307,7 +1307,7 @@ impl GraphBackend for Neo4jBackend {
                 query(
                     "MATCH (s:Symbol) \
                      WHERE s.kind IN ['Function', 'Method', 'Test'] \
-                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity \
+                     RETURN s.name AS name, s.file AS file, s.start_line AS start_line, s.complexity AS complexity, s.id AS id, s.kind AS kind \
                      ORDER BY s.complexity DESC"
                 )
             }
@@ -1320,6 +1320,8 @@ impl GraphBackend for Neo4jBackend {
                 file: r.get("file").unwrap_or_default(),
                 start_line: r.get::<i64>("start_line").unwrap_or(0) as u32,
                 complexity: r.get::<i64>("complexity").unwrap_or(0) as u32,
+                id: r.get("id").unwrap_or_default(),
+                kind: r.get("kind").unwrap_or_default(),
             })
             .collect())
     }

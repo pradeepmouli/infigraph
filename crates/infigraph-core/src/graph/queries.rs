@@ -654,13 +654,14 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let cypher = if let Some(f) = file_filter {
             format!(
                 "MATCH (s:Symbol) WHERE (s.kind = 'Function' OR s.kind = 'Method' OR s.kind = 'Test') \
-                 AND s.file CONTAINS '{}' RETURN s.name, s.file, s.start_line, s.complexity \
+                 AND s.file CONTAINS '{}' RETURN s.name, s.file, s.start_line, s.complexity, s.id, s.kind \
                  ORDER BY s.complexity DESC",
                 crate::escape_str(f)
             )
         } else {
             "MATCH (s:Symbol) WHERE (s.kind = 'Function' OR s.kind = 'Method' OR s.kind = 'Test') \
-             RETURN s.name, s.file, s.start_line, s.complexity ORDER BY s.complexity DESC"
+             RETURN s.name, s.file, s.start_line, s.complexity, s.id, s.kind \
+             ORDER BY s.complexity DESC"
                 .to_string()
         };
         let rows = self.raw_query(&cypher)?;
@@ -672,6 +673,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
                     file: r.get(1)?.clone(),
                     start_line: r.get(2)?.parse().unwrap_or(0),
                     complexity: r.get(3)?.parse().unwrap_or(0),
+                    id: r.get(4)?.clone(),
+                    kind: r.get(5)?.clone(),
                 })
             })
             .collect())
@@ -1216,6 +1219,8 @@ pub struct SymbolMeta {
 
 #[derive(Debug, Serialize)]
 pub struct ComplexityRow {
+    pub id: String,
+    pub kind: String,
     pub name: String,
     pub file: String,
     pub start_line: u32,
