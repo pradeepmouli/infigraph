@@ -1283,6 +1283,8 @@ resolver = ["./resolve-zed-path.sh"]
             "{context}"
         );
         assert!(context.contains("100 words"), "{context}");
+        // Routine saves ran to twice the policy while the reminder named no size.
+        assert!(context.contains("under 1,000 characters"), "{context}");
         for retired in ["MANDATORY", "availability check", "pgrep", "infigraph-mcp"] {
             assert!(
                 !context.contains(retired),

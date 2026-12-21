@@ -30,6 +30,10 @@ pub struct SearchRequest {
     pub kind: Option<String>,
     pub file_pattern: Option<String>,
     pub regex: bool,
+    /// The caller asked for everything: match lines are not held to
+    /// [`crate::search::MATCH_LINES_CHAR_BUDGET`].
+    #[serde(default)]
+    pub detail: bool,
 }
 
 impl SearchRequest {
@@ -55,11 +59,12 @@ impl SearchRequest {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             regex: args.get("regex").and_then(Value::as_bool).unwrap_or(false),
+            detail: args.get("detail").and_then(Value::as_bool).unwrap_or(false),
         })
     }
     fn args(&self) -> Value {
         serde_json::json!({"query":self.query,"limit":self.limit,"kind":self.kind,
-            "file_pattern":self.file_pattern,"regex":self.regex})
+            "file_pattern":self.file_pattern,"regex":self.regex,"detail":self.detail})
     }
 }
 
@@ -213,9 +218,7 @@ pub fn execute(
             .kind
             .as_ref()
             .is_none_or(|k| ctx.rows.iter().any(|r| r[2].eq_ignore_ascii_case(k)));
-    let staleness = postlude
-        .then(|| staleness_banner(Path::new(&path), &ctx.rows))
-        .flatten();
+    let rows = postlude.then(|| Arc::clone(&ctx.rows));
     let args = request.args();
     let mut matches = Vec::new();
     let text = match request.mode {
@@ -227,6 +230,12 @@ pub fn execute(
             String::new()
         }
     };
+    // After the render: the banner is about this answer, so it needs it.
+    let staleness = rows.and_then(|rows| {
+        staleness_banner_for(Path::new(&path), &rows, |changed| {
+            changed_file_in_scope(changed, &text, request)
+        })
+    });
     Ok(SearchReply {
         text,
         postlude,
@@ -494,10 +503,15 @@ fn render_unified(args: &Value, ctx: CachedSearchData, path: &str) -> Result<Str
         }
     }
 
+    let detail = args
+        .get("detail")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     out.push_str(&render_text_matches(
         &text_hits,
         &rows,
         text_matches_shown(limit, use_regex),
+        (!detail).then_some(crate::search::MATCH_LINES_CHAR_BUDGET),
     ));
 
     Ok(out)
@@ -642,13 +656,19 @@ fn text_matches_shown(limit: usize, regex: bool) -> usize {
 }
 
 /// The `Text matches:` section: every hit up to `limit`, each naming the symbol
-/// it falls in.
+/// it falls in. With a `budget`, lines stop once they fill that many
+/// characters and the rest are counted per file (`unlisted_matches_note`).
 ///
 /// One section rather than a `grep:` line under each symbol: search output is
 /// compressed at `Summary`, and `compress_search` keeps this section but drops
 /// indented lines, so per-symbol lines vanished for exactly the callers who
 /// most needed them.
-fn render_text_matches(hits: &[TextHit<'_>], rows: &[Vec<String>], limit: usize) -> String {
+fn render_text_matches(
+    hits: &[TextHit<'_>],
+    rows: &[Vec<String>],
+    limit: usize,
+    budget: Option<usize>,
+) -> String {
     if hits.is_empty() {
         return String::new();
     }
@@ -661,19 +681,26 @@ fn render_text_matches(hits: &[TextHit<'_>], rows: &[Vec<String>], limit: usize)
         })
         .collect();
     let mut out = String::from("\n---\nText matches:\n");
-    for h in hits.iter().take(limit) {
-        out.push_str(&format!(
+    let window = &hits[..hits.len().min(limit)];
+    let lines = window.iter().map(|h| {
+        let mut line = format!(
             "{}:{}: {}",
             h.hit.file,
             h.hit.line_number,
-            h.hit.line_text.trim()
-        ));
+            crate::search::clip_match_line(h.hit.line_text.trim())
+        );
         if let Some(name) = h.symbol.and_then(|id| names.get(id)) {
-            out.push_str(&format!("  (in {name})"));
+            line.push_str(&format!("  (in {name})"));
         }
-        out.push('\n');
-    }
-    if hits.len() > limit {
+        line.push('\n');
+        line
+    });
+    let listed = crate::search::push_match_lines(&mut out, lines, budget);
+    if listed < window.len() {
+        // Cut by size: every match not listed is still counted, per file.
+        let files: Vec<&str> = hits[listed..].iter().map(|h| h.hit.file.as_str()).collect();
+        out.push_str(&crate::search::unlisted_matches_note(&files));
+    } else if hits.len() > limit {
         out.push_str(&format!(
             "  ... ({} more text matches)\n",
             hits.len() - limit
@@ -695,7 +722,59 @@ fn render_text_matches(hits: &[TextHit<'_>], rows: &[Vec<String>], limit: usize)
 /// staleness, search can still return it. The lookup runs only when some
 /// pending path is missing from disk, so a search pays nothing for it in
 /// the common case.
+#[cfg(test)]
 fn staleness_banner(root: &std::path::Path, indexed: &[Vec<String>]) -> Option<String> {
+    staleness_banner_for(root, indexed, |_| true)
+}
+
+/// Whether a file changed since the last index can make this answer stale.
+///
+/// It can when the answer shows it: a symbol's lines or a match's enclosing
+/// symbol come from the index. A changed file the answer does not show
+/// matters only for what the index has not seen yet. A `regex` search has
+/// nothing of that kind (its matches are read from disk, so a changed file
+/// with a match is always shown). A plain search may be missing a new symbol,
+/// so a changed file also counts when it is where the caller is looking:
+/// anywhere with no `file_pattern`, inside it otherwise.
+fn changed_file_in_scope(changed: &str, answer: &str, request: &SearchRequest) -> bool {
+    if mentions_path(answer, changed) {
+        return true;
+    }
+    if request.regex {
+        return false;
+    }
+    match request.file_pattern.as_deref() {
+        None | Some("") => true,
+        Some(pattern) => glob::Pattern::new(pattern).map_or(true, |glob| {
+            glob.matches(changed) || {
+                // A changed directory: in scope when the pattern looks inside
+                // it or it lies under the pattern's literal start.
+                let literal = pattern.split(['*', '?', '[']).next().unwrap_or("");
+                !literal.is_empty()
+                    && (literal.starts_with(changed) || changed.starts_with(literal))
+            }
+        }),
+    }
+}
+
+/// Whether `text` names the path `path`, or a path under it, as a whole path
+/// (`a.py` is not named by `data.py`).
+fn mentions_path(text: &str, path: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+    text.match_indices(path).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + path.len()..].chars().next();
+        !before.is_some_and(part) && !after.is_some_and(|c| part(c) && c != '/')
+    })
+}
+
+/// [`staleness_banner`] over the changed files `in_scope` accepts. The
+/// BLOCKED form ignores `in_scope`: a wedged index is news for every search.
+fn staleness_banner_for(
+    root: &std::path::Path,
+    indexed: &[Vec<String>],
+    in_scope: impl Fn(&str) -> bool,
+) -> Option<String> {
     let mut pending: Vec<String> = crate::dirty::pending_dirty(&root.join(".infigraph"))
         .ok()?
         .into_iter()
@@ -711,10 +790,14 @@ fn staleness_banner(root: &std::path::Path, indexed: &[Vec<String>]) -> Option<S
     if pending.is_empty() {
         return None;
     }
+    let listing = |names: &[&str]| {
+        let sample = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+        let more = if names.len() > 3 { ", ..." } else { "" };
+        (sample, more)
+    };
     let mut names: Vec<&str> = pending.iter().map(String::as_str).collect();
     names.sort_unstable();
-    let sample = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
-    let more = if names.len() > 3 { ", ..." } else { "" };
+    let (sample, more) = listing(&names);
 
     // #153: distinguish "behind" from "blocked". Once the runaway-growth
     // breaker latches, every write path refuses, so the watcher will never
@@ -733,6 +816,11 @@ fn staleness_banner(root: &std::path::Path, indexed: &[Vec<String>]) -> Option<S
         ));
     }
 
+    names.retain(|name| in_scope(name));
+    if names.is_empty() {
+        return None;
+    }
+    let (sample, more) = listing(&names);
     Some(format!(
         "results may be stale -- {} file(s) changed since the last index ({sample}{more}); \
          the watcher drains these shortly, or run index_project to force it",
@@ -949,6 +1037,22 @@ mod staleness_banner_tests {
     }
 
     #[test]
+    fn changed_files_out_of_scope_yield_no_banner_and_are_left_out_of_the_count() {
+        use super::staleness_banner_for;
+        let tmp = marked(&["a.py", "docs/g.md"]);
+        let rows = indexed(&["a.py", "docs/g.md"]);
+
+        let banner = staleness_banner_for(tmp.path(), &rows, |f| f == "a.py").expect("a.py");
+        assert!(banner.contains("1 file(s) changed"), "{banner}");
+        assert!(
+            banner.contains("a.py") && !banner.contains("docs/g.md"),
+            "{banner}"
+        );
+
+        assert!(staleness_banner_for(tmp.path(), &rows, |_| false).is_none());
+    }
+
+    #[test]
     fn empty_or_absent_dirty_set_yields_no_banner() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(staleness_banner(tmp.path(), &[]).is_none());
@@ -1076,8 +1180,8 @@ mod staleness_banner_tests {
 #[cfg(test)]
 mod text_match_tests {
     use super::{
-        attribute_text_hits, rank_with_text_hits, render_text_matches, text_matches_shown, TextHit,
-        TEXT_MATCH_CAP,
+        attribute_text_hits, changed_file_in_scope, rank_with_text_hits, render_text_matches,
+        text_matches_shown, SearchMode, SearchRequest, TextHit, TEXT_MATCH_CAP,
     };
     use crate::search::{GrepMatch, SearchResult};
 
@@ -1293,7 +1397,7 @@ mod text_match_tests {
         let hits = vec![hit("a.rs", 4, "  inside f  "), hit("b.rs", 7, "top level")];
         let attributed: Vec<TextHit> = attribute_text_hits(&rows, &hits);
 
-        let section = render_text_matches(&attributed, &rows, 10);
+        let section = render_text_matches(&attributed, &rows, 10, None);
 
         assert!(section.starts_with("\n---\nText matches:\n"), "{section}");
         assert!(section.contains("a.rs:4: inside f  (in f)"), "{section}");
@@ -1305,7 +1409,7 @@ mod text_match_tests {
     fn the_rendered_section_is_capped_at_the_limit_and_says_how_many_it_left_out() {
         let rows: Vec<Vec<String>> = Vec::new();
         let hits: Vec<GrepMatch> = (1..=5).map(|n| hit("a.rs", n, "x")).collect();
-        let section = render_text_matches(&attribute_text_hits(&rows, &hits), &rows, 2);
+        let section = render_text_matches(&attribute_text_hits(&rows, &hits), &rows, 2, None);
         assert_eq!(section.matches("a.rs:").count(), 2, "{section}");
         assert!(section.contains("3 more"), "{section}");
     }
@@ -1314,6 +1418,124 @@ mod text_match_tests {
     /// rename -- so it lists every match the search collected, not the first
     /// `limit` (which also sizes the symbol list). That is what lets `search`
     /// stand in for `search_code` rather than send callers to a second tool.
+    /// 500 lines of a common pattern ran to 60-80 KB, which an agent's
+    /// context refuses whole. Past the budget the rest are counted per file,
+    /// so the total is still honest and the caller sees where to narrow.
+    #[test]
+    fn past_the_size_budget_the_rest_are_counted_per_file_not_listed() {
+        let rows: Vec<Vec<String>> = Vec::new();
+        let mut hits: Vec<GrepMatch> = (1..=40).map(|n| hit("src/a.rs", n, "let x = 1;")).collect();
+        hits.extend((1..=3).map(|n| hit("src/b.rs", n, "let x = 1;")));
+        let attributed = attribute_text_hits(&rows, &hits);
+
+        let section = render_text_matches(&attributed, &rows, TEXT_MATCH_CAP, Some(200));
+        let listed = section.matches(": let x = 1;").count();
+        assert!((1..43).contains(&listed), "{section}");
+        assert!(
+            section.contains(&format!("{} more text matches not listed", 43 - listed)),
+            "{section}"
+        );
+        assert!(section.contains("    src/b.rs: 3\n"), "{section}");
+        assert!(
+            section.contains(&format!("    src/a.rs: {}\n", 40 - listed)),
+            "{section}"
+        );
+        assert!(section.contains("detail=true"), "{section}");
+
+        // No budget (`detail=true`): every line, no note.
+        let all = render_text_matches(&attributed, &rows, TEXT_MATCH_CAP, None);
+        assert_eq!(all.matches(": let x = 1;").count(), 43, "{all}");
+        assert!(!all.contains("not listed"), "{all}");
+
+        // The first line is listed however small the budget.
+        let one = render_text_matches(&attributed, &rows, TEXT_MATCH_CAP, Some(1));
+        assert_eq!(one.matches(": let x = 1;").count(), 1, "{one}");
+        assert!(one.contains("42 more text matches not listed"), "{one}");
+    }
+
+    #[test]
+    fn an_overlong_match_line_is_cut_and_marked() {
+        let rows: Vec<Vec<String>> = Vec::new();
+        let long = "x".repeat(crate::search::MATCH_LINE_MAX_CHARS + 50);
+        let hits = vec![hit("min.js", 1, &long), hit("a.rs", 2, "short")];
+        let section = render_text_matches(&attribute_text_hits(&rows, &hits), &rows, 10, None);
+        let cut = "x".repeat(crate::search::MATCH_LINE_MAX_CHARS);
+        assert!(
+            section.contains(&format!("min.js:1: {cut} [line cut]\n")),
+            "{section}"
+        );
+        assert!(section.contains("a.rs:2: short\n"), "{section}");
+    }
+
+    fn request(regex: bool, file_pattern: Option<&str>) -> SearchRequest {
+        SearchRequest {
+            mode: SearchMode::Unified,
+            query: "q".into(),
+            limit: 20,
+            kind: None,
+            file_pattern: file_pattern.map(str::to_owned),
+            regex,
+            detail: false,
+        }
+    }
+
+    /// The banner is about this answer: a changed file counts when the answer
+    /// shows it, or when the index may hold something new where the caller is
+    /// looking.
+    #[test]
+    fn a_changed_file_is_in_scope_when_the_answer_shows_it_or_the_caller_looks_there() {
+        let answer = "1.000  Function f (src/a.rs:L1-9)  id=src/a.rs::f\nsrc/data.py:3: x\n";
+
+        // Shown in the answer: always.
+        assert!(changed_file_in_scope(
+            "src/a.rs",
+            answer,
+            &request(true, None)
+        ));
+        assert!(changed_file_in_scope("src", answer, &request(true, None)));
+        // Not a whole-path match: `a.py` is not `data.py`.
+        assert!(!changed_file_in_scope("a.py", answer, &request(true, None)));
+
+        // A regex search reads its matches from disk: an unshown file adds nothing.
+        assert!(!changed_file_in_scope(
+            "docs/g.md",
+            answer,
+            &request(true, None)
+        ));
+        assert!(!changed_file_in_scope(
+            "docs/g.md",
+            answer,
+            &request(true, Some("src/**"))
+        ));
+
+        // A plain search may be missing a new symbol where the caller looks.
+        assert!(changed_file_in_scope(
+            "docs/g.md",
+            answer,
+            &request(false, None)
+        ));
+        assert!(!changed_file_in_scope(
+            "docs/g.md",
+            answer,
+            &request(false, Some("src/**"))
+        ));
+        assert!(changed_file_in_scope(
+            "src/new.rs",
+            answer,
+            &request(false, Some("src/**"))
+        ));
+        assert!(changed_file_in_scope(
+            "src/sub",
+            answer,
+            &request(false, Some("src/sub/**"))
+        ));
+        assert!(changed_file_in_scope(
+            "src",
+            answer,
+            &request(false, Some("src/sub/*.rs"))
+        ));
+    }
+
     #[test]
     fn a_regex_search_lists_every_collected_match_and_a_plain_one_stops_at_the_limit() {
         assert_eq!(text_matches_shown(20, true), TEXT_MATCH_CAP);

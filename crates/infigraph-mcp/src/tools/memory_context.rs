@@ -439,6 +439,7 @@ fn gather_l3_hybrid(
         kind: None,
         file_pattern: None,
         regex: false,
+        detail: false,
     };
     let reply = if infigraph_core::validated_backend()? == infigraph_core::BackendChoice::Daemon
         && !infigraph_core::graph::daemon_kuzu_backend::direct_reads_enabled()

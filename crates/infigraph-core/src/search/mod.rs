@@ -416,6 +416,73 @@ pub struct GrepMatch {
     pub line_text: String,
 }
 
+/// Characters the match lines of one answer may fill. Past it the remaining
+/// matches are counted per file instead of listed: 500 lines of a common
+/// pattern ran to 60-80 KB, more than an agent's context takes in one tool
+/// result, so the caller got a file pointer instead of an answer. About 3k
+/// tokens; `detail=true` lifts it.
+pub const MATCH_LINES_CHAR_BUDGET: usize = 12_000;
+
+/// Longest match line shown; a longer one (minified or generated code) is cut
+/// and marked.
+pub const MATCH_LINE_MAX_CHARS: usize = 240;
+
+/// `text` cut to [`MATCH_LINE_MAX_CHARS`] characters, with a mark when cut.
+pub fn clip_match_line(text: &str) -> std::borrow::Cow<'_, str> {
+    match text.char_indices().nth(MATCH_LINE_MAX_CHARS) {
+        Some((cut, _)) => format!("{} [line cut]", &text[..cut]).into(),
+        None => text.into(),
+    }
+}
+
+/// Appends `lines` to `out` while they fit in `budget` characters (`None`:
+/// all of them; the first line always fits). Returns how many were appended.
+pub fn push_match_lines(
+    out: &mut String,
+    lines: impl IntoIterator<Item = String>,
+    budget: Option<usize>,
+) -> usize {
+    let (mut listed, mut used) = (0, 0);
+    for line in lines {
+        if budget.is_some_and(|b| listed > 0 && used + line.len() > b) {
+            break;
+        }
+        used += line.len();
+        out.push_str(&line);
+        listed += 1;
+    }
+    listed
+}
+
+/// What stands in for the match lines an answer left out: how many there
+/// are and how many fall in each file (`files` has one entry per match left
+/// out), most first, so the count stays honest and the caller can see where
+/// to narrow.
+pub fn unlisted_matches_note(files: &[&str]) -> String {
+    const FILES_SHOWN: usize = 30;
+    let mut per_file: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for file in files {
+        *per_file.entry(file).or_default() += 1;
+    }
+    let mut counts: Vec<(&str, usize)> = per_file.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut out = format!(
+        "  ... {} more text matches not listed (size limit), by file:\n",
+        files.len()
+    );
+    for (file, count) in counts.iter().take(FILES_SHOWN) {
+        out.push_str(&format!("    {file}: {count}\n"));
+    }
+    if counts.len() > FILES_SHOWN {
+        out.push_str(&format!(
+            "    ... and {} more file(s)\n",
+            counts.len() - FILES_SHOWN
+        ));
+    }
+    out.push_str("  Narrow with file_pattern, or pass detail=true to list every line.\n");
+    out
+}
+
 /// Walk `root`, optionally filtering by a glob `file_pattern`, and search every
 /// file for lines matching `pattern` (a regex).  Returns up to `limit` matches.
 pub fn grep_search(

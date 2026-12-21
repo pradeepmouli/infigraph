@@ -189,9 +189,86 @@ pub fn tool_search_code(args: &Value) -> Result<String> {
         return Ok(format!("No matches for '{}'", pattern));
     }
 
+    Ok(render_code_matches(
+        &matches,
+        args.get("detail").and_then(Value::as_bool).unwrap_or(false),
+    ))
+}
+
+/// `search_code`'s answer. Unless the caller asked for `detail`, the lines are
+/// held to the same size budget as `search`'s text matches and the rest are
+/// counted per file: a `limit` in the thousands otherwise returns more than
+/// the caller's context takes.
+fn render_code_matches(matches: &[infigraph_core::search::GrepMatch], detail: bool) -> String {
+    use infigraph_core::search::{
+        clip_match_line, push_match_lines, unlisted_matches_note, MATCH_LINES_CHAR_BUDGET,
+    };
     let mut out = format!("{} match(es):\n", matches.len());
-    for m in &matches {
-        out.push_str(&format!("{}:{}: {}\n", m.file, m.line_number, m.line_text));
+    let lines = matches.iter().map(|m| {
+        format!(
+            "{}:{}: {}\n",
+            m.file,
+            m.line_number,
+            clip_match_line(&m.line_text)
+        )
+    });
+    let listed = push_match_lines(
+        &mut out,
+        lines,
+        (!detail).then_some(MATCH_LINES_CHAR_BUDGET),
+    );
+    if listed < matches.len() {
+        let files: Vec<&str> = matches[listed..].iter().map(|m| m.file.as_str()).collect();
+        out.push_str(&unlisted_matches_note(&files));
     }
-    Ok(out)
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_code_matches;
+    use infigraph_core::search::GrepMatch;
+
+    fn matches(n: usize) -> Vec<GrepMatch> {
+        (1..=n)
+            .map(|line| GrepMatch {
+                file: format!("src/f{}.rs", line % 3),
+                line_number: line,
+                line_text: "let value = compute(input, more_input, and_more);".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_small_answer_lists_every_match() {
+        let out = render_code_matches(&matches(5), false);
+        assert!(out.starts_with("5 match(es):\n"), "{out}");
+        assert_eq!(out.matches(": let value").count(), 5, "{out}");
+        assert!(!out.contains("not listed"), "{out}");
+    }
+
+    #[test]
+    fn a_large_answer_stops_at_the_size_budget_and_counts_the_rest_per_file() {
+        let all = matches(2000);
+        let out = render_code_matches(&all, false);
+        assert!(
+            out.starts_with("2000 match(es):\n"),
+            "the count stays honest"
+        );
+        let listed = out.matches(": let value").count();
+        assert!(listed < 2000 && listed > 50, "{listed}");
+        assert!(
+            out.len() < infigraph_core::search::MATCH_LINES_CHAR_BUDGET + 1_000,
+            "{}",
+            out.len()
+        );
+        assert!(
+            out.contains(&format!("{} more text matches not listed", 2000 - listed)),
+            "{out}"
+        );
+        assert!(out.contains("    src/f0.rs: "), "{out}");
+
+        let detail = render_code_matches(&all, true);
+        assert_eq!(detail.matches(": let value").count(), 2000);
+    }
 }

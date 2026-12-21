@@ -3,7 +3,9 @@
 //! means the server's own project, and nothing creates `.infigraph/` in a
 //! directory just because a call named it.
 
-use infigraph_mcp::tools::helpers::{log_activity, scope_to_project, startup_project};
+use infigraph_mcp::tools::helpers::{
+    fit_paths_to_project, log_activity, scope_to_project, startup_project,
+};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -103,4 +105,80 @@ fn a_watch_tool_keeps_its_omitted_path_omitted_and_resolves_a_given_one() {
     let (_dir, root, sub) = project_with_subdir();
     let args = scope_to_project("get_watch_status", json!({"path": sub}));
     assert_eq!(path_of(&args), Some(root.to_str().unwrap()));
+}
+
+/// What dispatch does with a call's `path`: scope it, then fit it.
+fn scoped_and_fitted(tool: &str, raw: serde_json::Value) -> (serde_json::Value, Vec<String>) {
+    let given = raw.get("path").and_then(|p| p.as_str()).map(str::to_string);
+    let mut args = scope_to_project(tool, raw);
+    let notes = fit_paths_to_project(tool, given.as_deref(), &mut args);
+    (args, notes)
+}
+
+#[test]
+fn a_subdirectory_path_holds_a_search_to_that_subdirectory() {
+    let (_dir, root, sub) = project_with_subdir();
+    let (args, notes) = scoped_and_fitted("search", json!({"path": sub, "query": "x"}));
+    assert_eq!(path_of(&args), Some(root.to_str().unwrap()));
+    assert_eq!(args["file_pattern"], "packages/codegen/src/**");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("`packages/codegen/src/**`"), "{notes:?}");
+    assert!(notes[0].contains("a subdirectory"), "{notes:?}");
+}
+
+#[test]
+fn a_file_path_holds_a_search_to_that_file() {
+    let (_dir, root, sub) = project_with_subdir();
+    let file = sub.join("emit.ts");
+    std::fs::write(&file, "export const x = 1;\n").unwrap();
+    let (args, notes) = scoped_and_fitted("search_code", json!({"path": file, "pattern": "x"}));
+    assert_eq!(path_of(&args), Some(root.to_str().unwrap()));
+    assert_eq!(args["file_pattern"], "packages/codegen/src/emit.ts");
+    assert!(notes[0].contains("a file"), "{notes:?}");
+}
+
+#[test]
+fn the_project_root_an_omitted_path_and_a_given_pattern_change_nothing() {
+    let (_dir, root, sub) = project_with_subdir();
+
+    let (args, notes) = scoped_and_fitted("search", json!({"path": root, "query": "x"}));
+    assert!(args.get("file_pattern").is_none(), "{args}");
+    assert!(notes.is_empty(), "{notes:?}");
+
+    let (args, notes) = scoped_and_fitted("search", json!({"query": "x"}));
+    assert!(args.get("file_pattern").is_none(), "{args}");
+    assert!(notes.is_empty(), "{notes:?}");
+
+    let raw = json!({"path": sub, "query": "x", "file_pattern": "*.rs"});
+    let (args, notes) = scoped_and_fitted("search", raw);
+    assert_eq!(args["file_pattern"], "*.rs", "the call's own pattern wins");
+    assert!(notes.is_empty(), "{notes:?}");
+
+    // A tool with no `file_pattern` is scoped to the project and nothing more.
+    let (args, notes) = scoped_and_fitted("get_stats", json!({"path": sub}));
+    assert!(args.get("file_pattern").is_none(), "{args}");
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+#[test]
+fn an_absolute_file_is_made_relative_to_the_project() {
+    let (_dir, root, sub) = project_with_subdir();
+    let file = sub.join("emit.ts");
+    let (args, notes) =
+        scoped_and_fitted("get_symbols_in_file", json!({"path": root, "file": file}));
+    assert_eq!(args["file"], "packages/codegen/src/emit.ts");
+    assert!(notes.is_empty(), "{notes:?}");
+
+    let relative = json!({"path": root, "file": "packages/codegen/src/emit.ts"});
+    let (args, _) = scoped_and_fitted("get_symbols_in_file", relative);
+    assert_eq!(args["file"], "packages/codegen/src/emit.ts");
+
+    // A file outside the project is left as the call wrote it.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path().join("x.rs");
+    let (args, _) = scoped_and_fitted(
+        "get_symbols_in_file",
+        json!({"path": root, "file": outside}),
+    );
+    assert_eq!(args["file"], outside.to_str().unwrap());
 }
