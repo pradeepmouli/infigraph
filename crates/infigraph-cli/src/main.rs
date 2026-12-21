@@ -343,12 +343,20 @@ enum Commands {
     Callers {
         /// Symbol ID (e.g. "auth.py::authenticate")
         symbol: String,
+
+        /// Hops to follow (1 = direct only)
+        #[arg(short, long, default_value = "1")]
+        depth: u32,
     },
 
     /// Show all symbols called by a given symbol
     Callees {
         /// Symbol ID
         symbol: String,
+
+        /// Hops to follow (1 = direct only)
+        #[arg(short, long, default_value = "1")]
+        depth: u32,
     },
 
     /// Detect potentially dead code (functions/methods with no callers)
@@ -1405,8 +1413,8 @@ fn run(command: Commands, root: &Path, root_given: bool) -> Result<()> {
             limit,
             alpha,
         } => cmd_search(root, &query, limit, alpha),
-        Commands::Callers { symbol } => cmd_callers(root, &symbol),
-        Commands::Callees { symbol } => cmd_callees(root, &symbol),
+        Commands::Callers { symbol, depth } => cmd_callers(root, &symbol, depth),
+        Commands::Callees { symbol, depth } => cmd_callees(root, &symbol, depth),
         Commands::DeadCode { path_prefix } => cmd_dead_code(root, path_prefix.as_deref()),
         Commands::Impact { symbol, depth } => cmd_impact(root, &symbol, depth),
         Commands::Install { force, dry_run } => cmd_install(force, dry_run),
@@ -1818,12 +1826,14 @@ mod tests {
         assert!(!should_auto_watch(
             &Commands::Callers {
                 symbol: String::new(),
+                depth: 1,
             },
             root
         ));
         assert!(!should_auto_watch(
             &Commands::Callees {
                 symbol: String::new(),
+                depth: 1,
             },
             root
         ));

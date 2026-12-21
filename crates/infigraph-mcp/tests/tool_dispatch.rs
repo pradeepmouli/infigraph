@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use serde_json::json;
 
 use infigraph_mcp::tools::analysis::call_graph::{
-    tool_detect_dead_code, tool_trace_callees, tool_trace_callers,
+    tool_detect_dead_code, tool_trace_callees, tool_trace_callers, tool_transitive_impact,
 };
 use infigraph_mcp::tools::analysis::clones::tool_detect_clones;
 use infigraph_mcp::tools::graph::*;
@@ -359,6 +359,33 @@ fn test_graph_tools() {
         callees_all.contains("process") && callees_no_tests.contains("process"),
         "trace_callees should keep the non-test callee process in both modes: \
          all={callees_all} / no_tests={callees_no_tests}"
+    );
+
+    // --- depth and symbol ids ---
+    // main -> process -> validate, so validate's indirect caller is main.
+    let direct = tool_trace_callers(&a(json!({"symbol_id": "src/lib.py::validate"}))).unwrap();
+    assert!(
+        !direct.contains("src/main.py::main") && !direct.contains("hop"),
+        "depth 1 is direct callers, one id per line: {direct}"
+    );
+    let two =
+        tool_trace_callers(&a(json!({"symbol_id": "src/lib.py::validate", "depth": 2}))).unwrap();
+    assert!(
+        two.contains("src/lib.py::process  (hop 1)") && two.contains("src/main.py::main  (hop 2)"),
+        "trace_callers depth=2: {two}"
+    );
+    let down =
+        tool_trace_callees(&a(json!({"symbol_id": "src/main.py::main", "depth": 2}))).unwrap();
+    assert!(
+        down.contains("src/lib.py::process  (hop 1)")
+            && down.contains("src/lib.py::validate  (hop 2)"),
+        "trace_callees depth=2: {down}"
+    );
+    let impact = tool_transitive_impact(&a(json!({"symbol_id": "src/lib.py::validate"}))).unwrap();
+    assert!(
+        impact.contains("src/lib.py::process  (Function, hop 1)")
+            && impact.contains("src/main.py::main  (Function, hop 2)"),
+        "transitive_impact names each symbol by id with its distance: {impact}"
     );
 
     // --- error cases ---

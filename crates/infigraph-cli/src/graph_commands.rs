@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use infigraph_core::graph::find_dead_code;
+use infigraph_core::graph::{find_dead_code, trace};
 use infigraph_core::path_scope::PathScope;
 use infigraph_core::CodeIndex;
 use infigraph_languages::bundled_registry;
@@ -56,41 +56,37 @@ pub(crate) fn cmd_export(
     Ok(())
 }
 
-pub(crate) fn cmd_callers(root: &Path, symbol: &str) -> Result<()> {
+pub(crate) fn cmd_callers(root: &Path, symbol: &str, depth: u32) -> Result<()> {
     let registry = bundled_registry()?;
     let mut prism = CodeIndex::open(root, registry)?;
     prism.init()?;
 
     let backend = prism.backend().context("graph not initialized")?;
-    let callers = backend.callers_of(symbol)?;
-    if callers.is_empty() {
+    let found = trace::walk(&[symbol.to_string()], depth, |id| backend.callers_of(id))?;
+    if found.found.is_empty() {
         println!("No callers found for '{}'", symbol);
         return Ok(());
     }
 
-    println!("Callers of '{}' ({}):", symbol, callers.len());
-    for caller in &callers {
-        println!("  {}", caller);
-    }
+    println!("Callers of '{}' ({}):", symbol, found.found.len());
+    println!("{}", trace::render_walk(&found, depth));
     Ok(())
 }
 
-pub(crate) fn cmd_callees(root: &Path, symbol: &str) -> Result<()> {
+pub(crate) fn cmd_callees(root: &Path, symbol: &str, depth: u32) -> Result<()> {
     let registry = bundled_registry()?;
     let mut prism = CodeIndex::open(root, registry)?;
     prism.init()?;
 
     let backend = prism.backend().context("graph not initialized")?;
-    let callees = backend.callees_of(symbol)?;
-    if callees.is_empty() {
+    let found = trace::walk(&[symbol.to_string()], depth, |id| backend.callees_of(id))?;
+    if found.found.is_empty() {
         println!("No callees found for '{}'", symbol);
         return Ok(());
     }
 
-    println!("Callees of '{}' ({}):", symbol, callees.len());
-    for callee in &callees {
-        println!("  {}", callee);
-    }
+    println!("Callees of '{}' ({}):", symbol, found.found.len());
+    println!("{}", trace::render_walk(&found, depth));
     Ok(())
 }
 
@@ -135,7 +131,7 @@ pub(crate) fn cmd_impact(root: &Path, symbol: &str, depth: u32) -> Result<()> {
     prism.init()?;
 
     let backend = prism.backend().context("graph not initialized")?;
-    let impacted = backend.transitive_impact(symbol, depth)?;
+    let impacted = trace::impact(backend, &[symbol.to_string()], depth)?;
 
     if impacted.is_empty() {
         println!("No symbols affected by changes to '{}'", symbol);
@@ -146,9 +142,7 @@ pub(crate) fn cmd_impact(root: &Path, symbol: &str, depth: u32) -> Result<()> {
         "Symbols affected by changes to '{}' (depth={}):",
         symbol, depth
     );
-    for row in &impacted {
-        println!("  {:>8} {:30} {}", row.kind, row.name, row.file);
-    }
+    println!("{}", trace::render_impact(&impacted));
 
     Ok(())
 }

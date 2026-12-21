@@ -29,6 +29,7 @@ mod store_parquet;
 pub(crate) mod store_util;
 mod store_write;
 pub mod test_templates;
+pub mod trace;
 
 pub use backend::{
     filter_dead_code_candidates, filter_dead_code_candidates_in, find_dead_code, CallsServiceEdge,

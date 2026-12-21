@@ -91,7 +91,7 @@ PRIMARY: Get source code for a symbol by ID. Use INSTEAD OF reading files to vie
 
 ### `symbol_context`
 
-PRIMARY: Complete context for a symbol in one call — callers, callees, parent scope, file, kind, docstring. Use BEFORE modifying any function to understand its role. symbol_id is discovered in two steps: run `search`/`search_symbols` first, then pass the exact id from the results (format 'file/path::name', e.g. 'app/auth.py::login').
+Callers, callees, parent scope, file, kind and docstring of one symbol. get_doc_context covers these and adds source and documents: prefer it. symbol_id is discovered in two steps: run `search`/`search_symbols` first, then pass the exact id from the results (format 'file/path::name', e.g. 'app/auth.py::login').
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -131,22 +131,24 @@ PRIMARY: List all source files in project. Use INSTEAD OF find/ls/glob for file 
 
 ### `trace_callers`
 
-PRIMARY: Find all direct callers of a symbol. Use INSTEAD OF grep for 'who calls this function'. Returns caller symbol IDs, files, and line numbers. Set include_tests=false to exclude callers that are test functions/methods (useful when auditing production call paths). WARNING: if symbol_id is one method of a multi-method class/interface, callers of SIBLING methods on the same class are NOT included by default — the response will say so when this applies. Set expand_interface=true to aggregate across every sibling method when you actually want the interface-wide blast radius (e.g. before changing the interface itself, not just this one method). The symbol_id is a two-step lookup: first find it via `search` or `search_symbols` (results include the exact id, e.g. 'app/auth.py::login'), then pass that id here.
+PRIMARY: Find the callers of a symbol: direct by default, further with `depth`. Use INSTEAD OF grep for 'who calls this function'. Returns caller symbol IDs. Set include_tests=false to exclude callers that are test functions/methods (useful when auditing production call paths). WARNING: if symbol_id is one method of a multi-method class/interface, callers of SIBLING methods on the same class are NOT included by default — the response will say so when this applies. Set expand_interface=true to aggregate across every sibling method when you actually want the interface-wide blast radius (e.g. before changing the interface itself, not just this one method). The symbol_id is a two-step lookup: first find it via `search` or `search_symbols` (results include the exact id, e.g. 'app/auth.py::login'), then pass that id here.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `symbol_id` | string | yes |  | see Common parameters |
+| `depth` | integer |  | `1` | Hops to follow. 1 (default) is direct only; above 1 each result says its hop count. |
 | `expand_interface` | boolean |  | `false` | Aggregate callers across every sibling method on the same class/interface, not just symbol_id. Use when assessing the impact of changing the whole interface. |
 | `include_tests` | boolean |  | `true` | Include test-function/method callers. Set false to see only non-test callers. |
 | `path` | string |  |  | see Common parameters |
 
 ### `trace_callees`
 
-PRIMARY: Find all symbols called by a given symbol. Use INSTEAD OF reading function body to find calls. Returns callee symbol IDs, files, and line numbers. Set include_tests=false to exclude callees that are test functions/methods. The symbol_id is a two-step lookup: first find it via `search` or `search_symbols` (results include the exact id, e.g. 'app/auth.py::login'), then pass that id here.
+PRIMARY: Find the symbols a symbol calls: direct by default, further with `depth`. Use INSTEAD OF reading function body to find calls. Returns callee symbol IDs. Set include_tests=false to exclude callees that are test functions/methods. The symbol_id is a two-step lookup: first find it via `search` or `search_symbols` (results include the exact id, e.g. 'app/auth.py::login'), then pass that id here.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `symbol_id` | string | yes |  | see Common parameters |
+| `depth` | integer |  | `1` | Hops to follow. 1 (default) is direct only; above 1 each result says its hop count. |
 | `include_tests` | boolean |  | `true` | Include test-function/method callees. Set false to see only non-test callees. |
 | `path` | string |  |  | see Common parameters |
 
@@ -162,7 +164,7 @@ PRIMARY: Find every location where a symbol is referenced. Use INSTEAD OF grep f
 
 ### `transitive_impact`
 
-PRIMARY: Find all symbols transitively affected by changes to a symbol. Use BEFORE any refactor to understand blast radius. Follows CALLS edges in reverse. WARNING: if symbol_id is one method of a multi-method class/interface, this only traces callers of THAT method — callers reaching the interface through a sibling method are NOT included, and the response will say so when this applies. Set expand_interface=true for the true interface-wide blast radius (e.g. before changing the interface's contract, not just one method's implementation).
+PRIMARY: Find all symbols transitively affected by changes to a symbol. Use BEFORE any refactor to understand blast radius. Follows calls and other dependency edges in reverse, `depth` hops (default 5). Each result is a symbol ID with its kind and hop count. WARNING: if symbol_id is one method of a multi-method class/interface, this only traces callers of THAT method — callers reaching the interface through a sibling method are NOT included, and the response will say so when this applies. Set expand_interface=true for the true interface-wide blast radius (e.g. before changing the interface's contract, not just one method's implementation).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
