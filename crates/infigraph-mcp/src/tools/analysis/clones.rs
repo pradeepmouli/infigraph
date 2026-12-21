@@ -79,17 +79,7 @@ pub fn tool_detect_clones(args: &Value) -> Result<String> {
     out.push('\n');
 
     for pair in &report.pairs {
-        out.push_str(&format!(
-            "{:.3}  {} ({}) <-> {} ({})  [{}]\n       {} vs {}\n",
-            pair.score,
-            pair.a.name,
-            pair.a.id,
-            pair.b.name,
-            pair.b.id,
-            pair.signal.label(),
-            pair.a.file,
-            pair.b.file
-        ));
+        out.push_str(&infigraph_core::graph::symbol_text::clone_pair(pair));
     }
 
     Ok(out)

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use infigraph_core::graph::{find_dead_code, trace};
+use infigraph_core::graph::{find_dead_code, symbol_text, trace};
 use infigraph_core::path_scope::PathScope;
 use infigraph_core::CodeIndex;
 use infigraph_languages::bundled_registry;
@@ -109,18 +109,7 @@ pub(crate) fn cmd_dead_code(root: &Path, path_prefix: Option<&str>) -> Result<()
         return Ok(());
     }
 
-    if let Some(prefix) = scope.prefix() {
-        println!("Scope: {prefix}");
-    }
-    println!("Potentially dead code ({} symbols):", dead.len());
-    let mut current_file = "";
-    for r in &dead {
-        if r.file != current_file {
-            current_file = &r.file;
-            println!("\n  {}:", current_file);
-        }
-        println!("    {:>8} {}", r.kind, r.name);
-    }
+    print!("{}", symbol_text::dead_code(&dead, scope.prefix()));
 
     Ok(())
 }

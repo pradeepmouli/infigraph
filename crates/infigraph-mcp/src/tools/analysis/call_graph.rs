@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use infigraph_core::graph::{find_dead_code, trace, GraphBackend};
+use infigraph_core::graph::{find_dead_code, symbol_text, trace, GraphBackend};
 use serde_json::Value;
 use std::path::Path;
 
@@ -66,17 +66,7 @@ pub fn tool_detect_dead_code(args: &Value) -> Result<String> {
         });
     }
 
-    let mut out = String::new();
-    if let Some(prefix) = scope.prefix() {
-        out.push_str(&format!("Scope: {prefix}\n"));
-    }
-    out.push_str(&format!(
-        "Potentially dead code ({} symbols):\n",
-        dead.len()
-    ));
-    for row in &dead {
-        out.push_str(&format!("  {} {} ({})\n", row.kind, row.name, row.file));
-    }
+    let out = symbol_text::dead_code(&dead, scope.prefix());
 
     // A scoped report is saved under its own name, so it never replaces the
     // whole-project analysis of the same day, nor another scope's.
@@ -237,66 +227,9 @@ pub fn tool_get_architecture(args: &Value) -> Result<String> {
 }
 
 pub fn build_architecture_report(backend: &dyn GraphBackend) -> Result<String> {
-    let stats = backend.get_architecture_stats()?;
-    let mut out = String::new();
-
-    out.push_str("=== Language Breakdown ===\n");
-    if stats.languages.is_empty() {
-        out.push_str("  (no modules indexed)\n");
-    } else {
-        for l in &stats.languages {
-            out.push_str(&format!("  {:>20}: {} files\n", l.language, l.count));
-        }
-    }
-
-    out.push_str("\n=== Symbols by Kind ===\n");
-    if stats.kind_counts.is_empty() {
-        out.push_str("  (no symbols indexed)\n");
-    } else {
-        for k in &stats.kind_counts {
-            out.push_str(&format!("  {:>20}: {}\n", k.kind, k.count));
-        }
-    }
-
-    out.push_str("\n=== Hotspot Files (most symbols) ===\n");
-    if stats.hotspot_files.is_empty() {
-        out.push_str("  (no symbols indexed)\n");
-    } else {
-        for (i, h) in stats.hotspot_files.iter().enumerate() {
-            out.push_str(&format!(
-                "  {:>2}. {:60} {} symbols\n",
-                i + 1,
-                h.file,
-                h.count
-            ));
-        }
-    }
-
-    out.push_str("\n=== Hub Functions (most callers) ===\n");
-    if stats.hub_functions.is_empty() {
-        out.push_str("  (no call edges found)\n");
-    } else {
-        for (i, h) in stats.hub_functions.iter().enumerate() {
-            out.push_str(&format!(
-                "  {:>2}. {:30} {:40} {} callers\n",
-                i + 1,
-                h.name,
-                h.file,
-                h.calls
-            ));
-        }
-    }
-
-    out.push_str("\n=== Entry Points (call others, never called) ===\n");
-    if stats.entry_points.is_empty() {
-        out.push_str("  (none found)\n");
-    } else {
-        for row in &stats.entry_points {
-            out.push_str(&format!("  {:>8} {:30} {}\n", row.kind, row.name, row.file));
-        }
-    }
-
-    Ok(out)
+    Ok(symbol_text::architecture(
+        &backend.get_architecture_stats()?,
+    ))
 }
 
 pub fn tool_detect_clusters(args: &Value) -> Result<String> {

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use infigraph_core::graph::symbol_text;
 use infigraph_core::CodeIndex;
 use infigraph_languages::bundled_registry;
 use infigraph_mcp::tools::analysis::git::parse_diff_hunks;
@@ -99,9 +100,11 @@ pub(crate) fn cmd_git_summary(
         for (file, start, end) in &hunks {
             if let Ok(syms) = backend.symbols_in_range(file, *start, *end) {
                 for s in syms {
-                    touched.insert(format!(
-                        "{} {} ({}:{})",
-                        s.kind, s.name, s.file, s.start_line
+                    touched.insert(symbol_text::symbol_line(
+                        &s.kind,
+                        &s.id,
+                        s.start_line,
+                        s.end_line,
                     ));
                 }
             }

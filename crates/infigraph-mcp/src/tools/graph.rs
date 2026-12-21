@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use infigraph_core::embed;
-use infigraph_core::graph::SessionStore;
+use infigraph_core::graph::{symbol_text, SessionStore};
 use infigraph_core::multi::Registry;
 use infigraph_languages::bundled_registry;
 
@@ -42,17 +42,9 @@ pub fn tool_get_symbols_in_file(args: &Value) -> Result<String> {
 
     let backend = prism.backend().context("not initialized")?;
 
-    let symbols = backend.symbols_in_file(file)?;
-    let mut out = String::new();
-    for s in &symbols {
-        // Include the symbol id — it's the required argument for trace_callers,
-        // get_code_snippet, symbol_context, find_all_references, etc. Without it those
-        // tools are undiscoverable.
-        out.push_str(&format!(
-            "{:>8} {:30} L{}-{}  id={}\n",
-            s.kind, s.name, s.start_line, s.end_line, s.id
-        ));
-    }
+    // Each line is kind, id, lines: the id is the argument trace_callers,
+    // get_code_snippet, symbol_context, find_all_references and the rest take.
+    let mut out = symbol_text::symbols_in_file(&backend.symbols_in_file(file)?);
     if out.is_empty() {
         out = format!("No symbols found for '{}'. Run index_project first.", file);
     }
@@ -127,10 +119,8 @@ pub fn tool_get_code_snippet(args: &Value) -> Result<String> {
         detail.end_line,
     )?;
 
-    let mut out = format!(
-        "// {} {} ({}:L{}-{})\n",
-        detail.kind, detail.name, detail.file, detail.start_line, detail.end_line
-    );
+    let mut out = symbol_text::snippet_header(&detail);
+    out.push('\n');
     out.push_str(&snippet);
     if let Some(ref reason) = degrade_reason {
         crate::banner::prepend(&mut out, &degrade_banner(reason));
@@ -327,11 +317,7 @@ pub fn tool_find_all_references(args: &Value) -> Result<String> {
         return Ok(format!("No references found for '{}'", symbol_id));
     }
 
-    let mut out = format!("References to '{}' ({} total):\n\n", symbol_id, refs.len());
-    for r in &refs {
-        out.push_str(&format!("  {}:{} — in {}\n", r.file, r.line, r.caller_name));
-    }
-    Ok(out)
+    Ok(symbol_text::references(symbol_id, &refs))
 }
 
 pub fn tool_get_api_surface(args: &Value) -> Result<String> {
@@ -352,34 +338,7 @@ pub fn tool_get_api_surface(args: &Value) -> Result<String> {
         return Ok("No public symbols found. Ensure project is indexed.".to_string());
     }
 
-    let mut out = format!("API Surface ({} symbols):\n\n", syms.len());
-    let mut cur_file = String::new();
-    for s in &syms {
-        if s.file != cur_file {
-            out.push_str(&format!("## {}\n", s.file));
-            cur_file = s.file.clone();
-        }
-        let doc = if s.docstring.is_empty() || s.docstring == "''" {
-            String::new()
-        } else {
-            format!(
-                " — {}",
-                s.docstring
-                    .trim_matches('\'')
-                    .chars()
-                    .take(80)
-                    .collect::<String>()
-            )
-        };
-        out.push_str(&format!(
-            "  [{kind}] {name} (L{line}){doc}\n",
-            kind = s.kind,
-            name = s.name,
-            line = s.line,
-            doc = doc
-        ));
-    }
-    Ok(out)
+    Ok(symbol_text::api_surface(&syms))
 }
 
 pub fn tool_get_file_deps(args: &Value) -> Result<String> {
@@ -424,25 +383,7 @@ pub fn tool_get_type_hierarchy(args: &Value) -> Result<String> {
     let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(5) as u32;
 
     let hier = backend.get_type_hierarchy(symbol_id, depth)?;
-    let mut out = format!("Type hierarchy for '{}':\n\n", hier.root_name);
-
-    out.push_str(&format!("Ancestors ({}):\n", hier.ancestors.len()));
-    for a in &hier.ancestors {
-        out.push_str(&format!("  ↑ {} [{}] ({})\n", a.name, a.kind, a.file));
-    }
-    if hier.ancestors.is_empty() {
-        out.push_str("  (none — root type)\n");
-    }
-
-    out.push_str(&format!("\nDescendants ({}):\n", hier.descendants.len()));
-    for d in &hier.descendants {
-        out.push_str(&format!("  ↓ {} [{}] ({})\n", d.name, d.kind, d.file));
-    }
-    if hier.descendants.is_empty() {
-        out.push_str("  (none — leaf type)\n");
-    }
-
-    Ok(out)
+    Ok(symbol_text::type_hierarchy(&hier))
 }
 
 pub fn tool_get_test_coverage(args: &Value) -> Result<String> {
@@ -461,35 +402,7 @@ pub fn tool_get_test_coverage(args: &Value) -> Result<String> {
         cov.uncovered_count = cov.uncovered.len();
     }
 
-    let mut out = format!(
-        "Test Coverage: {}% ({} covered, {} uncovered)\n\n",
-        cov.coverage_pct, cov.covered_count, cov.uncovered_count
-    );
-
-    if !cov.uncovered.is_empty() {
-        out.push_str("Uncovered symbols:\n");
-        for s in cov.uncovered.iter().take(50) {
-            out.push_str(&format!(
-                "  ✗ {} [{}] — {}\n",
-                s.symbol_name, s.kind, s.file
-            ));
-        }
-        if cov.uncovered.len() > 50 {
-            out.push_str(&format!("  ... and {} more\n", cov.uncovered.len() - 50));
-        }
-    }
-
-    if !cov.covered.is_empty() {
-        out.push_str(&format!("\nCovered symbols ({}):\n", cov.covered.len()));
-        for s in cov.covered.iter().take(20) {
-            out.push_str(&format!("  ✓ {} [{}]\n", s.symbol_name, s.kind));
-        }
-        if cov.covered.len() > 20 {
-            out.push_str(&format!("  ... and {} more\n", cov.covered.len() - 20));
-        }
-    }
-
-    Ok(out)
+    Ok(symbol_text::test_coverage(&cov))
 }
 
 pub fn tool_get_complexity(args: &Value) -> Result<String> {
@@ -505,49 +418,7 @@ pub fn tool_get_complexity(args: &Value) -> Result<String> {
         return Ok("No function/method symbols found. Run index_project first.".to_string());
     }
 
-    let total: u32 = rows.iter().map(|r| r.complexity).sum();
-    let count = rows.len();
-    let avg = if count > 0 {
-        total as f64 / count as f64
-    } else {
-        0.0
-    };
-
-    let hotspots: Vec<_> = rows.iter().filter(|r| r.complexity >= threshold).collect();
-
-    let mut out = format!(
-        "Complexity Analysis: {} symbols, avg {:.1}, {} hotspots (>= {})\n\n",
-        count,
-        avg,
-        hotspots.len(),
-        threshold
-    );
-
-    if !hotspots.is_empty() {
-        out.push_str(&format!("Hotspots (complexity >= {}):\n", threshold));
-        for r in &hotspots {
-            out.push_str(&format!(
-                "  [{:>3}] {}  ({}:{})\n",
-                r.complexity, r.name, r.file, r.start_line
-            ));
-        }
-        out.push('\n');
-    }
-
-    out.push_str("Top 20 by complexity:\n");
-    for r in rows.iter().take(20) {
-        let flag = if r.complexity >= threshold {
-            " ⚠"
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "  [{:>3}] {}  ({}:{}){flag}\n",
-            r.complexity, r.name, r.file, r.start_line
-        ));
-    }
-
-    Ok(out)
+    Ok(symbol_text::complexity(&rows, threshold))
 }
 
 pub fn tool_get_skeleton(args: &Value) -> Result<String> {
@@ -575,11 +446,8 @@ pub fn tool_get_doc_context(args: &Value) -> Result<String> {
         .find_symbol_by_id(symbol_id)?
         .context(format!("symbol '{}' not found", symbol_id))?;
 
-    let mut out = format!("=== {} {} ===\n", detail.kind, detail.name);
-    out.push_str(&format!(
-        "File:  {}:{}-{}\n",
-        detail.file, detail.start_line, detail.end_line
-    ));
+    let mut out = symbol_text::doc_context_header(&detail);
+    out.push('\n');
 
     if let Ok(Some(meta)) = backend.symbol_metadata(symbol_id) {
         if !meta.docstring.is_empty() {
@@ -773,117 +641,7 @@ pub fn tool_generate_test_context(args: &Value) -> Result<String> {
 
     let ctx = backend.generate_test_context(file_filter, limit, test_type)?;
 
-    let mut out = format!(
-        "## Test Generation Context\n\nFramework: {}\n",
-        ctx.framework
-    );
-
-    if let Some(ref ex) = ctx.example_test {
-        out.push_str("\n### Example Test (style reference)\n");
-        out.push_str(&format!(
-            "  {} — {}:{}-{}\n",
-            ex.name, ex.file, ex.start_line, ex.end_line
-        ));
-        let file_path = if std::path::Path::new(&ex.file).is_absolute() {
-            PathBuf::from(&ex.file)
-        } else {
-            prism.root().join(&ex.file)
-        };
-        if let Ok(source) = std::fs::read_to_string(&file_path) {
-            let lines: Vec<&str> = source.lines().collect();
-            let start = (ex.start_line as usize).saturating_sub(1);
-            let end = (ex.end_line as usize).min(lines.len());
-            if start < end {
-                out.push_str("```\n");
-                for (i, line) in lines[start..end].iter().enumerate() {
-                    out.push_str(&format!("{:4}  {}\n", start + i + 1, line));
-                }
-                out.push_str("```\n");
-            }
-        }
-    }
-
-    out.push_str(&format!(
-        "\n### Targets ({} uncovered symbols, priority-ranked)\n\n",
-        ctx.targets.len()
-    ));
-
-    for (i, t) in ctx.targets.iter().enumerate() {
-        out.push_str(&format!(
-            "{}. **{}** [{}] — {}:{}-{} (priority: {})\n",
-            i + 1,
-            t.name,
-            t.kind,
-            t.file,
-            t.start_line,
-            t.end_line,
-            t.priority_score
-        ));
-        if !t.visibility.is_empty() {
-            out.push_str(&format!("   visibility: {}\n", t.visibility));
-        }
-        if !t.parameters.is_empty() {
-            out.push_str(&format!("   params: {}\n", t.parameters));
-        }
-        if !t.return_type.is_empty() {
-            out.push_str(&format!("   returns: {}\n", t.return_type));
-        }
-        if t.complexity > 1 {
-            out.push_str(&format!("   complexity: {}\n", t.complexity));
-        }
-        if !t.callers.is_empty() {
-            out.push_str(&format!("   callers: {}\n", t.callers.join(", ")));
-        }
-        if !t.callees.is_empty() {
-            out.push_str(&format!("   callees: {}\n", t.callees.join(", ")));
-        }
-        if !t.branches.is_empty() {
-            out.push_str(&format!("   branches ({}):\n", t.branches.len()));
-            for b in &t.branches {
-                let indent = "   ".repeat(b.depth as usize + 2);
-                if b.condition.is_empty() {
-                    out.push_str(&format!("{}L{}: {}\n", indent, b.line, b.kind));
-                } else {
-                    out.push_str(&format!(
-                        "{}L{}: {} ({})\n",
-                        indent, b.line, b.kind, b.condition
-                    ));
-                }
-            }
-        }
-
-        let file_path = if std::path::Path::new(&t.file).is_absolute() {
-            PathBuf::from(&t.file)
-        } else {
-            prism.root().join(&t.file)
-        };
-        if let Ok(source) = std::fs::read_to_string(&file_path) {
-            let lines: Vec<&str> = source.lines().collect();
-            let start = (t.start_line as usize).saturating_sub(1);
-            let end = (t.end_line as usize).min(lines.len());
-            if start < end {
-                out.push_str("   ```\n");
-                for (i, line) in lines[start..end].iter().enumerate() {
-                    out.push_str(&format!("   {:4}  {}\n", start + i + 1, line));
-                }
-                out.push_str("   ```\n");
-            }
-        }
-        out.push('\n');
-    }
-
-    if !ctx.templates.is_empty() {
-        out.push_str("\n### Framework Templates\n\n");
-        for tpl in &ctx.templates {
-            out.push_str(&format!("#### {} test\n", tpl.test_type));
-            out.push_str(&format!("**Conventions:** {}\n\n", tpl.conventions));
-            out.push_str("**Scaffold:**\n```\n");
-            out.push_str(&tpl.scaffold);
-            out.push_str("\n```\n\n");
-        }
-    }
-
-    Ok(out)
+    Ok(symbol_text::test_context(&ctx, prism.root()))
 }
 
 pub fn tool_generate_sequence_diagram(args: &Value) -> Result<String> {
