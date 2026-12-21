@@ -504,6 +504,7 @@ pub fn read_lines_from_file(path: &Path, start_line: u32, end_line: u32) -> Resu
     Ok(lines[start..end].join("\n"))
 }
 
+pub mod grep_line;
 pub mod service;
 
 pub fn find_containing_symbol<'id>(
