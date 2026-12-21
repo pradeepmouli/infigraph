@@ -602,6 +602,21 @@ enum Commands {
     #[command(hide = true)]
     DocGuard,
 
+    /// Answer a `grep` or `rg` command line with infigraph's text search
+    /// (internal: what the enforcement hook rewrites a repo-wide grep into)
+    #[command(hide = true)]
+    Grep {
+        /// The tool the arguments were written for: grep, egrep, fgrep or rg
+        #[arg(long, default_value = "grep")]
+        like: String,
+        /// Only say, by exit status, whether the arguments can be answered
+        #[arg(long)]
+        plan: bool,
+        /// The tool's own arguments
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+
     /// Index Confluence pages into the document graph (fetch, parse, chunk, embed)
     IndexConfluence {
         /// Confluence base URL (e.g. https://confluence.example.com)
@@ -1289,6 +1304,12 @@ fn main() -> Result<()> {
         cmd_doc_guard();
         return Ok(());
     }
+    // The enforcement hook asks, for every repo-wide grep, whether it can be
+    // answered here, and the grep it rewrites is one an agent waits on: the
+    // same early answer, and no store or daemon either way.
+    if std::env::args().nth(1).as_deref() == Some("grep") {
+        std::process::exit(cmd_grep(std::env::args().skip(2).collect()));
+    }
 
     let cli = Cli::parse();
     // The daemon's stderr is `daemon.log`, and the detached `scip-enrich` child's is `scip-enrich.log`: a
@@ -1498,6 +1519,9 @@ fn run(command: Commands, root: &Path, root_given: bool) -> Result<()> {
             cmd_doc_guard();
             Ok(())
         }
+        // Reached only when global options precede `grep`; `main` answers
+        // the usual form before anything is parsed.
+        Commands::Grep { like, plan, args } => std::process::exit(grep(&like, plan, &args)),
         Commands::IndexConfluence {
             base_url,
             space,

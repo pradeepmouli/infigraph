@@ -1817,7 +1817,8 @@ resolver = ["./resolve-zed-path.sh"]
     /// agents took that bypass as a routine workaround. And a command word
     /// the shell never runs, inside quotes or a heredoc body, must not block
     /// a command: that is how `gh issue create --title "..grep.."` and commit
-    /// messages mentioning rg were refused.
+    /// messages mentioning rg were refused. A `grep`/`rg` in Bash is never
+    /// denied (what it is rewritten into: `tests/hook_enforce.rs`).
     #[cfg(unix)]
     #[test]
     fn bundled_enforce_hook_routes_searches_and_ignores_unexecuted_text() {
@@ -1851,13 +1852,15 @@ resolver = ["./resolve-zed-path.sh"]
             let out = run_hook(&hook, scratch.path(), &input.to_string());
             assert!(out.status.success(), "the hook must exit 0: {out:?}");
             let stdout = String::from_utf8(out.stdout).unwrap();
-            (!stdout.trim().is_empty()).then(|| {
-                let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-                v["hookSpecificOutput"]["permissionDecisionReason"]
-                    .as_str()
-                    .unwrap()
-                    .to_string()
-            })
+            if stdout.trim().is_empty() {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            // A rewritten command (where an `infigraph` is on PATH) carries
+            // no decision: it is not a denial.
+            v["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .map(String::from)
         };
         let bash = |cmd: &str| decide("Bash", serde_json::json!({ "command": cmd }));
         let source = format!("{cwd}/src/lib.rs");
@@ -1875,12 +1878,12 @@ resolver = ["./resolve-zed-path.sh"]
                 decide("Grep", serde_json::json!({"pattern": "foo"})),
                 Some("regex=true"),
             ),
-            ("bare grep", bash("grep -rn foo src"), Some("regex=true")),
-            ("rg after &&", bash("cd src && rg foo"), Some("regex=true")),
+            ("bare grep", bash("grep -rn foo src"), None),
+            ("rg after &&", bash("cd src && rg foo"), None),
             (
                 "grep after a heredoc ends",
                 bash("cat <<EOF > notes.txt\nrg is text here\nEOF\ngrep -rn foo src"),
-                Some("regex=true"),
+                None,
             ),
             (
                 "find -name",
@@ -1904,7 +1907,7 @@ resolver = ["./resolve-zed-path.sh"]
             (
                 "grep reading a file, then piped",
                 bash("grep -n foo src/lib.rs | head"),
-                Some("regex=true"),
+                None,
             ),
             (
                 "word in a quoted title",

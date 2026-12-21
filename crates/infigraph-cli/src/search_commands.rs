@@ -247,6 +247,69 @@ pub(crate) fn cmd_doc_guard() {
     }
 }
 
+/// `infigraph grep [--plan] --like <tool> -- <the tool's arguments>`: what
+/// the enforcement hook rewrites a repo-wide `grep`/`rg` into. Returns the
+/// exit status.
+pub(crate) fn cmd_grep(raw: Vec<String>) -> i32 {
+    let (mut like, mut plan_only, mut args) = ("grep".to_string(), false, Vec::new());
+    let mut raw = raw.into_iter();
+    while let Some(arg) = raw.next() {
+        match arg.as_str() {
+            "--like" => like = raw.next().unwrap_or_default(),
+            "--plan" => plan_only = true,
+            "--" => {
+                args = raw.collect();
+                break;
+            }
+            other => {
+                eprintln!(
+                    "infigraph grep: unexpected `{other}` (usage: infigraph grep [--plan] \
+                     --like <grep|egrep|fgrep|rg> -- <its arguments>)"
+                );
+                return 2;
+            }
+        }
+    }
+    grep(&like, plan_only, &args)
+}
+
+/// Answers the arguments written for `like` with infigraph's text search, or
+/// (`plan_only`) says whether it can: 0 yes, 3 no. Otherwise the exit status
+/// is grep's own: 0 a match, 1 none, 2 an error.
+pub(crate) fn grep(like: &str, plan_only: bool, args: &[String]) -> i32 {
+    use infigraph_core::search::grep_line;
+    use std::io::Write;
+
+    let plan = match grep_line::plan(like, args) {
+        Ok(plan) => plan,
+        Err(grep_line::Unsupported(why)) => {
+            if !plan_only {
+                eprintln!("infigraph grep: not answered here ({why}); run {like} itself");
+            }
+            return 3;
+        }
+    };
+    if plan_only {
+        return 0;
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let budget = std::env::var_os("INFIGRAPH_GREP_ALL")
+        .is_none_or(|all| all != "1")
+        .then_some(grep_line::OUTPUT_CHAR_BUDGET);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let ran = grep_line::run(&plan, &cwd, budget, &mut out, &mut std::io::stderr().lock())
+        .and_then(|outcome| out.flush().map(|()| outcome));
+    match ran {
+        Ok(outcome) => outcome.exit_code(),
+        // `| head` closed the pipe: the lines it wanted were printed.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 0,
+        Err(e) => {
+            eprintln!("infigraph grep: {e}");
+            2
+        }
+    }
+}
+
 /// `infigraph doc-entry`: the same operations as the MCP `doc_entry` tool.
 pub(crate) fn cmd_doc_entry(
     root: &Path,

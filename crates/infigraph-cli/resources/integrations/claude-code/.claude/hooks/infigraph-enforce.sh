@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Infigraph PreToolUse enforcement hook — deny-by-default
-# Blocks raw search/file tools in Infigraph-indexed projects.
+# Blocks raw search/file tools in Infigraph-indexed projects. A `grep` or `rg`
+# in Bash is the exception: it is never blocked. One over the tree of indexed
+# code is rewritten into `infigraph grep`, the text search the `search` tool
+# runs, when that answers it exactly; any other runs as written.
 # The search-fallback sentinel (written by a PostToolUse hook when an infigraph
 # search returns nothing) lets raw tools through for five minutes.
 #
@@ -131,18 +134,23 @@ is_test_file() {
   return 1
 }
 
-# What `grep`, `rg` and the Grep tool may search without a block: anything that
-# cannot reach source code infigraph indexes. A search is blocked when it names
-# a source file or a directory inside the project (a directory may hold code),
-# searches the project tree by default (rg, ag, ack, `grep -r`, `git grep`, the
-# Grep tool with no path) unrestricted, or when its targets cannot be
-# determined (a variable, command substitution, an unterminated quote,
-# `xargs grep`): writing it oddly must not be the way round the hook. Docs,
-# configs, files outside the project and stdin are not blocked. ripgrep type
-# names (not extensions) that name no source code; each, read as an
-# extension, is not source by `is_source_code`.
+# What a search reaches. A search reaches indexed code when it names a source
+# file or a directory inside the project (a directory may hold code), searches
+# the project tree by default (rg, ag, ack, `grep -r`, `git grep`, the Grep
+# tool with no path) unrestricted, or when its targets cannot be determined (a
+# variable, command substitution, an unterminated quote, `xargs grep`). Docs,
+# configs, files outside the project and stdin are not indexed code.
+#
+# What then happens differs by tool. The Grep tool is blocked, unless it names
+# files only: the lines of a named file are a read, not a question the index
+# answers better. A `grep`/`rg` in Bash is never blocked (see
+# `searches_to_rewrite`): a denial there was answered by the same search
+# written in awk or Python, which no hook sees.
+#
+# ripgrep type names (not extensions) that name no source code; each, read as
+# an extension, is not source by `is_source_code`.
 NON_CODE_RG_TYPES="md markdown json toml yaml xml html css txt csv"
-way_through="Searching docs, configs or files outside the project is not blocked: name those files, or restrict with --include='*.md' (a directory may hold code, so a bare directory is still blocked)."
+way_through="Not blocked: a search of named files, of docs or configs (glob '*.md'), or of files outside the project. A grep or rg run in Bash over the tree is answered by the same text search."
 
 # Whether the glob $1 selects only non-code files: exactly `*.<ext>` for an
 # extension `is_source_code` does not know.
@@ -185,6 +193,25 @@ search_reaches_code() {
   return 1
 }
 
+# Whether the search in OPS names files only: no directory, no glob the shell
+# has yet to expand, and not the tree by default. Judged as
+# `search_reaches_code` judges a path: one that is not there is a file when
+# its name has an extension.
+names_only_files() {
+  [ "${#OPS[@]}" -gt 0 ] || return 1
+  for p in "${OPS[@]}"; do
+    case "$p" in *[\*\?\[]*) return 1 ;; esac
+    case "$p" in "~"|"~/"*) p="$HOME${p#"~"}" ;; esac
+    case "$p" in /*) abs=$p ;; *) abs="$cwd/${p#./}" ;; esac
+    abs=${abs%/}
+    [ -d "$abs" ] && return 1
+    if [ ! -e "$abs" ]; then
+      case "${p##*/}" in *.*) ;; *) return 1 ;; esac
+    fi
+  done
+  return 0
+}
+
 # Sets RESTRICT from the globs in $GLOBS and the types in $TYPES (space
 # separated): set, and every one non-code.
 set_restriction() {
@@ -197,23 +224,44 @@ set_restriction() {
   RESTRICT=1
 }
 
-# One record per segment of the command on stdin whose command word is a
-# grep-family tool (or that wraps one: `xargs grep`): S tool piped heredoc,
-# then O path | R redirected-in file | G glob | T type | X recursive | U
-# undeterminable, then E. Quote-aware; a `$` outside single quotes, an unquoted
-# `{` (brace expansion) or an unterminated quote is U.
+# With no argument: one record per segment of the command on stdin whose
+# command word is a grep-family tool (or that wraps one: `xargs grep`):
+#   S tool piped heredoc number nested redirected bare
+# then A (each argument, in order) or V (an argument cannot be passed on: a
+# variable, a tab), then O path | R redirected-in file | G glob | T type | X
+# recursive | U undeterminable, then E. `number` counts these segments from 1;
+# `nested` is 1 inside `( )` or `$( )`; `redirected` is 1 when its output goes
+# to a file; `bare` is 1 when the command word is a plain `grep`, `egrep`,
+# `fgrep` or `rg` (no path, no quoting), the only word this hook replaces.
+# Every later segment of the same pipeline adds C number word: its command
+# word reads that search's output. Quote-aware; a `$` outside single quotes, an
+# unquoted `{` (brace expansion) or an unterminated quote is U.
+#
+# With an argument (segment numbers, ascending): prints the command with the
+# command word of each of those segments replaced by `infigraph grep --like
+# <tool> --`, and nothing else changed.
 grep_records() {
-  awk -v q="'" -v dq='"' '
-    function wend() { if (inw) { if (rout) rout = 0; else if (rin) { rin = 0; nr++; RW[nr] = w; RD[nr] = wd } else { nw++; W[nw] = w; D[nw] = wd } inw = 0; w = ""; wd = 0 } }
-    function fdword() { if (inw && !wd && w ~ /^[0-9]+$/) { inw = 0; w = "" } }
-    function segend(p) { wend(); if (nw > 0 || nr > 0) judge(); nw = 0; nr = 0; hd = 0; rin = 0; rout = 0; piped = p }
+  awk -v q="'" -v dq='"' -v rewrite="$1" '
+    function rec(s) { if (rewrite == "") print s }
+    function wbegin(col) { if (!inw) { inw = 1; ws = col; wl = NR; wp = 1 } }
+    function wend() { if (inw) { if (rout) rout = 0; else if (rin) { rin = 0; nr++; RW[nr] = w; RD[nr] = wd } else { nw++; W[nw] = w; D[nw] = wd; WL[nw] = wl; WS[nw] = ws; WP[nw] = wp } inw = 0; w = ""; wd = 0 } }
+    function fdword() { fd = ""; if (inw && !wd && w ~ /^[0-9]+$/) { fd = w; inw = 0; w = "" } }
+    # An empty segment after a pipe is the line break of `cmd |` newline `next`:
+    # the pipeline goes on.
+    function segend(p) {
+      wend()
+      if (nw == 0 && nr == 0) { hd = 0; sout = 0; if (!piped) { chain = ""; piped = p } return }
+      endp = p; judge(); if (!p) chain = ""
+      nw = 0; nr = 0; hd = 0; rin = 0; rout = 0; sout = 0; piped = p
+    }
     function fam(x) { return x == "grep" || x == "egrep" || x == "fgrep" || x == "rg" || x == "ripgrep" || x == "ag" || x == "ack" }
-    function judge(   i, a, first, tool, start, haspat, patdone, nxt, isg, out) {
+    function judge(   i, a, k, n, first, tool, start, haspat, patdone, nxt, isg, out, seq, bare, held) {
       i = 1
       while (i <= nw && (W[i] ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || W[i] == "do" || W[i] == "then" || W[i] == "else" || W[i] == "elif" || W[i] == "if" || W[i] == "while" || W[i] == "until" || W[i] == "time" || W[i] == "!")) i++
       first = W[i]; sub(/.*\//, "", first)
+      if (piped && chain != "") { n = split(chain, CH, " "); for (k = 1; k <= n; k++) rec("C\t" CH[k] "\t" first) }
       if (first == "xargs" || first == "env" || first == "sudo" || first == "nohup" || first == "nice" || first == "exec" || first == "command" || first == "watch") {
-        for (a = i + 1; a <= nw; a++) { x = W[a]; sub(/.*\//, "", x); if (fam(x)) { sawgrep = 1; print "S\twrapped\t0\t0"; print "U"; print "E"; return } }
+        for (a = i + 1; a <= nw; a++) { x = W[a]; sub(/.*\//, "", x); if (fam(x)) { sawgrep = 1; rec("S\twrapped\t0\t0\t0\t0\t0\t0"); rec("U"); rec("E"); return } }
         return
       }
       if (fam(first)) { tool = first; start = i + 1 }
@@ -222,26 +270,34 @@ grep_records() {
       sawgrep = 1
       isg = (tool == "grep" || tool == "egrep" || tool == "fgrep")
       for (a = start; a <= nw; a++) if (W[a] == "-e" || W[a] == "-f" || W[a] ~ /^--(regexp|file)=/ || W[a] == "--regexp" || W[a] == "--file") haspat = 1
-      print "S\t" tool "\t" piped "\t" hd
+      seq = ++nseg
+      bare = ((isg || tool == "rg") && W[i] == tool && WP[i]) ? 1 : 0
+      if (bare) { PL[seq] = WL[i]; PS[seq] = WS[i]; PT[seq] = tool }
+      if (endp) chain = chain " " seq
+      # Every field a number: `read` folds empty tab-separated fields together.
+      rec("S\t" tool "\t" (piped + 0) "\t" (hd + 0) "\t" seq "\t" (depth > 0) "\t" (sout + 0) "\t" bare)
+      for (a = start; a <= nw; a++) if (D[a] || index(W[a], "\t") || index(W[a], "\037")) held = 1
+      if (held) rec("V"); else for (a = start; a <= nw; a++) rec("A\t" W[a])
       for (a = start; a <= nw; a++) {
         x = W[a]
         if (x == "--") { for (a = a + 1; a <= nw; a++) emit(a); break }
         if (substr(x, 1, 1) == "-" && length(x) > 1) {
           if (x == "-e" || x == "-f" || x == "-m" || x == "-A" || x == "-B" || x == "-C" || x == "-d" || x == "-D" || x == "-j" || x == "--exclude" || x == "--exclude-dir" || x == "-T" || x == "--type-not" || x == "--ignore-file" || x == "--regexp" || x == "--file" || (!isg && x == "-r")) a++
-          else if (x == "-g" || x == "--glob" || x == "--include") { a++; out = W[a]; if (D[a]) print "U"; else print "G\t" out }
-          else if (x == "-t" || x == "--type") { a++; out = W[a]; if (D[a]) print "U"; else print "T\t" out }
-          else if (x ~ /^--(include|glob)=/) { out = x; sub(/^[^=]*=/, "", out); print "G\t" out }
-          else if (x ~ /^--type=/) { out = x; sub(/^[^=]*=/, "", out); print "T\t" out }
-          else if (isg && (x == "--recursive" || x ~ /^-[A-Za-z]*[rR]/)) print "X"
+          else if (x == "-g" || x == "--glob" || x == "--include") { a++; out = W[a]; if (D[a]) rec("U"); else rec("G\t" out) }
+          else if (x == "-t" || x == "--type") { a++; out = W[a]; if (D[a]) rec("U"); else rec("T\t" out) }
+          else if (x ~ /^--(include|glob)=/) { out = x; sub(/^[^=]*=/, "", out); rec("G\t" out) }
+          else if (x ~ /^--type=/) { out = x; sub(/^[^=]*=/, "", out); rec("T\t" out) }
+          else if (isg && (x == "--recursive" || x ~ /^-[A-Za-z]*[rR]/)) rec("X")
           continue
         }
         if (!haspat && !patdone) { patdone = 1; continue }
         emit(a)
       }
-      for (a = 1; a <= nr; a++) { if (RD[a]) print "U"; else print "R\t" RW[a] }
-      print "E"
+      for (a = 1; a <= nr; a++) { if (RD[a]) rec("U"); else rec("R\t" RW[a]) }
+      rec("E")
     }
-    function emit(a) { if (D[a]) print "U"; else print "O\t" W[a] }
+    function emit(a) { if (D[a]) rec("U"); else rec("O\t" W[a]) }
+    { L[NR] = $0 }
     heredoc != "" { l = $0; if (hdtabs) sub(/^\t+/, "", l); if (l == heredoc) heredoc = ""; next }
     {
       line = $0; n = length(line)
@@ -254,18 +310,22 @@ grep_records() {
           if (c == "$" || c == "`") wd = 1
           w = w c; continue
         }
-        if (c == q) { st = "s"; inw = 1; continue }
-        if (c == dq) { st = "d"; inw = 1; continue }
-        if (c == "\\") { i++; w = w substr(line, i, 1); inw = 1; continue }
+        if (c == q) { wbegin(i); wp = 0; st = "s"; continue }
+        if (c == dq) { wbegin(i); wp = 0; st = "d"; continue }
+        # A backslash ending the line joins the next one to it.
+        if (c == "\\" && i == n) { cont = 1; continue }
+        if (c == "\\") { wbegin(i); wp = 0; i++; w = w substr(line, i, 1); continue }
         if (c == " " || c == "\t") { wend(); continue }
         if (c == "#" && !inw) break
         if (c == "|") { nx = substr(line, i + 1, 1); if (nx == "|") { segend(0); i++ } else { if (nx == "&") i++; segend(1) } continue }
-        if (c == ";" || c == "(" || c == ")") { segend(0); continue }
-        if (c == "&") { if (substr(line, i + 1, 1) == ">") { wend(); rout = 1; i++ } else segend(0); continue }
+        if (c == ";") { segend(0); continue }
+        if (c == "(") { segend(0); depth++; continue }
+        if (c == ")") { segend(0); if (depth > 0) depth--; continue }
+        if (c == "&") { if (substr(line, i + 1, 1) == ">") { wend(); rout = 1; sout = 1; i++ } else segend(0); continue }
         if (c == ">") {
           fdword(); wend(); if (substr(line, i + 1, 1) == ">") i++
           if (substr(line, i + 1, 1) == "&") { i++; while (substr(line, i + 1, 1) ~ /[0-9-]/) i++; continue }
-          rout = 1; continue
+          rout = 1; if (fd == "" || fd == "1") sout = 1; continue
         }
         if (c == "<") {
           fdword(); wend()
@@ -280,38 +340,81 @@ grep_records() {
           } else rin = 1
           continue
         }
-        if (c == "$" || c == "`" || c == "{") wd = 1
-        w = w c; inw = 1
+        wbegin(i)
+        if (c == "$" || c == "`" || c == "{") { wd = 1; wp = 0 }
+        w = w c
       }
-      if (st == "") { segend(0); if (pend != "") { heredoc = pend; pend = "" } } else { w = w " " }
+      # A quoted word that runs past the line is one the hook cannot pass on.
+      if (st == "") { if (cont) cont = 0; else segend(0); if (pend != "") { heredoc = pend; pend = "" } } else { w = w " "; wd = 1 }
     }
     END {
       if (st != "") {
         wend(); for (a = 1; a <= nw; a++) if (fam(W[a])) sawgrep = 1
-        if (sawgrep) { print "S\tunterminated\t0\t0"; print "U"; print "E" }
+        if (sawgrep) { rec("S\tunterminated\t0\t0\t0\t0\t0\t0"); rec("U"); rec("E") }
+      }
+      if (rewrite != "") {
+        n = split(rewrite, RQ, " ")
+        # Right to left: a replacement moves only what is to its right.
+        for (k = n; k >= 1; k--) {
+          s = RQ[k] + 0; if (!(s in PL)) continue
+          ln = PL[s]; t = PT[s]
+          if (substr(L[ln], PS[s], length(t)) != t) continue
+          L[ln] = substr(L[ln], 1, PS[s] - 1) "infigraph grep --like " t " --" substr(L[ln], PS[s] + length(t))
+        }
+        for (ln = 1; ln <= NR; ln++) print L[ln]
       }
     }
   '
 }
 
-# Whether any segment of the command on stdin searches source code.
-command_reaches_code() {
+# The searches of indexed code in the command (its records on stdin) to answer
+# with infigraph's text search, as their segment numbers. A `grep`/`rg` in
+# Bash is never denied: a denial was answered by the same search written in
+# awk or Python. Rewritten is the one the index's text search answers exactly
+# and whose answer the agent itself reads:
+#   * a plain `grep`, `egrep`, `fgrep` or `rg` with arguments the hook can
+#     read (no variable, nothing piped or redirected in), at the top level;
+#   * over a directory or the tree (the lines of named files are a read);
+#   * whose output goes to the agent: not into a file, and through no command
+#     but `head`, `tail` or `cut` (anything else parses what grep prints);
+#   * that `infigraph grep --plan` says it answers: no flag that changes what
+#     is printed, a pattern it can translate.
+# Every other search runs as written.
+searches_to_rewrite() {
+  command -v infigraph >/dev/null 2>&1 || return 0
+  US=$'\037'
+  SEG_OK=(); SEG_TOOL=(); SEG_ARGS=()
   OPS=(); STDIN=0; TREE=0; UNSURE=0; GLOBS=""; TYPES=""
-  while IFS=$'\t' read -r kind a b c; do
+  while IFS=$'\t' read -r kind a b c d e f g; do
     case "$kind" in
-      S) OPS=(); UNSURE=0; GLOBS=""; TYPES=""
+      S) OPS=(); UNSURE=0; GLOBS=""; TYPES=""; ARGS=""; HELD=0
          STDIN=$b; [ "$c" = 1 ] && STDIN=1
+         TOOL=$a; SEQ=$d; NESTED=$e; REDIRECTED=$f; BARE=$g
          case "$a" in grep|egrep|fgrep) TREE=0 ;; *) TREE=1 ;; esac ;;
-      O|R) OPS+=("$a") ;;
+      A) ARGS="$ARGS$a$US" ;;
+      V) HELD=1 ;;
+      O) OPS+=("$a") ;;
+      R) OPS+=("$a"); STDIN=1 ;;
       G) GLOBS="$GLOBS $a" ;;
       T) TYPES="$TYPES $a" ;;
       X) TREE=1 ;;
       U) UNSURE=1 ;;
       E) set_restriction
-         if search_reaches_code; then return 0; fi ;;
+         if [ "$BARE" = 1 ] && [ "$UNSURE$HELD$STDIN$NESTED$REDIRECTED" = 00000 ] &&
+            search_reaches_code && ! names_only_files; then
+           SEG_OK[$SEQ]=1; SEG_TOOL[$SEQ]=$TOOL; SEG_ARGS[$SEQ]=$ARGS
+         fi ;;
+      C) case "$b" in head|tail|cut) ;; *) [ -n "${SEG_OK[$a]}" ] && SEG_OK[$a]=0 ;; esac ;;
     esac
   done
-  return 1
+  for seq in "${!SEG_OK[@]}"; do
+    [ "${SEG_OK[$seq]}" = 1 ] || continue
+    argv=()
+    rest=${SEG_ARGS[$seq]}
+    while [ -n "$rest" ]; do argv+=("${rest%%"$US"*}"); rest=${rest#*"$US"}; done
+    infigraph grep --plan --like "${SEG_TOOL[$seq]}" -- "${argv[@]}" >/dev/null 2>&1 || continue
+    printf '%s ' "$seq"
+  done
 }
 
 # Blank out what the shell never runs as a command: quoted strings (which can
@@ -367,6 +470,7 @@ EOF_GREP_FIELDS
     OPS=(); [ -n "$g_path" ] && OPS=("$g_path")
     STDIN=0; TREE=1; UNSURE=0; set_restriction
     search_reaches_code || exit 0
+    names_only_files && exit 0
     deny "BLOCKED: Grep on indexed code. $search_hint $way_through $routing"
     ;;
   Glob)
@@ -374,17 +478,19 @@ EOF_GREP_FIELDS
     ;;
   Bash)
     cmd=$(echo "$input" | jq -r '.tool_input.command // empty')
-    # Only flag grep/rg-family tools when NOT immediately preceded by a pipe --
-    # `cmd 2>&1 | grep -iE "error"` or `cmd |& rg warn` filters another
-    # command's output (allowed, matches this repo's own CLAUDE.md guidance);
-    # a bare/leading grep call is a code search and should go through
-    # mcp__infigraph__search instead. `|&` is bash/zsh shorthand for `2>&1 |`.
+    # Only look at grep/rg-family tools when NOT immediately preceded by a
+    # pipe -- `cmd 2>&1 | grep -iE "error"` or `cmd |& rg warn` filters another
+    # command's output; a bare/leading grep call may be a code search. `|&` is
+    # bash/zsh shorthand for `2>&1 |`.
     scannable=$(printf '%s\n' "$cmd" | strip_unexecuted_text)
     cmd_without_piped_grep=$(printf '%s\n' "$scannable" | sed -E 's/\|&?[[:space:]]*(grep|egrep|fgrep|rg|ripgrep|ag|ack)([[:space:]]|$)[^|]*/|/g')
+    rewritten=""
     if echo "$cmd_without_piped_grep" | grep -qE '(^|\s|/)(grep|egrep|fgrep|rg|ripgrep|ag|ack)(\s|$)'; then
-      # Looks like a search: blocked only if it can reach source code.
-      if printf '%s\n' "$cmd" | grep_records | command_reaches_code; then
-        deny "BLOCKED: grep/rg on indexed code. $search_hint $way_through $routing"
+      # Looks like a search: never blocked, rewritten where infigraph answers it.
+      seqs=$(printf '%s\n' "$cmd" | grep_records "" | searches_to_rewrite)
+      if [ -n "$seqs" ]; then
+        rewritten=$(printf '%s\n' "$cmd" | grep_records "$seqs")
+        [ "$rewritten" = "$cmd" ] && rewritten=""
       fi
     fi
     if printf '%s\n' "$scannable" | grep -qE '(^|\s)find\s.*-name\s'; then
@@ -401,6 +507,13 @@ EOF_GREP_FIELDS
       done <<EOF_FIND_PATHS
 $find_paths
 EOF_FIND_PATHS
+    fi
+    if [ -n "$rewritten" ]; then
+      # No permission decision: the rewritten command goes through the
+      # session's own permission rules, as the one the agent wrote would have.
+      printf '%s' "$input" | jq -c --arg command "$rewritten" \
+        '{hookSpecificOutput: {hookEventName: "PreToolUse", updatedInput: (.tool_input + {command: $command})}}'
+      exit 0
     fi
     ;;
   Agent)
