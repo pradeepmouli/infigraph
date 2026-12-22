@@ -9,6 +9,9 @@ use crate::byte_reader::ByteReader;
 use crate::idle_cache::IdleCache;
 use crate::model::Symbol;
 
+pub mod delta;
+pub use delta::DeltaPolicy;
+
 /// Compute the sibling temp path for an atomic write: same directory as
 /// `path`, with a process-unique `.tmp` suffix appended to the file name.
 /// Same-directory placement is required for the subsequent `rename(2)` to
@@ -264,10 +267,18 @@ pub fn embedder_marker_after(
 // `embed_settings` seeds it from the legacy name; the canonical
 // `INFIGRAPH_EMBED_MODEL_DIR` also works, legacy wins. Empty means "unset"
 // -- `find_model_dir` falls through to the installed/repo model dirs.
+//
+// `delta_writes`: an update that changes few vectors writes them to
+// `embeddings.bin.delta` and leaves `embeddings.bin` and the HNSW index
+// alone (see `embed::delta`). Off means every update rewrites the whole file,
+// as before. `delta_min_vectors`: a store smaller than this is always
+// written whole.
 crate::settings! {
     embed {
         #[legacy = "INFIGRAPH_MODEL_DIR"]
         model_dir: String = String::new(),
+        delta_writes: crate::settings::Toggle = crate::settings::Toggle(true),
+        delta_min_vectors: u64 = delta::DELTA_MIN_BASE_VECTORS as u64,
     }
 }
 
@@ -279,6 +290,9 @@ pub fn embed_settings() -> Embed {
 struct CachedEmbeddings {
     path: PathBuf,
     modified: std::time::SystemTime,
+    /// The delta folded into `data`, if any: a delta write leaves
+    /// `embeddings.bin`'s own time alone.
+    delta: Option<delta::DeltaStamp>,
     data: Vec<(String, Vec<f32>)>,
 }
 
@@ -295,9 +309,12 @@ pub fn load_embeddings_cached(path: &Path) -> Result<Vec<(String, Vec<f32>)>> {
     let meta = std::fs::metadata(path).context("stat embeddings file")?;
     let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
     let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let delta_stamp = delta::DeltaStamp::of(path);
 
     let mut guard = cache_lock().lock().unwrap();
-    if let Some(cached) = guard.get_if(|cached| cached.path == canon && cached.modified == mtime) {
+    if let Some(cached) = guard.get_if(|cached| {
+        cached.path == canon && cached.modified == mtime && cached.delta == delta_stamp
+    }) {
         return Ok(cached.data.clone());
     }
     drop(guard);
@@ -307,6 +324,7 @@ pub fn load_embeddings_cached(path: &Path) -> Result<Vec<(String, Vec<f32>)>> {
     guard.insert(CachedEmbeddings {
         path: canon,
         modified: mtime,
+        delta: delta_stamp,
         data: data.clone(),
     });
     Ok(data)
@@ -729,41 +747,56 @@ pub fn best_embedder() -> Box<dyn EmbedProvider> {
 /// silently misread as a count.
 pub fn embedding_count(root: &Path) -> usize {
     let path = root.join(".infigraph").join("embeddings.bin");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return 0;
-    };
+    // A delta records the count of base and delta together.
+    if let Some(delta) = delta::current_delta_cached(&path) {
+        return delta.live_count as usize;
+    }
+    base_header(&path).map_or(0, |(_version, count)| count)
+}
+
+/// The format version and entry count `embeddings.bin` itself declares (the
+/// base alone, no delta). Version 0 is the legacy headerless format. `None`
+/// for a missing, truncated or unrecognized file.
+fn base_header(path: &Path) -> Option<(u8, usize)> {
+    let file = std::fs::File::open(path).ok()?;
     let mut r = BufReader::new(file);
     let mut buf4 = [0u8; 4];
-    if r.read_exact(&mut buf4).is_err() {
-        return 0;
-    }
+    r.read_exact(&mut buf4).ok()?;
 
     // Only new-format files need the 5th (version) byte to decide the count
     // offset; read it opportunistically so `embeddings_header` can see
     // the full header when present.
     let mut header = [0u8; 5];
     header[0..4].copy_from_slice(&buf4);
-    if buf4 == EMBEDDINGS_MAGIC && r.read_exact(&mut header[4..5]).is_err() {
-        return 0;
+    if buf4 == EMBEDDINGS_MAGIC {
+        r.read_exact(&mut header[4..5]).ok()?;
     }
 
-    let count_offset = match embeddings_header(&header) {
-        Ok((offset, _version)) => offset,
-        // Recognized magic but unsupported/corrupt version — treat like any
-        // other unreadable file rather than silently misreading the count.
-        Err(_) => return 0,
-    };
+    // Recognized magic but unsupported/corrupt version: treat like any
+    // other unreadable file rather than silently misreading the count.
+    let (count_offset, version) = embeddings_header(&header).ok()?;
 
     let count_buf = if count_offset == 0 {
         buf4
     } else {
         let mut buf = [0u8; 4];
-        if r.read_exact(&mut buf).is_err() {
-            return 0;
-        }
+        r.read_exact(&mut buf).ok()?;
         buf
     };
-    u32::from_le_bytes(count_buf) as usize
+    Some((version, u32::from_le_bytes(count_buf) as usize))
+}
+
+/// When the vectors on disk last changed: the newer of `embeddings.bin` and
+/// its delta. What a cache built from the symbols (the BM25 cache) compares
+/// itself against; `embeddings.bin`'s own time holds still across a delta
+/// write.
+pub fn embeddings_modified(emb_path: &Path) -> Option<std::time::SystemTime> {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let base = modified(emb_path)?;
+    Some(match modified(&delta::delta_path(emb_path)) {
+        Some(delta) => base.max(delta),
+        None => base,
+    })
 }
 
 const EMBEDDINGS_MAGIC: [u8; 4] = *b"IGE1";
@@ -877,6 +910,10 @@ fn write_embeddings_file<'a>(
         w.flush().context("flush temp embeddings file")?;
     }
     std::fs::rename(&tmp_path, path).context("atomically replace embeddings file")?;
+    // A whole write is a new base: whatever delta stood against the old one
+    // is folded in or superseded. Left behind (a crash right here), it names
+    // a base that no longer exists and every reader passes over it.
+    delta::remove_delta(path);
     invalidate_embeddings_cache();
     Ok(())
 }
@@ -887,6 +924,19 @@ fn write_embeddings_file<'a>(
 /// format existed. v2/legacy entries carry an "unknown" hash of 0.
 pub fn load_embeddings_hashed(path: &Path) -> Result<Vec<(String, Vec<f32>, u64)>> {
     load_embeddings_impl(path)
+}
+
+/// The ids and input hashes [`load_embeddings_hashed`] would return, without
+/// the vectors: what an update needs to decide which symbols to embed. On a
+/// large store this is the difference between holding every vector on the
+/// heap for each update and holding none.
+pub fn load_embedding_hashes(path: &Path) -> Result<Vec<(String, u64)>> {
+    let mut hashes = Vec::new();
+    let binding = for_each_base_entry(path, |id, _vector, hash| hashes.push((id, hash)))?;
+    Ok(match delta::delta_for(path, binding) {
+        Some(delta) => delta.apply_hashes(hashes),
+        None => hashes,
+    })
 }
 
 /// Load symbol embeddings from a binary file using memory-mapped I/O.
@@ -900,6 +950,33 @@ pub fn load_embeddings(path: &Path) -> Result<Vec<(String, Vec<f32>)>> {
 }
 
 fn load_embeddings_impl(path: &Path) -> Result<Vec<(String, Vec<f32>, u64)>> {
+    let mut base = Vec::new();
+    let binding = for_each_base_entry(path, |id, vector, hash| {
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        let vector: Vec<f32> = vector
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        base.push((id, vector, hash));
+    })?;
+    Ok(match delta::delta_for(path, binding) {
+        Some(delta) => delta.apply(base),
+        None => base,
+    })
+}
+
+/// Walks `embeddings.bin` itself (the base, no delta): one call per entry
+/// with its id, its vector's raw little-endian bytes and its input hash. The
+/// one parser of the file; the checksum is verified before the first call.
+///
+/// Returns the binding of the bytes it read (`None` for the legacy format,
+/// which ends in no checksum): a delta is applied only to the very base it
+/// was written against, and the file at `path` may be replaced while a
+/// reader still holds the old one.
+fn for_each_base_entry(
+    path: &Path,
+    mut each: impl FnMut(String, &[u8], u64),
+) -> Result<Option<delta::BaseBinding>> {
     use std::hash::Hasher;
     let file = std::fs::File::open(path).context("open embeddings file")?;
     let mmap = unsafe { memmap2::Mmap::map(&file) }.context("mmap embeddings file")?;
@@ -910,6 +987,7 @@ fn load_embeddings_impl(path: &Path) -> Result<Vec<(String, Vec<f32>, u64)>> {
     let header_len = data.len().min(5);
     let (count_offset, version) = embeddings_header(&data[..header_len])?;
 
+    let mut binding = None;
     let payload = if count_offset > 0 {
         // New format: everything after the magic+version header is the
         // counted payload, up to an 8-byte checksum trailer.
@@ -920,6 +998,10 @@ fn load_embeddings_impl(path: &Path) -> Result<Vec<(String, Vec<f32>, u64)>> {
         let payload_end = data.len() - 8;
         let payload = &data[count_offset..payload_end];
         let stored_checksum = u64::from_le_bytes(data[payload_end..].try_into().unwrap());
+        binding = Some(delta::BaseBinding {
+            checksum: stored_checksum,
+            len: data.len() as u64,
+        });
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         // Raw `write`, matching the per-chunk `Hasher::write` calls in
         // `save_embeddings` — see the note there on why `.hash()` (the
@@ -944,7 +1026,6 @@ fn load_embeddings_impl(path: &Path) -> Result<Vec<(String, Vec<f32>, u64)>> {
     const MIN_ENTRY_BYTES: usize = 4 + 4;
     let mut r = ByteReader::new(payload, "embeddings file");
     let count = r.count(MIN_ENTRY_BYTES)?;
-    let mut result = Vec::with_capacity(count);
 
     for _ in 0..count {
         // Strict UTF-8: a symbol id is a lookup key, so a lossily-mangled
@@ -959,16 +1040,10 @@ fn load_embeddings_impl(path: &Path) -> Result<Vec<(String, Vec<f32>, u64)>> {
         let float_bytes = dim.checked_mul(4).ok_or_else(|| {
             anyhow::anyhow!("embeddings file: dimension {dim} overflows — corrupt")
         })?;
-        #[allow(clippy::chunks_exact_to_as_chunks)]
-        let vec: Vec<f32> = r
-            .bytes(float_bytes)?
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        result.push((id, vec, input_hash));
+        each(id, r.bytes(float_bytes)?, input_hash);
     }
 
-    Ok(result)
+    Ok(binding)
 }
 
 /// Incrementally update embeddings for changed files.
@@ -1075,7 +1150,14 @@ pub fn update_embeddings_with(
 ) -> Result<usize> {
     let run = crate::last_run::begin(crate::last_run::Kind::Embeddings);
     let mut clock = crate::phase_clock::PhaseClock::start();
-    let result = update_embeddings_inner(backend, root, changed_files, make_embedder, &mut clock);
+    let result = update_embeddings_inner(
+        backend,
+        root,
+        changed_files,
+        make_embedder,
+        DeltaPolicy::from_settings(),
+        &mut clock,
+    );
     if result.is_ok() {
         crate::clone_detect::build::record_update(backend, root, changed_files, make_embedder);
         clock.lap("clone-bodies.bin");
@@ -1120,6 +1202,7 @@ fn update_embeddings_inner(
     root: &Path,
     changed_files: &[&str],
     make_embedder: &dyn Fn() -> Box<dyn EmbedProvider>,
+    policy: DeltaPolicy,
     clock: &mut crate::phase_clock::PhaseClock,
 ) -> Result<usize> {
     use std::sync::Arc;
@@ -1137,13 +1220,26 @@ fn update_embeddings_inner(
 
     clock.lap("symbol scan");
     let emb_path = root.join(".infigraph").join("embeddings.bin");
-    // id -> (vector, input_hash); hash 0 = unknown (legacy/v2 files).
-    let mut existing: std::collections::HashMap<String, (Vec<f32>, u64)> =
-        load_embeddings_hashed(&emb_path)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, v, h)| (id, (v, h)))
-            .collect();
+    let hnsw_path = root.join(".infigraph").join("hnsw_index.usearch");
+    // id -> input_hash for everything on disk, base and delta together; hash
+    // 0 = unknown (legacy/v2 files). Ids and hashes only: deciding what to
+    // embed needs no vector, and on a large store holding them all was the
+    // update's biggest allocation.
+    let known: std::collections::HashMap<String, u64> = load_embedding_hashes(&emb_path)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    // A delta file that no reader will apply (unreadable, or written against
+    // another base: an interrupted fold, a restored or copied file, a whole
+    // write by a build that predates the delta). What it held is lost, and
+    // which symbols that was is not known, so every symbol is compared this
+    // once; the file goes, or every later update would do the same.
+    let stranded_delta =
+        delta::delta_path(&emb_path).exists() && delta::current_delta(&emb_path).is_none();
+    if stranded_delta {
+        delta::remove_delta(&emb_path);
+    }
 
     clock.lap("load vectors");
     let changed_set: std::collections::HashSet<&str> = changed_files.iter().copied().collect();
@@ -1155,8 +1251,9 @@ fn update_embeddings_inner(
         let id = &row[0];
         let file = row.get(3).map(|s| s.as_str()).unwrap_or("");
         let in_scope = changed_set.is_empty()
+            || stranded_delta
             || changed_set.contains(file)
-            || !existing.contains_key(id.as_str());
+            || !known.contains_key(id.as_str());
         if !in_scope {
             continue;
         }
@@ -1168,16 +1265,15 @@ fn update_embeddings_inner(
         let ret = row.get(7).map(|s| s.as_str()).unwrap_or("");
         let text = rich_symbol_text_full(kind, name, file, lang, doc, params, ret);
         let h = fnv1a64(text.as_bytes());
-        match existing.get(id.as_str()) {
-            Some((_, stored)) if *stored == h => {} // input unchanged: keep the vector
+        match known.get(id.as_str()) {
+            Some(stored) if *stored == h => {} // input unchanged: keep the vector
             _ => to_embed.push((id.clone(), text, h)),
         }
     }
 
     clock.lap("hash inputs");
-    let mut embedded = 0usize;
-    // The vectors written this run, for patching the HNSW index in place.
-    let mut upserted: Vec<(String, Vec<f32>)> = Vec::new();
+    // The vectors embedded this run, with their input hashes.
+    let mut upserted: Vec<(String, Vec<f32>, u64)> = Vec::new();
     let mut embedder_name: Option<&'static str> = None;
     if !to_embed.is_empty() {
         let embedder: Arc<Box<dyn EmbedProvider>> = Arc::new(make_embedder());
@@ -1186,34 +1282,34 @@ fn update_embeddings_inner(
         let batched = embed_in_batches(&**embedder, &texts);
         for (i, v) in batched.vectors {
             let (id, _, h) = &to_embed[i];
-            upserted.push((id.clone(), v.clone()));
-            existing.insert(id.clone(), (v, *h));
-            embedded += 1;
+            upserted.push((id.clone(), v, *h));
         }
-        if embedded < to_embed.len() {
+        if upserted.len() < to_embed.len() {
             let reason = batched
                 .failure
                 .unwrap_or_else(|| "the embedder returned fewer vectors than asked".to_string());
             crate::last_run::note(
                 "symbols not embedded",
-                (to_embed.len() - embedded) as u64,
+                (to_embed.len() - upserted.len()) as u64,
                 &reason,
             );
         }
     }
+    let embedded = upserted.len();
 
     clock.lap("embed");
-    let all_ids: std::collections::HashSet<String> = rows.iter().map(|r| r[0].clone()).collect();
-    let removed: Vec<String> = existing
+    let all_ids: std::collections::HashSet<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+    let removed: Vec<String> = known
         .keys()
-        .filter(|id| !all_ids.contains(*id))
+        .filter(|id| !all_ids.contains(id.as_str()))
         .cloned()
         .collect();
-    let before_prune = existing.len();
-    existing.retain(|id, _| all_ids.contains(id));
-    let pruned = before_prune - existing.len();
-
-    let count = existing.len();
+    let pruned = removed.len();
+    let added = upserted
+        .iter()
+        .filter(|(id, _, _)| !known.contains_key(id))
+        .count();
+    let count = known.len() - pruned + added;
 
     // Nothing embedded, nothing pruned: the file's contents would be identical.
     // Skip the write AND the O(n) HNSW rebuild — this is the body-only-edit
@@ -1230,55 +1326,122 @@ fn update_embeddings_inner(
         // embedding, it now reflects this generation: move the marker, or
         // every body-only edit leaves it reading as stale.
         if reflects_generation && emb_path.exists() {
-            let hnsw_path = root.join(".infigraph").join("hnsw_index.usearch");
             record_unchanged_generation(&emb_path, &hnsw_path, generation);
         }
         return Ok(count);
     }
 
-    let entries: Vec<(String, Vec<f32>, u64)> = existing
-        .into_iter()
-        .map(|(id, (v, h))| (id, v, h))
-        .collect();
-    let prior_stamp = EmbStamp::of(&emb_path);
-    save_embeddings_hashed(&emb_path, &entries)?;
+    // #75: record which embedder the vectors came from, best-effort. A
+    // prune-only write embedded nothing and leaves the marker.
+    let record_embedder = || {
+        if let Some(name) = embedder_name {
+            let recorded = read_embedder_marker(&emb_path);
+            if let Some(marker) = embedder_marker_after(recorded.as_deref(), name, embedded, count)
+            {
+                let _ = write_embedder_marker(&emb_path, &marker);
+            }
+        }
+    };
+
+    // A small change to a large hashed store goes to the delta: the base and
+    // the HNSW index built from it keep their bytes (see `delta`). `pending`
+    // is everything changed since the base was written, this run included,
+    // and is what the index has not seen when the base is written whole.
+    let mut pending: Option<delta::Delta> = None;
+    if let (Some(binding), Some((EMBEDDINGS_FORMAT_VERSION_HASHED, base_count))) =
+        (delta::BaseBinding::of(&emb_path), base_header(&emb_path))
+    {
+        let mut all = delta::current_delta(&emb_path).unwrap_or_else(|| delta::Delta::new(binding));
+        all.absorb(upserted.clone(), &removed);
+        // A store that grows past the HNSW threshold gets its index from a
+        // whole write; in a delta it would sit above the threshold with no
+        // index until the next fold.
+        let reaches_hnsw = base_count < HNSW_THRESHOLD && count >= HNSW_THRESHOLD;
+        if !reaches_hnsw && policy.allows(base_count, all.len()) {
+            all.live_count = count as u32;
+            delta::write_delta(&emb_path, &all)?;
+            // The base's bytes did not move, so this is the marker's
+            // "unchanged file" case: move it and re-stamp the index sidecar
+            // that reflects those bytes.
+            if reflects_generation {
+                record_unchanged_generation(&emb_path, &hnsw_path, generation);
+            }
+            record_embedder();
+            clock.lap("write delta");
+            return Ok(count);
+        }
+        pending = Some(all);
+    }
+
+    // Whole write: base, any delta, and this run's changes become the new
+    // base, and the delta goes.
+    let mut step = delta::Delta::new(delta::BaseBinding {
+        checksum: 0,
+        len: 0,
+    });
+    step.absorb(upserted, &removed);
+    let entries = step.apply(load_embeddings_hashed(&emb_path).unwrap_or_default());
+    // What the index on disk has not seen: with a delta, everything the
+    // delta held as well as this run; without one, this run alone.
+    let unseen = pending.unwrap_or(step);
+    write_base_and_sync_index(
+        &emb_path,
+        &hnsw_path,
+        &entries,
+        unseen,
+        reflects_generation.then_some(generation),
+        HNSW_THRESHOLD,
+    )?;
+    record_embedder();
+    clock.lap("write+hnsw");
+
+    Ok(count)
+}
+
+/// Writes `entries` as the whole `embeddings.bin` (which removes any delta)
+/// and brings the HNSW index in step. `unseen` is everything that changed
+/// since the index on disk was written: the index reflects the file as it
+/// was before this call, so those changes are what a patch applies.
+/// `generation` is recorded as the file's when it is `Some`.
+fn write_base_and_sync_index(
+    emb_path: &Path,
+    hnsw_path: &Path,
+    entries: &[(String, Vec<f32>, u64)],
+    unseen: delta::Delta,
+    generation: Option<i64>,
+    hnsw_threshold: usize,
+) -> Result<HnswSync> {
+    let prior_stamp = EmbStamp::of(emb_path);
+    save_embeddings_hashed(emb_path, entries)?;
     // R3.3.3: record which graph generation this embeddings.bin now
     // reflects, so a stale copy can be detected on load rather than served.
     // Best-effort: a failed marker write shouldn't fail an otherwise
     // successful embeddings rebuild -- worst case, a later staleness check
     // just can't judge this file (see `read_generation_marker`).
-    if reflects_generation {
-        let _ = write_generation_marker(&emb_path, generation);
-    }
-    // #75: record which embedder these vectors came from, by the same
-    // best-effort rule. A prune-only write embedded nothing and leaves it.
-    if let Some(name) = embedder_name {
-        let recorded = read_embedder_marker(&emb_path);
-        if let Some(marker) = embedder_marker_after(recorded.as_deref(), name, embedded, count) {
-            let _ = write_embedder_marker(&emb_path, &marker);
-        }
+    if let Some(generation) = generation {
+        let _ = write_generation_marker(emb_path, generation);
     }
 
     let symbol_embeddings: Vec<(String, Vec<f32>)> = entries
         .iter()
         .map(|(id, v, _)| (id.clone(), v.clone()))
         .collect();
-
-    let hnsw_path = root.join(".infigraph").join("hnsw_index.usearch");
-    sync_hnsw_index_delta(
+    let unseen_upserts: Vec<(String, Vec<f32>)> = unseen
+        .upserts
+        .into_iter()
+        .map(|(id, v, _)| (id, v))
+        .collect();
+    Ok(sync_hnsw_index_delta(
         &symbol_embeddings,
         &HnswDelta {
-            upserted: &upserted,
-            removed: &removed,
+            upserted: &unseen_upserts,
+            removed: &unseen.removed,
         },
         prior_stamp,
-        &hnsw_path,
-        &emb_path,
-        HNSW_THRESHOLD,
-    );
-    clock.lap("write+hnsw");
-
-    Ok(count)
+        hnsw_path,
+        emb_path,
+        hnsw_threshold,
+    ))
 }
 
 /// Update embeddings for remote mode — reads symbols from GraphBackend, stores in Postgres pgvector.
@@ -2007,7 +2170,53 @@ fn query_index(
 
 /// Search the HNSW index, returning top-k results by inner product similarity.
 /// Returns None if no valid index exists (caller should fall back to brute-force).
+///
+/// The index is built from `embeddings.bin` itself. Where a delta stands
+/// beside it, an index hit the delta replaced or removed is dropped, and the
+/// delta's own vectors are scored exactly (a delta is a small fraction of the
+/// store by construction), so the answer is over base and delta together.
 pub fn search_hnsw(
+    index_path: &Path,
+    embeddings_path: &Path,
+    query: &[f32],
+    top_k: usize,
+) -> Result<Option<Vec<HnswResult>>> {
+    let Some(mut results) = search_hnsw_base(index_path, embeddings_path, query, top_k)? else {
+        return Ok(None);
+    };
+    if let Some(delta) = delta::current_delta_cached(embeddings_path) {
+        let touched: std::collections::HashSet<&str> = delta
+            .upserts
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .chain(delta.removed.iter().map(String::as_str))
+            .collect();
+        results.retain(|r| !touched.contains(r.id.as_str()));
+        // The index's metric is inner product, and a hit's score is
+        // `1 - distance`: the inner product itself.
+        results.extend(
+            delta
+                .upserts
+                .iter()
+                .filter(|(_, v, _)| v.len() == query.len())
+                .map(|(id, v, _)| HnswResult {
+                    id: id.clone(),
+                    score: query.iter().zip(v).map(|(a, b)| a * b).sum(),
+                }),
+        );
+        results.sort_unstable_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        results.truncate(top_k * HNSW_OVERSAMPLE);
+    }
+    Ok(Some(results))
+}
+
+/// [`search_hnsw`] over the index alone: what `embeddings.bin` held when the
+/// index was last built or patched.
+fn search_hnsw_base(
     index_path: &Path,
     embeddings_path: &Path,
     query: &[f32],
@@ -2601,5 +2810,165 @@ mod hnsw_freshness_tests {
         sync_hnsw_index(&vectors(2), &index, &emb, 3);
         assert!(!index.exists());
         assert!(!index.with_extension("meta").exists());
+    }
+}
+
+#[cfg(test)]
+mod delta_index_tests {
+    //! The HNSW index and the readers of `embeddings.bin` with a delta
+    //! standing beside it (`delta`).
+    use super::*;
+
+    const THRESHOLD: usize = 3;
+
+    fn hashed(n: usize) -> Vec<(String, Vec<f32>, u64)> {
+        (0..n)
+            .map(|i| {
+                (
+                    format!("s{i}"),
+                    vec![i as f32 + 1.0, 1.0, 0.0, 0.0],
+                    i as u64 + 1,
+                )
+            })
+            .collect()
+    }
+
+    fn plain(entries: &[(String, Vec<f32>, u64)]) -> Vec<(String, Vec<f32>)> {
+        entries
+            .iter()
+            .map(|(id, v, _)| (id.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Sixty hashed vectors with a current index over them:
+    /// (project, index path, embeddings path).
+    fn indexed_sixty() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".infigraph")).unwrap();
+        let emb = dir.path().join(".infigraph").join("embeddings.bin");
+        let index = dir.path().join(".infigraph").join("hnsw_index.usearch");
+        save_embeddings_hashed(&emb, &hashed(60)).unwrap();
+        sync_hnsw_index(&plain(&hashed(60)), &index, &emb, THRESHOLD);
+        assert!(hnsw_index_current(&index, &emb));
+        (dir, index, emb)
+    }
+
+    /// s5 replaced, s7 removed, n1 added: written as a delta against `emb`,
+    /// the way an update writes one.
+    fn write_edit_as_delta(emb: &Path, index: &Path) -> delta::Delta {
+        let mut d = delta::Delta::new(delta::BaseBinding::of(emb).unwrap());
+        d.absorb(
+            vec![
+                ("s5".to_string(), vec![0.0, 0.0, 5.0, 0.0], 500),
+                ("n1".to_string(), vec![0.0, 0.0, 0.0, 5.0], 900),
+            ],
+            &["s7".to_string()],
+        );
+        d.live_count = 60;
+        delta::write_delta(emb, &d).unwrap();
+        record_unchanged_generation(emb, index, 7);
+        d
+    }
+
+    fn top(index: &Path, emb: &Path, query: &[f32; 4]) -> String {
+        search_hnsw(index, emb, query, 1)
+            .unwrap()
+            .expect("index is current")
+            .into_iter()
+            .next()
+            .map(|r| r.id)
+            .unwrap()
+    }
+
+    fn assert_edit_is_answered(index: &Path, emb: &Path) {
+        assert_eq!(top(index, emb, &[0.0, 0.0, 1.0, 0.0]), "s5", "replaced");
+        assert_eq!(top(index, emb, &[0.0, 0.0, 0.0, 1.0]), "n1", "added");
+        let near_s7 = search_hnsw(index, emb, &[8.0, 1.0, 0.0, 0.0], 5)
+            .unwrap()
+            .unwrap();
+        let ids: Vec<&str> = near_s7.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"s7"),
+            "a removed id is never answered: {ids:?}"
+        );
+        assert!(ids.contains(&"s6"), "its neighbours remain: {ids:?}");
+        assert_eq!(
+            ids.iter().filter(|id| **id == "s5").count(),
+            usize::from(ids.contains(&"s5")),
+            "a replaced id is answered once, from the delta: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn a_delta_leaves_the_base_and_the_index_alone_and_is_still_searched() {
+        let (dir, index, emb) = indexed_sixty();
+        let base_before = std::fs::read(&emb).unwrap();
+        let index_before = std::fs::read(&index).unwrap();
+
+        write_edit_as_delta(&emb, &index);
+
+        assert_eq!(std::fs::read(&emb).unwrap(), base_before, "base untouched");
+        assert_eq!(
+            std::fs::read(&index).unwrap(),
+            index_before,
+            "index untouched"
+        );
+        assert!(hnsw_index_current(&index, &emb), "and still current");
+        assert_edit_is_answered(&index, &emb);
+        assert_eq!(embedding_count(dir.path()), 60, "59 kept, 1 added");
+
+        let loaded = load_embeddings_hashed(&emb).unwrap();
+        assert_eq!(loaded.len(), 60);
+        assert!(loaded.iter().all(|(id, _, _)| id != "s7"));
+        let s5 = loaded.iter().find(|(id, _, _)| id == "s5").unwrap();
+        assert_eq!((s5.1.as_slice(), s5.2), (&[0.0, 0.0, 5.0, 0.0][..], 500));
+        let hashes = load_embedding_hashes(&emb).unwrap();
+        assert_eq!(
+            hashes,
+            loaded
+                .iter()
+                .map(|(id, _, h)| (id.clone(), *h))
+                .collect::<Vec<_>>(),
+            "the hash-only view is the same list"
+        );
+    }
+
+    #[test]
+    fn folding_a_delta_into_the_base_patches_the_index() {
+        let (dir, index, emb) = indexed_sixty();
+        let d = write_edit_as_delta(&emb, &index);
+        let entries = load_embeddings_hashed(&emb).unwrap();
+
+        let done =
+            write_base_and_sync_index(&emb, &index, &entries, d, Some(8), THRESHOLD).unwrap();
+
+        assert_eq!(done, HnswSync::Updated, "patched with what the delta held");
+        assert!(!delta::delta_path(&emb).exists(), "the delta is folded in");
+        assert!(hnsw_index_current(&index, &emb));
+        assert_edit_is_answered(&index, &emb);
+        assert_eq!(embedding_count(dir.path()), 60);
+        assert_eq!(read_generation_marker(&emb), Some(8));
+        assert_eq!(load_embeddings_hashed(&emb).unwrap(), entries);
+    }
+
+    #[test]
+    fn the_vectors_change_time_follows_the_delta() {
+        let (_dir, index, emb) = indexed_sixty();
+        let base_time = std::fs::metadata(&emb).unwrap().modified().unwrap();
+        assert_eq!(embeddings_modified(&emb), Some(base_time));
+
+        write_edit_as_delta(&emb, &index);
+        let later = base_time + std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(delta::delta_path(&emb))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(
+            embeddings_modified(&emb),
+            Some(later),
+            "a cache built from the symbols must see a delta write"
+        );
     }
 }

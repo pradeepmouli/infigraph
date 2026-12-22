@@ -37,7 +37,7 @@ pub(crate) fn cmd_search(root: &Path, query: &str, limit: usize, alpha: f32) -> 
 
     let emb_path = root.join(".infigraph").join("embeddings.bin");
     let bm25_cache_path = root.join(".infigraph").join("bm25_cache.bin");
-    let emb_mtime = std::fs::metadata(&emb_path).and_then(|m| m.modified()).ok();
+    let emb_mtime = embed::embeddings_modified(&emb_path);
     let cache_mtime = std::fs::metadata(&bm25_cache_path)
         .and_then(|m| m.modified())
         .ok();
