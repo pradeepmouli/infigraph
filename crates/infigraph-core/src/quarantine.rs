@@ -425,7 +425,18 @@ fn relocate_wal_family(
     quarantine_stem: &str,
     source: &Path,
 ) {
-    for path in crate::graph::wal_family_paths(source) {
+    // lbug 0.23 writes a checkpoint's bundle to `<graph>.shadow`. It belongs to
+    // THIS image: left at the live path it makes the graph that replaces this one
+    // refuse to open ("its shadow file holds a pending checkpoint bundle owned by
+    // another database"), and the recovery code never moves a non-empty one away
+    // from its owner. So it moves with its owner, whatever its size.
+    // (`wal_family_paths` stays WAL-only: `try_recover_by_setting_wal_aside`
+    // decides about a shadow by its own rules.)
+    let shadow = PathBuf::from(format!("{}.shadow", source.display()));
+    let siblings = crate::graph::wal_family_paths(source)
+        .into_iter()
+        .chain(shadow.exists().then_some(shadow));
+    for path in siblings {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         // name looks like "<graph_name>.wal" or "<graph_name>.wal.checkpoint";
         // keep everything after "<graph_name>" so the moved-aside name stays
