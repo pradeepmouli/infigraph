@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use kuzu::{Connection, Database, SystemConfig};
 
 use super::schema::{CREATE_SCHEMA, MIGRATIONS};
+use super::scope::Scope;
 use super::store_util::escape;
 use crate::lockfile::{self, LockFile};
 
@@ -1978,10 +1979,10 @@ impl GraphStore {
     }
 
     /// Remove all graph data for a deleted file.
-    pub fn remove_file(&self, file: &str) -> Result<()> {
+    pub fn remove_file(&self, file: &str, scope: Scope) -> Result<()> {
         let lock = self.write_lock()?;
         let conn = self.connection()?;
-        self.remove_file_conn(&conn, file, &lock)
+        self.remove_file_conn(&conn, file, &lock, scope)
     }
 
     pub fn remove_file_conn(
@@ -1989,35 +1990,40 @@ impl GraphStore {
         conn: &GatedConnection<'_>,
         file: &str,
         _witness: &WriteLock,
+        scope: Scope,
     ) -> Result<()> {
         let _phase = crate::write_phase::enter(&"remove-file", 1);
+        let in_view_f = scope.holds("f");
+        let in_view_s = scope.holds("s");
+        let in_view_m = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.id = '{}' DETACH DELETE st",
+            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE st",
             escape(file)
         ));
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' DETACH DELETE s",
+            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view_s} DETACH DELETE s",
             escape(file)
         ));
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file = '{}' DETACH DELETE m",
+            "MATCH (m:Module) WHERE m.file = '{}' AND {in_view_m} DETACH DELETE m",
             escape(file)
         ));
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.id = '{}' DETACH DELETE f",
+            "MATCH (f:File) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE f",
             escape(file)
         ));
         Ok(())
     }
 
     /// Remove all files whose path starts with the given prefix (handles directory removal).
-    pub fn remove_files_by_prefix(&self, prefix: &str) -> Result<usize> {
+    pub fn remove_files_by_prefix(&self, prefix: &str, scope: Scope) -> Result<usize> {
         let lock = self.write_lock()?;
         let conn = self.connection()?;
         let escaped = escape(prefix);
+        let in_view = scope.holds("f");
         let result = conn
             .query(&format!(
-                "MATCH (f:File) WHERE f.id STARTS WITH '{escaped}' RETURN f.id"
+                "MATCH (f:File) WHERE f.id STARTS WITH '{escaped}' AND {in_view} RETURN f.id"
             ))
             .map_err(|e| anyhow::anyhow!("query files by prefix: {e}"))?;
         let mut files = Vec::new();
@@ -2027,37 +2033,37 @@ impl GraphStore {
             }
         }
         for f in &files {
-            self.remove_file_conn(&conn, f, &lock)?;
+            self.remove_file_conn(&conn, f, &lock, scope)?;
         }
         Ok(files.len())
     }
 
     /// Return map of file path -> content_hash for all indexed modules.
     /// Used by incremental indexing to skip unchanged files.
-    pub fn get_file_hashes(&self) -> Result<HashMap<String, String>> {
+    pub fn get_file_hashes(&self, scope: Scope) -> Result<HashMap<String, String>> {
         let conn = self.connection()?;
-        super::GraphQuery::new(&conn).get_file_hashes()
+        super::GraphQuery::new(&conn, scope).get_file_hashes()
     }
 
     /// Return all symbols as (name, id, file, kind) tuples -- used by resolve_calls.
-    pub fn get_all_symbols(&self) -> Result<Vec<(String, String, String, String)>> {
+    pub fn get_all_symbols(&self, scope: Scope) -> Result<Vec<(String, String, String, String)>> {
         let conn = self.connection()?;
-        super::GraphQuery::new(&conn).get_all_symbols()
+        super::GraphQuery::new(&conn, scope).get_all_symbols()
     }
 
     /// Get total counts for stats.
-    pub fn derive_tested_by_edges(&self) -> Result<usize> {
+    pub fn derive_tested_by_edges(&self, scope: Scope) -> Result<usize> {
         let _lock = self.write_lock()?;
         let conn = self.connection()?;
         // A free function, not a GraphQuery method: GraphQuery now runs on a
         // read-only executor, and this path holds the write lock precisely
         // because it writes.
-        super::queries::derive_tested_by_edges(&conn)
+        super::queries::derive_tested_by_edges(&conn, scope)
     }
 
-    pub fn stats(&self) -> Result<GraphStats> {
+    pub fn stats(&self, scope: Scope) -> Result<GraphStats> {
         let conn = self.connection()?;
-        super::GraphQuery::new(&conn).stats()
+        super::GraphQuery::new(&conn, scope).stats()
     }
 }
 
@@ -2172,7 +2178,8 @@ fn read_generation_field(store: &GraphStore, field: &'static str) -> Result<i64>
 /// `read_generation_field` on an already-open connection (the stamp path
 /// reads both counters on the write connection it is about to write with).
 fn read_generation_field_conn(conn: &GatedConnection, field: &'static str) -> Result<i64> {
-    Ok(super::queries::GraphQuery::new(conn).generation(field))
+    // `GraphMeta` is the store's own row: the scope is not used to read it.
+    Ok(super::queries::GraphQuery::new(conn, Scope::SOLE).generation(field))
 }
 
 #[cfg(test)]
@@ -2360,7 +2367,7 @@ mod tests {
             };
 
             store
-                .upsert_file(&extraction)
+                .upsert_file(&extraction, crate::graph::Scope::SOLE)
                 .unwrap_or_else(|e| panic!("[{label}] round {round} upsert failed: {e}"));
             store.checkpoint_if_idle(std::time::Duration::ZERO);
 

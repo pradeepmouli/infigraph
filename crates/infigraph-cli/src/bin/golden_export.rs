@@ -19,7 +19,7 @@ fn main() -> Result<()> {
 
     let store = GraphStore::open(&graph_path)?;
     let conn = store.connection()?;
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let out_dir = project_root.join(".infigraph/golden");
     if out_dir.exists() {
@@ -27,7 +27,7 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir_all(&out_dir)?;
 
-    let stats = store.stats()?;
+    let stats = store.stats(infigraph_core::graph::Scope::SOLE)?;
     let mut manifest = Manifest {
         timestamp: chrono::Utc::now().to_rfc3339(),
         graph_symbols: stats.symbols as usize,

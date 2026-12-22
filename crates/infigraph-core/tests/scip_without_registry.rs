@@ -56,7 +56,13 @@ fn literal_members_met_without_a_registry_are_reported_as_degraded() {
     )
     .unwrap();
 
-    import_scip_index(&path, &store, Some(dir.path())).unwrap();
+    import_scip_index(
+        &path,
+        &store,
+        Some(dir.path()),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     let keys: Vec<_> = degraded::live::for_root(dir.path())
         .into_iter()

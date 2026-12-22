@@ -709,11 +709,14 @@ mod tests {
     fn a_folder_copy_that_fails_falls_back_to_unwind_on_the_same_connection() {
         let (_dir, store) = store();
         store
-            .upsert_folders_bulk(&["src/a/x.rs", "src/b/y.rs"])
+            .upsert_folders_bulk(&["src/a/x.rs", "src/b/y.rs"], crate::graph::Scope::SOLE)
             .unwrap();
         // second pass: the folders exist, COPY Folder fails, the UNWIND path runs
         store
-            .upsert_folders_bulk(&["src/a/x.rs", "src/b/y.rs", "src/c/z.rs"])
+            .upsert_folders_bulk(
+                &["src/a/x.rs", "src/b/y.rs", "src/c/z.rs"],
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         assert_eq!(store.open_transactions(), 0);
         let conn = store.connection().unwrap();
@@ -738,10 +741,17 @@ mod tests {
     #[test]
     fn a_failed_folder_copy_over_unfolded_rows_loses_and_leaves_nothing() {
         let (_dir, store) = store();
-        store.upsert_folders_bulk(&["d1/f.rs"]).unwrap(); // COPY succeeds (table empty), commit folds
-        store.upsert_folders_bulk(&["d1/f.rs", "d2/f.rs"]).unwrap(); // COPY fails; MERGE adds d2 (unfolded)
         store
-            .upsert_folders_bulk(&["d1/f.rs", "d2/f.rs", "d3/f.rs"])
+            .upsert_folders_bulk(&["d1/f.rs"], crate::graph::Scope::SOLE)
+            .unwrap(); // COPY succeeds (table empty), commit folds
+        store
+            .upsert_folders_bulk(&["d1/f.rs", "d2/f.rs"], crate::graph::Scope::SOLE)
+            .unwrap(); // COPY fails; MERGE adds d2 (unfolded)
+        store
+            .upsert_folders_bulk(
+                &["d1/f.rs", "d2/f.rs", "d3/f.rs"],
+                crate::graph::Scope::SOLE,
+            )
             .unwrap(); // COPY fails over the unfolded d2
         let conn = store.connection().unwrap();
         for id in ["d1", "d2", "d3"] {

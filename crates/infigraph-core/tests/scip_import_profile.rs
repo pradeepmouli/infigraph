@@ -126,7 +126,13 @@ fn profile_a_scip_import_on_a_graph_of_100k_symbols() {
     );
 
     let started = Instant::now();
-    let stats = import_scip_index(&path, &store, Some(dir.path())).unwrap();
+    let stats = import_scip_index(
+        &path,
+        &store,
+        Some(dir.path()),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     eprintln!(
         "import took {:.1}s, peak RSS after: {} MB: {stats}",
         started.elapsed().as_secs_f64(),

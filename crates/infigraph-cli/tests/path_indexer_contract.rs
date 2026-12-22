@@ -29,7 +29,7 @@ impl Harness for Code {
         self.0
             .store()
             .unwrap()
-            .get_file_hashes()
+            .get_file_hashes(infigraph_core::graph::Scope::SOLE)
             .unwrap()
             .into_keys()
             .collect()

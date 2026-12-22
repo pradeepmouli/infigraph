@@ -70,7 +70,13 @@ fn names_after_importing_an_index_older_than_the_file() -> Vec<String> {
     // The snapshot is taken when the indexer starts; then `gone()` is deleted.
     write_snapshot(dir.path(), &path).unwrap();
     std::fs::write(dir.path().join(FILE), "export function kept() {}\n").unwrap();
-    import_scip_index(&path, &store, Some(dir.path())).unwrap();
+    import_scip_index(
+        &path,
+        &store,
+        Some(dir.path()),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     let mut names: Vec<String> = conn
         .query("MATCH (s:Symbol) RETURN s.name ORDER BY s.name")

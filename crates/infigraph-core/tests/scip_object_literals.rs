@@ -105,10 +105,22 @@ fn import_with_refs(
     };
     let path = dir.path().join("index.scip");
     std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
-    import_scip_index(&path, &store, Some(dir.path())).unwrap();
+    import_scip_index(
+        &path,
+        &store,
+        Some(dir.path()),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     let first = snapshot(&conn);
     // matched rows stay matched: the same index again adds nothing
-    let again = import_scip_index(&path, &store, Some(dir.path())).unwrap();
+    let again = import_scip_index(
+        &path,
+        &store,
+        Some(dir.path()),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(
         again.symbols_added, 0,
         "a second import must match what the first made"

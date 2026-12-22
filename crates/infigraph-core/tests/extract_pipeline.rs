@@ -968,10 +968,12 @@ fn test_extract_to_graph_roundtrip() {
 
     let dir = tempfile::TempDir::new().unwrap();
     let store = GraphStore::open(&dir.path().join(infigraph_core::graph::names::STEM)).unwrap();
-    store.upsert_file(&ext).unwrap();
+    store
+        .upsert_file(&ext, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let syms = q.symbols_in_file("service.py").unwrap();
     assert!(

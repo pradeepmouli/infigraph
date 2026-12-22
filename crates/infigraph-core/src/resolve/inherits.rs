@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use crate::graph::store::{GraphStore, WriteLock};
 use crate::graph::store_util::{copy_edges_with_bad_record_retry, staging_parquet};
+use crate::graph::Scope;
 use crate::model::{FileExtraction, RelationKind};
 
 use super::shortest_id;
@@ -15,6 +16,7 @@ pub(crate) fn resolve_inherits(
     extractions: &[FileExtraction],
     symbol_map: &HashMap<String, Vec<(String, String, String)>>,
     _witness: &WriteLock,
+    scope: Scope,
 ) -> Result<usize> {
     Ok(resolve_type_relation_kind(
         store,
@@ -22,12 +24,14 @@ pub(crate) fn resolve_inherits(
         symbol_map,
         _witness,
         RelationKind::Inherits,
+        scope,
     )? + resolve_type_relation_kind(
         store,
         extractions,
         symbol_map,
         _witness,
         RelationKind::Implements,
+        scope,
     )?)
 }
 
@@ -37,6 +41,7 @@ fn resolve_type_relation_kind(
     symbol_map: &HashMap<String, Vec<(String, String, String)>>,
     _witness: &WriteLock,
     kind: RelationKind,
+    scope: Scope,
 ) -> Result<usize> {
     let mut resolved_pairs: Vec<(String, String)> = Vec::new();
 
@@ -208,13 +213,27 @@ fn resolve_type_relation_kind(
     // Only the edges the graph does not hold yet: the upsert of the same file
     // may already have written some of these (see `absent_edges`).
     let conn = store.connection()?;
-    let pairs =
-        crate::graph::store_util::absent_edges(&conn, kind.as_str(), "Symbol", "Symbol", pairs)?;
+    let pairs = crate::graph::store_util::absent_edges(
+        &conn,
+        kind.as_str(),
+        "Symbol",
+        "Symbol",
+        pairs,
+        scope,
+    )?;
     if pairs.is_empty() {
         return Ok(0);
     }
     let pq_path = staging_parquet("infigraph_resolve_inherits");
-    copy_edges_with_bad_record_retry(store, kind.as_str(), pairs, "Symbol", "Symbol", &pq_path)?;
+    copy_edges_with_bad_record_retry(
+        store,
+        kind.as_str(),
+        pairs,
+        "Symbol",
+        "Symbol",
+        &pq_path,
+        scope,
+    )?;
 
     Ok(count)
 }

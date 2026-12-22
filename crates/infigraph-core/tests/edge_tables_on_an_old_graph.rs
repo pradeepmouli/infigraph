@@ -29,7 +29,7 @@ fn the_readers_answer_on_a_graph_without_the_newer_tables() {
     let (_dir, graph) = graph_without_the_newer_tables();
     let store = GraphStore::open_read_only(&graph).unwrap();
     let conn = store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     q.find_all_references("a.rs::A")
         .expect("find_all_references on a graph with no REFERENCES table");
     q.transitive_impact("a.rs::A", 2)
@@ -45,7 +45,7 @@ fn the_census_counts_only_the_tables_an_old_graph_holds() {
     let (_dir, graph) = graph_without_the_newer_tables();
     let store = GraphStore::open_read_only(&graph).unwrap();
     let conn = store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let present =
         present_keyless_tables(|s| q.raw_query(s)).expect("the catalog read on an old graph");
     let c = census(CENSUS_BUDGET, &present, |t, s, d| {

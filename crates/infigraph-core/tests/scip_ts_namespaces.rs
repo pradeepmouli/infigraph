@@ -53,9 +53,17 @@ fn graph_rows(scip: Option<&str>) -> Vec<(String, String)> {
     let pack = registry.for_extension(".ts").unwrap();
     let extracted = extract_file("a.ts", &source, pack).unwrap();
     let store = GraphStore::open(&dir.path().join(names::STEM)).unwrap();
-    store.upsert_file(&extracted).unwrap();
+    store
+        .upsert_file(&extracted, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     if let Some(file) = scip {
-        import_scip_index(&fixture().join(file), &store, Some(dir.path())).unwrap();
+        import_scip_index(
+            &fixture().join(file),
+            &store,
+            Some(dir.path()),
+            infigraph_core::graph::Scope::SOLE,
+        )
+        .unwrap();
     }
     let conn = store.connection().unwrap();
     conn.query("MATCH (s:Symbol) WHERE s.file = 'a.ts' RETURN s.id, s.kind")

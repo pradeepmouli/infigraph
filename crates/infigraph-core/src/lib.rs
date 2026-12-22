@@ -452,6 +452,18 @@ impl CodeIndex {
     /// Initialize the graph store (creates DB on first run).
     /// On corruption, wipes the graph directory and retries.
     ///
+    /// Opens the embedded graph in this process as `scope`, whatever backend is
+    /// configured. A store has one view until worktrees share one, so nothing in the
+    /// product calls this; the tests of the worktree scope index and read as a view
+    /// other than the sole one, to see that every write carries its view and no read
+    /// crosses into another.
+    #[doc(hidden)]
+    pub fn init_kuzu_in_view(&mut self, scope: graph::Scope) -> Result<()> {
+        let kb = graph::KuzuBackend::open(&self.db_path)?.in_view(scope);
+        self.backend_kind = BackendKind::Kuzu(kb);
+        Ok(())
+    }
+
     /// Backend selection via `INFIGRAPH_BACKEND` env var:
     /// - `daemon` (default): route reads and writes through this project's
     ///   daemon, auto-starting one if none is listening (#159)

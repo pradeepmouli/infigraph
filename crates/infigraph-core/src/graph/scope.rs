@@ -37,12 +37,25 @@ pub const MAX_VIEWS: u8 = 62;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Scope {
     bit: i64,
+    /// False for a graph that has no `views` column: the predicates are then `true`.
+    filters: bool,
 }
 
 impl Scope {
     /// The only view of a store that has one. Used wherever a second view cannot exist
     /// yet.
-    pub const SOLE: Scope = Scope { bit: 1 };
+    pub const SOLE: Scope = Scope {
+        bit: 1,
+        filters: true,
+    };
+
+    /// The one view of a backend whose graph has no `views` column (Neo4j, Cozo). Its
+    /// predicates are the literal `true` and its per-hop filter is empty, so a statement
+    /// built for any backend stays valid there. Never the scope of the embedded engine.
+    pub const UNSCOPED: Scope = Scope {
+        bit: 1,
+        filters: false,
+    };
 
     /// The scope of view `number`, from 0 to 61.
     pub fn of_view(number: u8) -> anyhow::Result<Scope> {
@@ -54,6 +67,7 @@ impl Scope {
         );
         Ok(Scope {
             bit: 1i64 << number,
+            filters: true,
         })
     }
 
@@ -64,6 +78,9 @@ impl Scope {
 
     /// `(s.views & 4) <> 0` for one node or edge variable.
     pub fn holds(self, var: &str) -> String {
+        if !self.filters {
+            return "true".to_string();
+        }
         format!("({var}.views & {}) <> 0", self.bit)
     }
 
@@ -78,6 +95,9 @@ impl Scope {
     /// The per-hop filter of a variable-length pattern, to follow the range:
     /// `-[e:CALLS* 1..3 (r, n | WHERE (r.views & 4) <> 0)]->`.
     pub fn each_hop(self) -> String {
+        if !self.filters {
+            return String::new();
+        }
         format!("(r, n | WHERE {})", self.holds("r"))
     }
 }
@@ -128,6 +148,14 @@ mod tests {
             "(a.views & 4) <> 0 AND (r.views & 4) <> 0"
         );
         assert_eq!(view_two.holds_all(&["a"]), view_two.holds("a"));
+    }
+
+    #[test]
+    fn a_backend_without_the_column_gets_predicates_that_filter_nothing() {
+        assert_eq!(Scope::UNSCOPED.holds("s"), "true");
+        assert_eq!(Scope::UNSCOPED.holds_all(&["a", "r"]), "true AND true");
+        assert_eq!(Scope::UNSCOPED.each_hop(), "");
+        assert_ne!(Scope::UNSCOPED, Scope::SOLE);
     }
 
     #[test]

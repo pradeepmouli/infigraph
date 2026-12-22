@@ -7,7 +7,11 @@
 use std::path::{Path, PathBuf};
 
 use infigraph_core::graph::query_exec::{LocalExec, QueryExec};
-use infigraph_core::graph::{add_views_to_present_rel_tables, names, GraphStore};
+use infigraph_core::graph::{
+    add_views_to_present_rel_tables, names, CallsServiceEdge, Concern, CrossServiceEdgeCandidate,
+    GraphBackend, GraphStore, ResolvesToEdge, Scope, TaintFlowEdge, SCOPED_NODE_TABLES,
+};
+use infigraph_core::CodeIndex;
 
 fn rows(store: &GraphStore, cypher: &str) -> Vec<Vec<String>> {
     let conn = store.connection().unwrap();
@@ -179,5 +183,247 @@ fn opening_twice_alters_nothing_the_second_time() {
             "MATCH (:Symbol)-[r:DECORATES]->(:Symbol) RETURN r.views"
         ),
         [["1"]]
+    );
+}
+
+/// A project that reaches every writer of an ordinary index: classes that inherit, calls
+/// and imports across files, a test, branches, a manifest that is itself an indexed file, and a TypeScript file with a
+/// SCIP index of its own.
+fn write_project(root: &Path) {
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "app/base.py",
+        "class Base:\n    def run(self, n):\n        if n > 1:\n            return n\n        return 0\n",
+    );
+    write(
+        "app/service.py",
+        "from app.base import Base\nfrom app import helpers\n\n\nclass Service(Base):\n    def run(self, n):\n        for i in range(n):\n            helpers.double(i)\n        return helpers.double(n)\n\n\ndef entry():\n    return Service().run(3)\n",
+    );
+    write(
+        "app/helpers.py",
+        "def double(n):\n    return n * 2\n\n\ndef unused():\n    return double(1)\n",
+    );
+    write(
+        "tests/test_service.py",
+        "from app.service import entry\n\n\ndef test_entry():\n    assert entry() == 6\n",
+    );
+    write(
+        "package.json",
+        "{\n  \"name\": \"p\",\n  \"dependencies\": {\"left-pad\": \"1.0.0\"},\n  \"devDependencies\": {\"vitest\": \"2.0.0\"}\n}\n",
+    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scip_ts_namespace");
+    std::fs::copy(fixture.join("a.ts"), root.join("a.ts")).unwrap();
+}
+
+/// Every `views` value in the graph with how many rows carry it, as `table=views:count`.
+/// A graph written by one view prints one value per table.
+fn views_by_table(store: &GraphStore) -> Vec<String> {
+    let mut out = Vec::new();
+    for (table, kind) in tables(store) {
+        if table == "GraphMeta" {
+            continue;
+        }
+        let cypher = if kind == "REL" {
+            format!("MATCH ()-[r:{table}]->() RETURN r.views, count(*) ORDER BY r.views")
+        } else {
+            format!("MATCH (n:{table}) RETURN n.views, count(*) ORDER BY n.views")
+        };
+        for row in rows(store, &cypher) {
+            out.push(format!("{table}={}:{}", row[0], row[1]));
+        }
+    }
+    out
+}
+
+fn assert_only_view(index: &CodeIndex, scope: Scope, when: &str) -> Vec<String> {
+    let store = index.graph_store().expect("the embedded store");
+    let seen = views_by_table(&store);
+    let wrong: Vec<&String> = seen
+        .iter()
+        .filter(|entry| !entry.contains(&format!("={}:", scope.bit())))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{when}: rows or edges written without the view's bit ({}): {wrong:?}\nall: {seen:?}",
+        scope.bit()
+    );
+    seen
+}
+
+/// The write side of the worktree scope. `views` defaults to 1, the bit of the sole view,
+/// so a writer that forgets the column is invisible while a store has one view. Indexing
+/// as view 3 makes it visible: every row and edge must carry 8, and one that reads 1 was
+/// written by a statement that did not stamp it.
+#[test]
+fn every_row_and_edge_written_by_an_index_carries_the_scope_bit() {
+    let view = Scope::of_view(3).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write_project(project.path());
+    let registry = infigraph_languages::bundled_registry().unwrap();
+    let mut index = CodeIndex::open(project.path(), registry).unwrap();
+    index.init_kuzu_in_view(view).unwrap();
+
+    index.index().unwrap();
+    let seen = assert_only_view(&index, view, "after a full index");
+    for table in SCOPED_NODE_TABLES {
+        if ["Symbol", "Module", "File", "Folder", "Statement"].contains(table) {
+            assert!(
+                seen.iter().any(|e| e.starts_with(&format!("{table}="))),
+                "the project should put rows in {table}: {seen:?}"
+            );
+        }
+    }
+    for table in [
+        "CALLS",
+        "CONTAINS",
+        "DEFINES",
+        "CONTAINS_FILE",
+        "HAS_STATEMENT",
+    ] {
+        assert!(
+            seen.iter().any(|e| e.starts_with(&format!("{table}="))),
+            "the project should put edges in {table}: {seen:?}"
+        );
+    }
+
+    // One file changes: the per-file path, with the edges into its symbols restored.
+    std::fs::write(
+        project.path().join("app/helpers.py"),
+        "def double(n):\n    return n + n\n\n\ndef triple(n):\n    return double(n) + n\n",
+    )
+    .unwrap();
+    index.index().unwrap();
+    assert_only_view(&index, view, "after an incremental update of one file");
+
+    // More than 100 files at once: the bulk load.
+    for i in 0..120 {
+        std::fs::write(
+            project.path().join(format!("app/gen_{i}.py")),
+            format!("from app import helpers\n\n\ndef f_{i}():\n    return helpers.double({i})\n"),
+        )
+        .unwrap();
+    }
+    index.index().unwrap();
+    let seen = assert_only_view(&index, view, "after a bulk load of 120 files");
+    assert!(seen.iter().any(|e| e.starts_with("IMPORTS=")), "{seen:?}");
+
+    // A file goes away.
+    std::fs::remove_file(project.path().join("app/gen_7.py")).unwrap();
+    index.index().unwrap();
+    assert_only_view(&index, view, "after a file was removed");
+
+    // The passes that write over the whole graph, and the SCIP import.
+    let backend = index.backend().unwrap();
+    let a = "app/helpers.py::double".to_string();
+    let b = "app/service.py::entry".to_string();
+    assert!(backend.find_symbol_by_id(&a).unwrap().is_some(), "{a}");
+    assert!(backend.find_symbol_by_id(&b).unwrap().is_some(), "{b}");
+    backend
+        .store_clusters(&[a.clone(), b.clone()], &[0, 1], 0.5)
+        .unwrap();
+    backend
+        .replace_concerns(&[Concern {
+            symbol_id: a.clone(),
+            kind: "logging".into(),
+            detail: "d".into(),
+        }])
+        .unwrap();
+    backend
+        .store_config_bindings(&[infigraph_core::config::ConfigBindingWire {
+            symbol_id: a.clone(),
+            kind: "env".into(),
+            key: "K".into(),
+            value: "v".into(),
+            profile: "".into(),
+            source_file: "app/helpers.py".into(),
+        }])
+        .unwrap();
+    backend
+        .replace_taint_flows(&[TaintFlowEdge {
+            symbol_id: a.clone(),
+            source_kind: "http".into(),
+            sink_kind: "sql".into(),
+            path: "p".into(),
+        }])
+        .unwrap();
+    backend
+        .replace_resolves_to(&[ResolvesToEdge {
+            caller_symbol: b.clone(),
+            target: a.clone(),
+            mechanism: "reflection".into(),
+            config_source: "".into(),
+        }])
+        .unwrap();
+    backend
+        .write_calls_service_edges(&[CallsServiceEdge {
+            symbol_id: b.clone(),
+            target_id: a.clone(),
+            method: "GET".into(),
+            path: "/x".into(),
+        }])
+        .unwrap();
+    let created = backend
+        .write_cross_service_edges(&[CrossServiceEdgeCandidate {
+            target_id: "external::svc::GET /y".into(),
+            target_name: "GET /y".into(),
+            docstring: "".into(),
+            caller_symbol_id: b.clone(),
+            method: "GET".into(),
+            path: "/y".into(),
+            target_service: "svc".into(),
+            protocol: "http".into(),
+        }])
+        .unwrap();
+    assert_eq!(created, 1);
+    let manifests = infigraph_core::manifest::index_manifests(project.path(), backend).unwrap();
+    assert!(!manifests.is_empty(), "package.json should be read");
+    backend.upsert_similar_edge(&a, &b, 0.9).unwrap();
+    backend.derive_tested_by_edges(None).unwrap();
+    backend
+        .import_scip_index(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/scip_ts_namespace/scip.bin"),
+            Some(project.path()),
+        )
+        .unwrap();
+    let seen = assert_only_view(
+        &index,
+        view,
+        "after the whole-graph passes and a SCIP import",
+    );
+    for table in [
+        "Cluster",
+        "MEMBER_OF",
+        "Concern",
+        "HAS_CONCERN",
+        "ConfigBinding",
+        "HAS_CONFIG",
+        "TAINT_FLOW",
+        "RESOLVES_TO",
+        "CALLS_SERVICE",
+        "SIMILAR_TO",
+        "Dependency",
+        "DEPENDS_ON",
+    ] {
+        assert!(
+            seen.iter().any(|e| e.starts_with(&format!("{table}="))),
+            "{table} should hold what was just written: {seen:?}"
+        );
+    }
+
+    // The same graph read as the sole view, which holds none of it.
+    drop(index);
+    let registry = infigraph_languages::bundled_registry().unwrap();
+    let mut sole = CodeIndex::open(project.path(), registry).unwrap();
+    sole.init_kuzu_in_view(Scope::SOLE).unwrap();
+    let stats = sole.backend().unwrap().stats().unwrap();
+    assert_eq!(
+        (stats.symbols, stats.modules, stats.files, stats.calls),
+        (0, 0, 0, 0),
+        "the sole view holds nothing in a graph written as view 3"
     );
 }

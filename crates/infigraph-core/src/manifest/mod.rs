@@ -806,7 +806,7 @@ mod tests {
         store_manifest(&backend, &result1).unwrap();
 
         let conn = backend.inner().connection().unwrap();
-        let gq = crate::graph::GraphQuery::new(&conn);
+        let gq = crate::graph::GraphQuery::new(&conn, crate::graph::Scope::SOLE);
         let rows = gq
             .raw_query("MATCH (d:Dependency) WHERE d.id = 'pypi::requests' RETURN d.version")
             .unwrap();

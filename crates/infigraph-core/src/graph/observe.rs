@@ -55,13 +55,13 @@ impl ObservedGraph {
         match self {
             Self::Daemon(remote) => {
                 let exec: &dyn QueryExec = remote;
-                Ok(f(&GraphQuery::new_with(exec)))
+                Ok(f(&GraphQuery::new_with(exec, super::Scope::SOLE)))
             }
             Self::Direct(store) => {
                 let conn = store.connection()?;
                 let local = LocalExec::new(&conn);
                 let exec: &dyn QueryExec = &local;
-                Ok(f(&GraphQuery::new_with(exec)))
+                Ok(f(&GraphQuery::new_with(exec, super::Scope::SOLE)))
             }
         }
     }

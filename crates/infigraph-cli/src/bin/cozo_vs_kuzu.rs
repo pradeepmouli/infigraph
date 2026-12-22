@@ -84,13 +84,13 @@ fn main() -> Result<()> {
     let conn = kuzu.connection()?;
     let lock = kuzu.write_lock()?;
     for extraction in &extractions {
-        kuzu.upsert_file_conn(&conn, extraction, &lock)?;
+        kuzu.upsert_file_conn(&conn, extraction, &lock, infigraph_core::graph::Scope::SOLE)?;
     }
     drop(lock);
     let kuzu_write_ms = t0.elapsed().as_millis();
 
     let t0 = Instant::now();
-    let kuzu_stats = kuzu.stats()?;
+    let kuzu_stats = kuzu.stats(infigraph_core::graph::Scope::SOLE)?;
     let kuzu_stats_ms = t0.elapsed().as_millis();
     eprintln!(
         "open={}ms  write={}ms  stats={}ms",
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
     }
 
     // === Query perf ===
-    let kq = GraphQuery::new(&conn);
+    let kq = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     // Pick sample file and symbol for queries
     let sample_file = extractions.first().map(|e| e.file.as_str()).unwrap_or("");
@@ -331,7 +331,7 @@ fn main() -> Result<()> {
             (
                 "stats",
                 Box::new(|| {
-                    kuzu.stats()?;
+                    kuzu.stats(infigraph_core::graph::Scope::SOLE)?;
                     Ok(())
                 }),
                 Box::new(|| {
@@ -372,7 +372,7 @@ fn main() -> Result<()> {
         let t0 = Instant::now();
         let inc_lock = kuzu.write_lock()?;
         for _ in 0..iters {
-            kuzu.upsert_file_conn(&conn, ext, &inc_lock)?;
+            kuzu.upsert_file_conn(&conn, ext, &inc_lock, infigraph_core::graph::Scope::SOLE)?;
         }
         let kuzu_inc = t0.elapsed().as_micros() / iters;
 

@@ -2,6 +2,7 @@ use anyhow::Result;
 
 use crate::graph::queries::GraphQuery;
 use crate::graph::query_exec::QueryExec;
+use crate::graph::scope::Scope;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -37,6 +38,9 @@ use super::{
 pub struct DaemonKuzuBackend {
     db_path: std::path::PathBuf,
     root: std::path::PathBuf,
+    /// The view this handle reads. Its writes are the daemon's, which stamps them with
+    /// the view of its own handle on the store.
+    scope: Scope,
 }
 
 impl DaemonKuzuBackend {
@@ -60,6 +64,7 @@ impl DaemonKuzuBackend {
         Ok(Self {
             db_path,
             root: root.to_path_buf(),
+            scope: Scope::SOLE,
         })
     }
 
@@ -96,11 +101,11 @@ impl DaemonKuzuBackend {
             let conn = store.connection()?;
             let local = crate::graph::query_exec::LocalExec::new(&conn);
             let exec: &dyn QueryExec = &local;
-            f(&GraphQuery::new_with(exec))
+            f(&GraphQuery::new_with(exec, self.scope))
         } else {
             let remote = crate::graph::remote_exec::RemoteExec::new(&self.root);
             let exec: &dyn QueryExec = &remote;
-            f(&GraphQuery::new_with(exec))
+            f(&GraphQuery::new_with(exec, self.scope))
         }
     }
 
@@ -171,6 +176,10 @@ impl DaemonKuzuBackend {
 impl GraphBackend for DaemonKuzuBackend {
     // ── Tier 1: reads pass through to a freshly opened read-only
     //    connection (see `open_read` for why it is not held open) ──
+
+    fn scope(&self) -> Scope {
+        self.scope
+    }
 
     fn stats(&self) -> Result<GraphStats> {
         self.with_reader(|q| q.stats())

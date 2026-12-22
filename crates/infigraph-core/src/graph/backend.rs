@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
+use super::scope::Scope;
+
 use std::path::Path;
 
 use crate::learned::LearnedStore;
@@ -92,6 +94,12 @@ pub struct CrossServiceEdgeCandidate {
 pub trait GraphBackend: Send + Sync {
     // ── Lifecycle / metadata ─────────────────────────────────────────
 
+    /// The view this handle reads and writes. A backend value is a handle for one view:
+    /// every method below answers for it, and a caller that writes its own statement
+    /// for [`raw_query`](Self::raw_query) takes its predicates from here. A backend whose
+    /// graph has no `views` column returns [`Scope::UNSCOPED`].
+    fn scope(&self) -> Scope;
+
     fn stats(&self) -> Result<GraphStats>;
     fn get_file_hashes(&self) -> Result<HashMap<String, String>>;
     fn get_all_symbols(&self) -> Result<Vec<(String, String, String, String)>>;
@@ -111,8 +119,9 @@ pub trait GraphBackend: Send + Sync {
     fn symbol_relationships(&self) -> Result<Vec<(String, String, String)>> {
         let mut edges = Vec::new();
         for &table in super::schema::SYMBOL_EDGE_TABLES {
+            let in_view = self.scope().holds_all(&["a", "r"]);
             for row in self.raw_query(&format!(
-                "MATCH (a:Symbol)-[:{table}]->(b:Symbol) RETURN a.id, b.id"
+                "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) WHERE {in_view} RETURN a.id, b.id"
             ))? {
                 if row.len() >= 2 {
                     edges.push((table.to_owned(), row[0].clone(), row[1].clone()));
@@ -136,9 +145,10 @@ pub trait GraphBackend: Send + Sync {
         if include_tests {
             return self.callers_of(symbol_id);
         }
+        let in_view = self.scope().holds_all(&["target", "r"]);
         let query = format!(
-            "MATCH (caller:Symbol)-[:CALLS|INJECTS_DEPENDENCY|REGISTERS_MIDDLEWARE]->(target:Symbol) \
-             WHERE target.id = '{}' AND caller.kind <> 'Test' RETURN caller.id",
+            "MATCH (caller:Symbol)-[r:CALLS|INJECTS_DEPENDENCY|REGISTERS_MIDDLEWARE]->(target:Symbol) \
+             WHERE target.id = '{}' AND caller.kind <> 'Test' AND {in_view} RETURN caller.id",
             symbol_id.replace('\'', "\\'")
         );
         Ok(self
@@ -154,9 +164,10 @@ pub trait GraphBackend: Send + Sync {
         if include_tests {
             return self.callees_of(symbol_id);
         }
+        let in_view = self.scope().holds_all(&["source", "r"]);
         let query = format!(
-            "MATCH (source:Symbol)-[:CALLS]->(callee:Symbol) \
-             WHERE source.id = '{}' AND callee.kind <> 'Test' RETURN callee.id",
+            "MATCH (source:Symbol)-[r:CALLS]->(callee:Symbol) \
+             WHERE source.id = '{}' AND callee.kind <> 'Test' AND {in_view} RETURN callee.id",
             symbol_id.replace('\'', "\\'")
         );
         Ok(self
@@ -193,9 +204,10 @@ pub trait GraphBackend: Send + Sync {
             // Only "file::method" — not class-scoped, nothing to expand.
             return Ok(Vec::new());
         }
+        let in_view = self.scope().holds("m");
         let query = format!(
             "MATCH (m:Symbol) WHERE m.id STARTS WITH '{}' AND m.kind = 'Method' \
-             AND m.id <> '{}' RETURN m.id",
+             AND m.id <> '{}' AND {in_view} RETURN m.id",
             prefix.replace('\'', "\\'"),
             symbol_id.replace('\'', "\\'")
         );
@@ -246,9 +258,10 @@ pub trait GraphBackend: Send + Sync {
     /// Used by search to build BM25 index + display results.
     /// Default impl uses raw_query (safe for Kuzu where column order matches RETURN order).
     fn get_symbols_for_search(&self) -> Result<Vec<Vec<String>>> {
-        self.raw_query(
-            "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line",
-        )
+        let in_view = self.scope().holds("s");
+        self.raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line"
+        ))
     }
 
     // ── Phase-2: backend-agnostic query methods ──────────────────────

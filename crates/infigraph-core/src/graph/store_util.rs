@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::gated::GatedConnection;
+use super::scope::Scope;
 use anyhow::Result;
 
 use crate::graph::parquet_loader;
@@ -616,6 +617,7 @@ pub(crate) fn unwind_edges_from_pairs(
     rel_type: &str,
     src_label: &str,
     dst_label: &str,
+    scope: Scope,
 ) -> Result<()> {
     const CHUNK: usize = 500;
     // Re-check growth per chunk, like every other long write loop here
@@ -656,6 +658,7 @@ pub(crate) fn unwind_edges_from_pairs(
             dst_label,
             rel_type,
             &pair_list.join(", "),
+            scope,
         )) {
             failed += 1;
             lost += chunk.len();
@@ -682,9 +685,10 @@ const MISSING_PK_MARKER: &str = "Unable to find primary key value ";
 ///
 /// One scan of the id column. Only ever called after a COPY has already
 /// failed with a missing endpoint, so the happy path never pays for it.
-fn existing_ids(conn: &GatedConnection, label: &str) -> Result<HashSet<String>> {
+fn existing_ids(conn: &GatedConnection, label: &str, scope: Scope) -> Result<HashSet<String>> {
+    let in_view = scope.holds("n");
     let result = conn
-        .query(&format!("MATCH (n:{label}) RETURN n.id"))
+        .query(&format!("MATCH (n:{label}) WHERE {in_view} RETURN n.id"))
         .map_err(|e| anyhow::anyhow!("failed to read {label} ids: {e}"))?;
     let mut ids = HashSet::new();
     for row in result {
@@ -720,16 +724,17 @@ fn prefilter_pairs_against_existing(
     pairs: &mut Vec<(String, String)>,
     src_label: &str,
     dst_label: &str,
+    scope: Scope,
 ) -> Result<()> {
     // A fresh connection, not the one that just failed: a caught COPY
     // failure can leave that connection's transaction bookkeeping wedged
     // (see this function's caller).
     let conn = store.connection()?;
-    let src_ids = existing_ids(&conn, src_label)?;
+    let src_ids = existing_ids(&conn, src_label, scope)?;
     let dst_ids = if src_label == dst_label {
         None
     } else {
-        Some(existing_ids(&conn, dst_label)?)
+        Some(existing_ids(&conn, dst_label, scope)?)
     };
     let dst_ids = dst_ids.as_ref().unwrap_or(&src_ids);
     pairs.retain(|(a, b)| src_ids.contains(a) && dst_ids.contains(b));
@@ -781,6 +786,7 @@ pub(crate) fn copy_edges_with_bad_record_retry(
     src_label: &str,
     dst_label: &str,
     edge_pq: &Path,
+    scope: Scope,
 ) -> Result<()> {
     // Every attempt is a whole new COPY -- re-check growth each time
     // (#132 gap 1) rather than trusting the caller's once-per-call preflight.
@@ -805,7 +811,7 @@ pub(crate) fn copy_edges_with_bad_record_retry(
             .iter()
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
-        if parquet_loader::write_edge_parquet(edge_pq, &refs).is_err() {
+        if parquet_loader::write_scoped_edge_parquet(edge_pq, &refs, scope.bit()).is_err() {
             break;
         }
         // Arms on the first attempt only; never fires on it, so a loop that
@@ -821,7 +827,7 @@ pub(crate) fn copy_edges_with_bad_record_retry(
             break;
         }
         match conn.query(&format!(
-            "COPY {table} () FROM '{}'",
+            "COPY {table} (views) FROM '{}'",
             fwd_slash_path(edge_pq)
         )) {
             Ok(_) => {
@@ -837,8 +843,9 @@ pub(crate) fn copy_edges_with_bad_record_retry(
                 if !prefiltered && msg.contains(MISSING_PK_MARKER) {
                     prefiltered = true;
                     let before = pairs.len();
-                    match prefilter_pairs_against_existing(store, &mut pairs, src_label, dst_label)
-                    {
+                    match prefilter_pairs_against_existing(
+                        store, &mut pairs, src_label, dst_label, scope,
+                    ) {
                         Ok(()) if pairs.len() < before => {
                             eprintln!(
                                 "warn: COPY {table} dropped {} pair(s) with a missing endpoint in one pass (attempt {}/{MAX_BAD_RECORD_RETRIES}), retrying",
@@ -885,7 +892,7 @@ pub(crate) fn copy_edges_with_bad_record_retry(
         .iter()
         .map(|(a, b)| (a.as_str(), b.as_str()))
         .collect();
-    let outcome = unwind_edges_from_pairs(store, &conn, &refs, table, src_label, dst_label);
+    let outcome = unwind_edges_from_pairs(store, &conn, &refs, table, src_label, dst_label, scope);
     let _ = std::fs::remove_file(edge_pq);
     outcome
 }
@@ -904,38 +911,57 @@ pub(crate) fn copy_edges_with_bad_record_retry(
 /// single-edge `MATCH (a:X), (b:Y) WHERE a.id = '..' AND b.id = '..'`
 /// writes elsewhere in this crate are already optimal -- see
 /// `only_variable_id_joins_need_the_split_match_form`.
+///
+/// Both ends are looked up in `scope`, and the edge is written with `scope`'s bit.
 pub(crate) fn pair_edge_statement(
     src_label: &str,
     dst_label: &str,
     rel: &str,
     pairs_literal: &str,
+    scope: Scope,
 ) -> String {
-    pair_edge_statement_with("CREATE", src_label, dst_label, rel, pairs_literal)
+    pair_edge_statement_stamped(src_label, dst_label, rel, pairs_literal, scope, scope.bit())
+}
+
+/// [`pair_edge_statement`] writing `views` instead of the bit of `scope`: for an edge that
+/// is put back as it was, which may belong to more views than the one that replaces it.
+pub(crate) fn pair_edge_statement_stamped(
+    src_label: &str,
+    dst_label: &str,
+    rel: &str,
+    pairs_literal: &str,
+    scope: Scope,
+    views: i64,
+) -> String {
+    let in_view_a = scope.holds("a");
+    let in_view_b = scope.holds("b");
+    format!(
+        "UNWIND [{pairs_literal}] AS p MATCH (a:{src_label}) WHERE a.id = p.a AND {in_view_a} \
+         MATCH (b:{dst_label}) WHERE b.id = p.b AND {in_view_b} \
+         CREATE (a)-[:{rel} {{views: {views}}}]->(b)"
+    )
 }
 
 /// [`pair_edge_statement`] with `MERGE`: for a batch that may already be
 /// partly in the graph, where a keyless rel table would take a second copy
 /// of every edge `CREATE` re-applies (#176). The ordinary write paths delete
 /// a file's edges before re-creating them and keep the cheaper `CREATE`.
+///
+/// The edge it matches is one `scope` holds; one it creates gets `scope`'s bit.
 pub(crate) fn pair_edge_merge_statement(
     src_label: &str,
     dst_label: &str,
     rel: &str,
     pairs_literal: &str,
+    scope: Scope,
 ) -> String {
-    pair_edge_statement_with("MERGE", src_label, dst_label, rel, pairs_literal)
-}
-
-fn pair_edge_statement_with(
-    clause: &str,
-    src_label: &str,
-    dst_label: &str,
-    rel: &str,
-    pairs_literal: &str,
-) -> String {
+    let in_view_a = scope.holds("a");
+    let in_view_b = scope.holds("b");
+    let views = scope.bit();
     format!(
-        "UNWIND [{pairs_literal}] AS p MATCH (a:{src_label}) WHERE a.id = p.a \
-         MATCH (b:{dst_label}) WHERE b.id = p.b {clause} (a)-[:{rel}]->(b)"
+        "UNWIND [{pairs_literal}] AS p MATCH (a:{src_label}) WHERE a.id = p.a AND {in_view_a} \
+         MATCH (b:{dst_label}) WHERE b.id = p.b AND {in_view_b} \
+         MERGE (a)-[:{rel} {{views: {views}}}]->(b)"
     )
 }
 
@@ -960,21 +986,38 @@ pub(crate) fn write_absent_edges<S: AsRef<str>, D: AsRef<str>>(
     dst_label: &str,
     rel: &str,
     pairs: &[(S, D)],
+    scope: Scope,
+) -> Result<()> {
+    write_absent_edges_stamped(conn, src_label, dst_label, rel, pairs, scope, scope.bit())
+}
+
+/// [`write_absent_edges`] writing `views` instead of the bit of `scope`. See
+/// [`pair_edge_statement_stamped`].
+pub(crate) fn write_absent_edges_stamped<S: AsRef<str>, D: AsRef<str>>(
+    conn: &GatedConnection<'_>,
+    src_label: &str,
+    dst_label: &str,
+    rel: &str,
+    pairs: &[(S, D)],
+    scope: Scope,
+    views: i64,
 ) -> Result<()> {
     let owned: Vec<(String, String)> = pairs
         .iter()
         .map(|(src, dst)| (src.as_ref().to_string(), dst.as_ref().to_string()))
         .collect();
-    let owned = absent_edges(conn, rel, src_label, dst_label, owned)?;
+    let owned = absent_edges(conn, rel, src_label, dst_label, owned, scope)?;
     // A refused chunk fails the call: its edges are not in the graph, and a
     // caller must not report them written. The pairs of earlier chunks stay
     // written.
     for chunk in owned.chunks(PAIRS_PER_WRITE) {
-        conn.query(&pair_edge_statement(
+        conn.query(&pair_edge_statement_stamped(
             src_label,
             dst_label,
             rel,
             &pair_literals(chunk),
+            scope,
+            views,
         ))?;
     }
     Ok(())
@@ -991,46 +1034,64 @@ pub(crate) fn write_absent_edges<S: AsRef<str>, D: AsRef<str>>(
 /// now resolves to something new is not picked up (only the resolver does that).
 #[derive(Default)]
 pub(crate) struct IncomingEdges {
-    saved: Vec<(&'static str, Vec<(String, String)>)>,
+    /// `(table, views, pairs)`: the edges of one table that carried one value of `views`.
+    saved: Vec<(&'static str, i64, Vec<(String, String)>)>,
+    scope: Option<Scope>,
 }
 
 impl IncomingEdges {
-    pub(crate) fn capture(conn: &GatedConnection<'_>, files: &[&str]) -> Result<Self> {
+    /// The edges `scope` holds into the symbols of `files`. Each keeps the `views` it had,
+    /// so an edge more than one view holds is written back for all of them.
+    pub(crate) fn capture(
+        conn: &GatedConnection<'_>,
+        files: &[&str],
+        scope: Scope,
+    ) -> Result<Self> {
         if files.is_empty() {
             return Ok(Self::default());
         }
+        let in_view = scope.holds_all(&["a", "r"]);
         let list: Vec<String> = files.iter().map(|f| format!("'{}'", escape(f))).collect();
         let list = list.join(", ");
         let mut saved = Vec::new();
         for &table in super::schema::SYMBOL_EDGE_TABLES {
             let rows = conn
                 .query(&format!(
-                    "MATCH (a:Symbol)-[:{table}]->(b:Symbol) \
-                     WHERE b.file IN [{list}] AND NOT (a.file IN [{list}]) \
-                     RETURN a.id, b.id"
+                    "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) \
+                     WHERE {in_view} AND b.file IN [{list}] AND NOT (a.file IN [{list}]) \
+                     RETURN a.id, b.id, r.views"
                 ))
                 .map_err(|e| anyhow::anyhow!("reading the incoming {table} edges: {e}"))?;
-            let pairs: Vec<(String, String)> = rows
-                .filter(|row| row.len() >= 2)
-                .map(|row| {
-                    (
-                        raw_string(&row[0]).to_string(),
-                        raw_string(&row[1]).to_string(),
-                    )
-                })
-                .collect();
-            if !pairs.is_empty() {
-                saved.push((table, pairs));
+            let mut by_views: std::collections::BTreeMap<i64, Vec<(String, String)>> =
+                std::collections::BTreeMap::new();
+            for row in rows.filter(|row| row.len() >= 3) {
+                let views = match &row[2] {
+                    kuzu::Value::Int64(v) => *v,
+                    _ => scope.bit(),
+                };
+                by_views.entry(views).or_default().push((
+                    raw_string(&row[0]).to_string(),
+                    raw_string(&row[1]).to_string(),
+                ));
+            }
+            for (views, pairs) in by_views {
+                saved.push((table, views, pairs));
             }
         }
-        Ok(Self { saved })
+        Ok(Self {
+            saved,
+            scope: Some(scope),
+        })
     }
 
     /// Writes the captured edges back. Call after the replaced symbols exist
     /// again, in the same transaction as their delete.
     pub(crate) fn restore(self, conn: &GatedConnection<'_>) -> Result<()> {
-        for (table, pairs) in self.saved {
-            write_absent_edges(conn, "Symbol", "Symbol", table, &pairs)?;
+        let Some(scope) = self.scope else {
+            return Ok(());
+        };
+        for (table, views, pairs) in self.saved {
+            write_absent_edges_stamped(conn, "Symbol", "Symbol", table, &pairs, scope, views)?;
         }
         Ok(())
     }
@@ -1059,11 +1120,12 @@ fn existing_edges_of(
     src_label: &str,
     dst_label: &str,
     sources: &[&str],
+    scope: Scope,
 ) -> Result<Vec<(String, String)>> {
     if sources.len() < UNWIND_FROM_SOURCES {
-        existing_edges_in_list(conn, table, src_label, dst_label, sources)
+        existing_edges_in_list(conn, table, src_label, dst_label, sources, scope)
     } else {
-        existing_edges_unwind(conn, table, src_label, dst_label, sources)
+        existing_edges_unwind(conn, table, src_label, dst_label, sources, scope)
     }
 }
 
@@ -1101,12 +1163,14 @@ fn existing_edges_in_list(
     src_label: &str,
     dst_label: &str,
     sources: &[&str],
+    scope: Scope,
 ) -> Result<Vec<(String, String)>> {
+    let in_view = scope.holds_all(&["a", "r"]);
     read_edge_rows(
         conn,
         table,
         &format!(
-            "MATCH (a:{src_label})-[:{table}]->(b:{dst_label}) WHERE a.id IN [{}] RETURN a.id, b.id",
+            "MATCH (a:{src_label})-[r:{table}]->(b:{dst_label}) WHERE a.id IN [{}] AND {in_view} RETURN a.id, b.id",
             id_literals(sources)
         ),
     )
@@ -1121,12 +1185,14 @@ fn existing_edges_unwind(
     src_label: &str,
     dst_label: &str,
     sources: &[&str],
+    scope: Scope,
 ) -> Result<Vec<(String, String)>> {
+    let in_view = scope.holds_all(&["a", "r"]);
     read_edge_rows(
         conn,
         table,
         &format!(
-            "UNWIND [{}] AS x MATCH (a:{src_label} {{id: x}})-[:{table}]->(b:{dst_label}) RETURN a.id, b.id",
+            "UNWIND [{}] AS x MATCH (a:{src_label} {{id: x}})-[r:{table}]->(b:{dst_label}) WHERE {in_view} RETURN a.id, b.id",
             id_literals(sources)
         ),
     )
@@ -1158,7 +1224,9 @@ fn existing_edges_join(
     src_label: &str,
     dst_label: &str,
     probes: &[(&str, &str)],
+    scope: Scope,
 ) -> Result<Vec<(String, String)>> {
+    let in_view = scope.holds_all(&["a", "r"]);
     use arrow::array::StringArray;
     use arrow::datatypes::DataType;
 
@@ -1175,8 +1243,8 @@ fn existing_edges_join(
             conn,
             table,
             &format!(
-                "LOAD FROM '{}' WITH s, t MATCH (a:{src_label})-[:{table}]->(b:{dst_label}) \
-                 WHERE a.id = s AND b.id = t RETURN a.id, b.id",
+                "LOAD FROM '{}' WITH s, t MATCH (a:{src_label})-[r:{table}]->(b:{dst_label}) \
+                 WHERE a.id = s AND b.id = t AND {in_view} RETURN a.id, b.id",
                 fwd_slash_path(&path)
             ),
         )
@@ -1203,6 +1271,7 @@ pub(crate) fn absent_edges(
     src_label: &str,
     dst_label: &str,
     pairs: Vec<(String, String)>,
+    scope: Scope,
 ) -> Result<Vec<(String, String)>> {
     if pairs.is_empty() {
         return Ok(pairs);
@@ -1225,7 +1294,7 @@ pub(crate) fn absent_edges(
             .chain(folded.iter().map(|(src, dst)| (src.as_str(), dst.as_str())))
             .collect();
         present.extend(existing_edges_join(
-            conn, table, src_label, dst_label, &probes,
+            conn, table, src_label, dst_label, &probes, scope,
         )?);
     } else {
         let sources: Vec<&str> = pairs
@@ -1235,7 +1304,9 @@ pub(crate) fn absent_edges(
             .into_iter()
             .collect();
         for chunk in sources.chunks(EXISTING_SOURCES_PER_QUERY) {
-            present.extend(existing_edges_of(conn, table, src_label, dst_label, chunk)?);
+            present.extend(existing_edges_of(
+                conn, table, src_label, dst_label, chunk, scope,
+            )?);
         }
     }
     // `escape` folds control whitespace to a space when an id is written, so the pair a writer
@@ -1272,10 +1343,15 @@ pub(crate) fn fanout_edge_statement(
     rel: &str,
     parent_id_escaped: &str,
     child_ids_literal: &str,
+    scope: Scope,
 ) -> String {
+    let in_view_m = scope.holds("m");
+    let in_view_s = scope.holds("s");
+    let views = scope.bit();
     format!(
-        "MATCH (m:{parent_label}) WHERE m.id = '{parent_id_escaped}' UNWIND [{child_ids_literal}] \
-         AS cid MATCH (s:{child_label}) WHERE s.id = cid CREATE (m)-[:{rel}]->(s)"
+        "MATCH (m:{parent_label}) WHERE m.id = '{parent_id_escaped}' AND {in_view_m} \
+         UNWIND [{child_ids_literal}] AS cid MATCH (s:{child_label}) WHERE s.id = cid AND {in_view_s} \
+         CREATE (m)-[:{rel} {{views: {views}}}]->(s)"
     )
 }
 
@@ -1492,10 +1568,16 @@ mod tests {
         {
             let store = super::super::GraphStore::open(&path).unwrap();
             store
-                .upsert_file(&extraction_of("child.py", &["Child"]))
+                .upsert_file(
+                    &extraction_of("child.py", &["Child"]),
+                    crate::graph::Scope::SOLE,
+                )
                 .unwrap();
             store
-                .upsert_file(&extraction_of("base.py", &["Base"]))
+                .upsert_file(
+                    &extraction_of("base.py", &["Base"]),
+                    crate::graph::Scope::SOLE,
+                )
                 .unwrap();
         }
         let store = super::super::GraphStore::open_read_only(&path).unwrap();
@@ -1506,6 +1588,7 @@ mod tests {
             "Symbol",
             "INHERITS",
             &[("child.py::Child", "base.py::Base")],
+            crate::graph::Scope::SOLE,
         );
         assert!(
             res.is_err(),
@@ -1519,10 +1602,16 @@ mod tests {
         let store =
             super::super::GraphStore::open(&tmp.path().join(crate::graph::names::STEM)).unwrap();
         store
-            .upsert_file(&extraction_of("base.py", &["Base"]))
+            .upsert_file(
+                &extraction_of("base.py", &["Base"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         store
-            .upsert_file(&extraction_of("child.py", &["Child"]))
+            .upsert_file(
+                &extraction_of("child.py", &["Child"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         {
             let conn = store.connection().unwrap();
@@ -1532,12 +1621,16 @@ mod tests {
                 "Symbol",
                 "INHERITS",
                 &[("child.py::Child", "base.py::Base")],
+                crate::graph::Scope::SOLE,
             )
             .unwrap();
         }
 
         store
-            .upsert_file(&extraction_of("base.py", &["Base"]))
+            .upsert_file(
+                &extraction_of("base.py", &["Base"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
 
         assert_eq!(
@@ -1557,10 +1650,16 @@ mod tests {
         let children: Vec<String> = (0..1600).map(|i| format!("C{i}")).collect();
         let child_names: Vec<&str> = children.iter().map(String::as_str).collect();
         store
-            .upsert_file(&extraction_of("child.py", &child_names))
+            .upsert_file(
+                &extraction_of("child.py", &child_names),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         store
-            .upsert_file(&extraction_of("base.py", &["Base"]))
+            .upsert_file(
+                &extraction_of("base.py", &["Base"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         let edges: Vec<(String, String)> = children
             .iter()
@@ -1568,12 +1667,23 @@ mod tests {
             .collect();
         {
             let conn = store.connection().unwrap();
-            super::write_absent_edges(&conn, "Symbol", "Symbol", "INHERITS", &edges).unwrap();
+            super::write_absent_edges(
+                &conn,
+                "Symbol",
+                "Symbol",
+                "INHERITS",
+                &edges,
+                crate::graph::Scope::SOLE,
+            )
+            .unwrap();
         }
         assert_eq!(inherits_count(&store), 1600);
 
         store
-            .upsert_file(&extraction_of("base.py", &["Base"]))
+            .upsert_file(
+                &extraction_of("base.py", &["Base"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
 
         assert_eq!(inherits_count(&store), 1600);
@@ -1585,10 +1695,16 @@ mod tests {
         let store =
             super::super::GraphStore::open(&tmp.path().join(crate::graph::names::STEM)).unwrap();
         store
-            .upsert_file(&extraction_of("base.py", &["Base"]))
+            .upsert_file(
+                &extraction_of("base.py", &["Base"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         store
-            .upsert_file(&extraction_of("child.py", &["Child"]))
+            .upsert_file(
+                &extraction_of("child.py", &["Child"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         {
             let conn = store.connection().unwrap();
@@ -1598,12 +1714,16 @@ mod tests {
                 "Symbol",
                 "INHERITS",
                 &[("child.py::Child", "base.py::Base")],
+                crate::graph::Scope::SOLE,
             )
             .unwrap();
         }
 
         store
-            .upsert_file(&extraction_of("base.py", &["Renamed"]))
+            .upsert_file(
+                &extraction_of("base.py", &["Renamed"]),
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
 
         assert_eq!(
@@ -1624,10 +1744,16 @@ mod tests {
             let store = super::super::GraphStore::open(&tmp.path().join(crate::graph::names::STEM))
                 .unwrap();
             store
-                .upsert_file(&extraction_of("base.py", &["Base"]))
+                .upsert_file(
+                    &extraction_of("base.py", &["Base"]),
+                    crate::graph::Scope::SOLE,
+                )
                 .unwrap();
             store
-                .upsert_file(&extraction_of("child.py", &["Child"]))
+                .upsert_file(
+                    &extraction_of("child.py", &["Child"]),
+                    crate::graph::Scope::SOLE,
+                )
                 .unwrap();
             {
                 let conn = store.connection().unwrap();
@@ -1637,6 +1763,7 @@ mod tests {
                     "Symbol",
                     "INHERITS",
                     &[("child.py::Child", "base.py::Base")],
+                    crate::graph::Scope::SOLE,
                 )
                 .unwrap();
             }
@@ -1658,7 +1785,15 @@ mod tests {
 
     fn write_calls(store: &super::super::GraphStore, pairs: &[(&str, &str)]) {
         let conn = store.connection().unwrap();
-        super::write_absent_edges(&conn, "Symbol", "Symbol", "CALLS", pairs).unwrap();
+        super::write_absent_edges(
+            &conn,
+            "Symbol",
+            "Symbol",
+            "CALLS",
+            pairs,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1686,7 +1821,15 @@ mod tests {
             ("a.py::s0".into(), "a.py::s2".into()),
         ];
         let conn = store.connection().unwrap();
-        let fresh = super::absent_edges(&conn, "CALLS", "Symbol", "Symbol", batch).unwrap();
+        let fresh = super::absent_edges(
+            &conn,
+            "CALLS",
+            "Symbol",
+            "Symbol",
+            batch,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         assert_eq!(
             fresh,
             vec![("a.py::s0".to_string(), "a.py::s2".to_string())],
@@ -1714,7 +1857,15 @@ mod tests {
                 .collect();
             write_calls(&store, &refs);
             let conn = store.connection().unwrap();
-            let fresh = super::absent_edges(&conn, "CALLS", "Symbol", "Symbol", pairs).unwrap();
+            let fresh = super::absent_edges(
+                &conn,
+                "CALLS",
+                "Symbol",
+                "Symbol",
+                pairs,
+                crate::graph::Scope::SOLE,
+            )
+            .unwrap();
             assert!(fresh.is_empty(), "n={n}: every edge exists: {fresh:?}");
         }
     }
@@ -1763,19 +1914,39 @@ mod tests {
             .iter()
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
-        super::write_absent_edges(&conn, "Symbol", "Symbol", "CALLS", &refs).unwrap();
+        super::write_absent_edges(
+            &conn,
+            "Symbol",
+            "Symbol",
+            "CALLS",
+            &refs,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
 
         let sources: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
-        let in_list: std::collections::BTreeSet<(String, String)> =
-            super::existing_edges_in_list(&conn, "CALLS", "Symbol", "Symbol", &sources)
-                .unwrap()
-                .into_iter()
-                .collect();
-        let unwind: std::collections::BTreeSet<(String, String)> =
-            super::existing_edges_unwind(&conn, "CALLS", "Symbol", "Symbol", &sources)
-                .unwrap()
-                .into_iter()
-                .collect();
+        let in_list: std::collections::BTreeSet<(String, String)> = super::existing_edges_in_list(
+            &conn,
+            "CALLS",
+            "Symbol",
+            "Symbol",
+            &sources,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        let unwind: std::collections::BTreeSet<(String, String)> = super::existing_edges_unwind(
+            &conn,
+            "CALLS",
+            "Symbol",
+            "Symbol",
+            &sources,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
 
         // not two empty results: the IN-list form finds every edge written above
         assert_eq!(
@@ -1784,7 +1955,15 @@ mod tests {
             "the IN-list form finds every edge: {in_list:?}"
         );
         assert_eq!(unwind, in_list);
-        let fresh = super::absent_edges(&conn, "CALLS", "Symbol", "Symbol", pairs).unwrap();
+        let fresh = super::absent_edges(
+            &conn,
+            "CALLS",
+            "Symbol",
+            "Symbol",
+            pairs,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         assert!(
             fresh.is_empty(),
             "every edge exists, so none is absent: {fresh:?}"
@@ -1817,6 +1996,7 @@ mod tests {
             "Symbol",
             "CALLS",
             &[("line\nbreak", "a b\ttab")],
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         assert_eq!(calls_edge_count(&store), 1);
@@ -1827,7 +2007,15 @@ mod tests {
             ("line\nbreak".into(), "plain".into()),
             ("line break".into(), "plain".into()),
         ];
-        let fresh = super::absent_edges(&conn, "CALLS", "Symbol", "Symbol", again).unwrap();
+        let fresh = super::absent_edges(
+            &conn,
+            "CALLS",
+            "Symbol",
+            "Symbol",
+            again,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         assert_eq!(
             fresh,
             vec![("line\nbreak".to_string(), "plain".to_string())],
@@ -1843,13 +2031,29 @@ mod tests {
             ("line\nbreak", "plain"),
             ("line break", "plain"),
         ];
-        super::write_absent_edges(&conn, "Symbol", "Symbol", "CALLS", &all).unwrap();
+        super::write_absent_edges(
+            &conn,
+            "Symbol",
+            "Symbol",
+            "CALLS",
+            &all,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         assert_eq!(
             calls_edge_count(&store),
             2,
             "one written edge and one new edge"
         );
-        super::write_absent_edges(&conn, "Symbol", "Symbol", "CALLS", &all).unwrap();
+        super::write_absent_edges(
+            &conn,
+            "Symbol",
+            "Symbol",
+            "CALLS",
+            &all,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         assert_eq!(calls_edge_count(&store), 2, "a replay writes nothing");
     }
 
@@ -1886,23 +2090,26 @@ mod tests {
             return_type: None,
         };
         store
-            .upsert_all_parquet(&[FileExtraction {
-                file: "a.py".to_string(),
-                language: "python".to_string(),
-                content_hash: "h".to_string(),
-                symbols: ids.iter().map(|id| symbol(id)).collect(),
-                relations: calls
-                    .iter()
-                    .map(|(src, dst)| Relation {
-                        source_id: src.to_string(),
-                        target_id: dst.to_string(),
-                        kind: RelationKind::Calls,
-                        span: None,
-                        receiver: None,
-                    })
-                    .collect(),
-                statements: vec![],
-            }])
+            .upsert_all_parquet(
+                &[FileExtraction {
+                    file: "a.py".to_string(),
+                    language: "python".to_string(),
+                    content_hash: "h".to_string(),
+                    symbols: ids.iter().map(|id| symbol(id)).collect(),
+                    relations: calls
+                        .iter()
+                        .map(|(src, dst)| Relation {
+                            source_id: src.to_string(),
+                            target_id: dst.to_string(),
+                            kind: RelationKind::Calls,
+                            span: None,
+                            receiver: None,
+                        })
+                        .collect(),
+                    statements: vec![],
+                }],
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         (tmp, store)
     }
@@ -1926,17 +2133,34 @@ mod tests {
             "Symbol",
             "Symbol",
             vec![("src".into(), "d e".into())],
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         assert_eq!(fresh, vec![("src".to_string(), "d e".to_string())]);
 
-        super::write_absent_edges(&conn, "Symbol", "Symbol", "CALLS", &[("src", "d e")]).unwrap();
+        super::write_absent_edges(
+            &conn,
+            "Symbol",
+            "Symbol",
+            "CALLS",
+            &[("src", "d e")],
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         assert_eq!(
             calls_edge_count(&store),
             2,
             "the folded twin got its own edge"
         );
-        super::write_absent_edges(&conn, "Symbol", "Symbol", "CALLS", &[("src", "d e")]).unwrap();
+        super::write_absent_edges(
+            &conn,
+            "Symbol",
+            "Symbol",
+            "CALLS",
+            &[("src", "d e")],
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         assert_eq!(calls_edge_count(&store), 2, "a replay adds nothing");
     }
 
@@ -1959,6 +2183,7 @@ mod tests {
             "Symbol",
             "Symbol",
             vec![("r\nsrc".into(), "t".into()), ("src".into(), "d\ne".into())],
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         assert!(
@@ -1980,6 +2205,7 @@ mod tests {
             "Symbol",
             "Symbol",
             vec![("f\tsrc".into(), "t".into())],
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         assert!(fresh.is_empty(), "{fresh:?}");
@@ -1997,6 +2223,7 @@ mod tests {
             "Symbol",
             "Symbol",
             vec![("s x".into(), "t".into())],
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         assert_eq!(
@@ -2010,6 +2237,7 @@ mod tests {
             "Symbol",
             "Symbol",
             vec![("s\nx".into(), "t".into())],
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         assert!(fresh.is_empty(), "the raw one has its edge: {fresh:?}");
@@ -2028,7 +2256,15 @@ mod tests {
             .map(|i| (format!("a.py::s{i}"), "a.py::s0".to_string()))
             .collect();
         let conn = store.connection().unwrap();
-        let fresh = super::absent_edges(&conn, "CALLS", "Symbol", "Symbol", batch).unwrap();
+        let fresh = super::absent_edges(
+            &conn,
+            "CALLS",
+            "Symbol",
+            "Symbol",
+            batch,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
 
         assert_eq!(
             fresh.len(),
@@ -2052,7 +2288,14 @@ mod tests {
             ("a.py::ghost".into(), "a.py::s2".into()),
             ("a.py::s1".into(), "a.py::s2".into()),
         ];
-        prefilter_pairs_against_existing(&store, &mut pairs, "Symbol", "Symbol").unwrap();
+        prefilter_pairs_against_existing(
+            &store,
+            &mut pairs,
+            "Symbol",
+            "Symbol",
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
 
         assert_eq!(
             pairs,
@@ -2093,6 +2336,7 @@ mod tests {
             "Symbol",
             "Symbol",
             &tmp.path().join("edges.parquet"),
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
 
@@ -2122,6 +2366,7 @@ mod tests {
             "Symbol",
             "Symbol",
             &tmp.path().join("edges.parquet"),
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         let tally = run.end();
@@ -2144,7 +2389,16 @@ mod tests {
         let pairs = [("a.py::s0", "a.py::s1"), ("a.py::s1", "a.py::s2")];
 
         let run = crate::last_run::begin(crate::last_run::Kind::Index);
-        unwind_edges_from_pairs(&store, &conn, &pairs, "NO_SUCH_REL", "Symbol", "Symbol").unwrap();
+        unwind_edges_from_pairs(
+            &store,
+            &conn,
+            &pairs,
+            "NO_SUCH_REL",
+            "Symbol",
+            "Symbol",
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         let tally = run.end();
 
         let loss = tally
@@ -2307,8 +2561,16 @@ mod tests {
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
 
-        let err = unwind_edges_from_pairs(&store, &conn, &refs, "CALLS", "Symbol", "Symbol")
-            .expect_err("the fallback must refuse once the graph is past the growth cap");
+        let err = unwind_edges_from_pairs(
+            &store,
+            &conn,
+            &refs,
+            "CALLS",
+            "Symbol",
+            "Symbol",
+            crate::graph::Scope::SOLE,
+        )
+        .expect_err("the fallback must refuse once the graph is past the growth cap");
         assert!(
             err.to_string().contains("refusing to index"),
             "unexpected error: {err}"
@@ -2807,6 +3069,7 @@ mod tests {
             "Symbol",
             "CALLS",
             "{a: 'a.py::f', b: 'a.py::g'}, {a: 'a.py::f', b: 'b.py::h'}",
+            crate::graph::Scope::SOLE,
         );
         let p = plan(&pair);
         assert!(!p.contains("CROSS_PRODUCT"), "pair edge plan:\n{p}");
@@ -2822,6 +3085,7 @@ mod tests {
             "DEFINES",
             "a.py",
             "'a.py::f', 'a.py::g'",
+            crate::graph::Scope::SOLE,
         );
         let p = plan(&fanout);
         assert!(!p.contains("CROSS_PRODUCT"), "fan-out edge plan:\n{p}");
@@ -2993,7 +3257,11 @@ mod tests {
         assert_eq!(full_scans(&one_match), 0);
         assert_eq!(
             full_scans(&super::pair_edge_statement(
-                "Symbol", "Symbol", "CALLS", lit
+                "Symbol",
+                "Symbol",
+                "CALLS",
+                lit,
+                crate::graph::Scope::SOLE
             )),
             0
         );

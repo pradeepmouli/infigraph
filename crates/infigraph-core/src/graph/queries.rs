@@ -1,4 +1,5 @@
 use super::gated::GatedConnection;
+use super::scope::Scope;
 use anyhow::Result;
 use serde::Serialize;
 
@@ -11,25 +12,35 @@ use super::test_templates::{test_templates_for, TestTemplate};
 /// used to write from here (`derive_tested_by_edges`) is now the free
 /// function [`derive_tested_by_edges`] taking a connection directly, because
 /// a write has no meaning over a read executor.
+///
+/// A value answers for one view ([`Scope`]): every method keeps a row or an edge only when
+/// that view holds it. [`raw_query`](Self::raw_query) is the exception, since its text is
+/// the caller's.
 pub struct GraphQuery<E: crate::graph::query_exec::QueryExec> {
     exec: E,
+    scope: Scope,
 }
 
 impl<'a, 'db> GraphQuery<crate::graph::query_exec::LocalExec<'a, 'db>> {
-    /// Build over a local Kuzu connection. Unchanged signature: every
-    /// existing call site keeps working, which is why the executor is owned
+    /// Build over a local Kuzu connection, for one view. The executor is owned
     /// and generic rather than a borrowed trait object.
-    pub fn new(conn: &'a GatedConnection<'db>) -> Self {
+    pub fn new(conn: &'a GatedConnection<'db>, scope: Scope) -> Self {
         Self {
             exec: crate::graph::query_exec::LocalExec::new(conn),
+            scope,
         }
     }
 }
 
 impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     /// Build over any executor -- notably the daemon's read service.
-    pub fn new_with(exec: E) -> Self {
-        Self { exec }
+    pub fn new_with(exec: E, scope: Scope) -> Self {
+        Self { exec, scope }
+    }
+
+    /// The view this value answers for.
+    pub fn scope(&self) -> Scope {
+        self.scope
     }
 
     /// A `GraphMeta` generation counter (`ast_generation` or
@@ -47,8 +58,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     /// Find all symbols in a file.
     pub fn symbols_in_file(&self, file: &str) -> Result<Vec<SymbolRow>> {
+        let in_view = self.scope.holds("s");
         let query = format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' RETURN s.id, s.name, s.kind, s.start_line, s.end_line ORDER BY s.start_line",
+            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view} RETURN s.id, s.name, s.kind, s.start_line, s.end_line ORDER BY s.start_line",
             file.replace('\'', "\\'")
         );
         let result = self
@@ -77,8 +89,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     /// is a real reference to the symbol, and trace_callers should show it instead
     /// of only unit-test callers.
     pub fn callers_of(&self, symbol_id: &str) -> Result<Vec<String>> {
+        let in_view = self.scope.holds_all(&["target", "r"]);
         let query = format!(
-            "MATCH (caller:Symbol)-[:CALLS|INJECTS_DEPENDENCY|REGISTERS_MIDDLEWARE]->(target:Symbol) WHERE target.id = '{}' RETURN caller.id",
+            "MATCH (caller:Symbol)-[r:CALLS|INJECTS_DEPENDENCY|REGISTERS_MIDDLEWARE]->(target:Symbol) WHERE target.id = '{}' AND {in_view} RETURN caller.id",
             symbol_id.replace('\'', "\\'")
         );
         self.collect_strings(&query)
@@ -86,16 +99,18 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     /// Find what a symbol calls.
     pub fn callees_of(&self, symbol_id: &str) -> Result<Vec<String>> {
+        let in_view = self.scope.holds_all(&["source", "r"]);
         let query = format!(
-            "MATCH (source:Symbol)-[:CALLS]->(callee:Symbol) WHERE source.id = '{}' RETURN callee.id",
+            "MATCH (source:Symbol)-[r:CALLS]->(callee:Symbol) WHERE source.id = '{}' AND {in_view} RETURN callee.id",
             symbol_id.replace('\'', "\\'")
         );
         self.collect_strings(&query)
     }
 
     pub fn branches_of(&self, symbol_id: &str) -> Result<Vec<BranchInfo>> {
+        let in_view = self.scope.holds("s");
         let query = format!(
-            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.id = '{}' \
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.id = '{}' AND {in_view} \
              RETURN st.kind, st.condition, st.start_line, st.depth ORDER BY st.start_line",
             symbol_id.replace('\'', "\\'")
         );
@@ -122,8 +137,10 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     /// subclasses this, and who depends on those, etc.).
     pub fn transitive_impact(&self, symbol_id: &str, max_depth: u32) -> Result<Vec<ImpactRow>> {
         let rel = crate::graph::schema::dependency_rel_types(|q| self.exec.query_rows(q))?;
+        let in_view = self.scope.holds("changed");
+        let each_hop = self.scope.each_hop();
         let query = format!(
-            "MATCH (changed:Symbol)<-[:{}* 1..{}]-(affected:Symbol) WHERE changed.id = '{}' RETURN DISTINCT affected.id, affected.name, affected.file, affected.kind",
+            "MATCH (changed:Symbol)<-[e:{}* 1..{} {each_hop}]-(affected:Symbol) WHERE changed.id = '{}' AND {in_view} RETURN DISTINCT affected.id, affected.name, affected.file, affected.kind",
             rel,
             max_depth,
             symbol_id.replace('\'', "\\'")
@@ -149,8 +166,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     /// Find symbols in a file whose line range overlaps [start, end].
     pub fn symbols_in_range(&self, file: &str, start: u32, end: u32) -> Result<Vec<SymbolDetail>> {
+        let in_view = self.scope.holds("s");
         let query = format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line ORDER BY s.start_line",
+            "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line ORDER BY s.start_line",
             file.replace('\'', "\\'"),
             end,
             start
@@ -178,8 +196,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     /// Look up a symbol by its ID and return its file, start_line, end_line.
     pub fn find_symbol_by_id(&self, symbol_id: &str) -> Result<Option<SymbolDetail>> {
+        let in_view = self.scope.holds("s");
         let query = format!(
-            "MATCH (s:Symbol) WHERE s.id = '{}' RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line",
+            "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line",
             symbol_id.replace('\'', "\\'")
         );
         let result = self
@@ -206,9 +225,10 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     /// Returns every place the symbol is called/used, for rename/refactor workflows.
     pub fn find_all_references(&self, symbol_id: &str) -> Result<Vec<ReferenceRow>> {
         let rel = crate::graph::schema::dependency_rel_types(|q| self.exec.query_rows(q))?;
+        let in_view = self.scope.holds_all(&["target", "r"]);
         let q = format!(
-            "MATCH (caller:Symbol)-[:{}]->(target:Symbol) \
-             WHERE target.id = '{}' \
+            "MATCH (caller:Symbol)-[r:{}]->(target:Symbol) \
+             WHERE target.id = '{}' AND {in_view} \
              RETURN DISTINCT caller.id, caller.name, caller.file, caller.start_line, target.id",
             rel,
             symbol_id.replace('\'', "\\'")
@@ -234,13 +254,16 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     /// Get the public API surface: all public symbols + all routes.
     pub fn get_api_surface(&self) -> Result<Vec<ApiSymbol>> {
-        let q = "MATCH (s:Symbol) \
-                 WHERE s.visibility = 'public' OR s.kind = 'Route' \
-                 RETURN s.id, s.name, s.kind, s.file, s.start_line, s.visibility, s.docstring \
-                 ORDER BY s.file, s.start_line";
+        let in_view = self.scope.holds("s");
+        let q = format!(
+            "MATCH (s:Symbol) \
+             WHERE (s.visibility = 'public' OR s.kind = 'Route') AND {in_view} \
+             RETURN s.id, s.name, s.kind, s.file, s.start_line, s.visibility, s.docstring \
+             ORDER BY s.file, s.start_line"
+        );
         let result = self
             .exec
-            .query_rows(q)
+            .query_rows(&q)
             .map_err(|e| anyhow::anyhow!("query failed: {e}"))?;
         let mut rows = Vec::new();
         for row in result {
@@ -264,8 +287,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let esc = file.replace('\'', "\\'");
 
         // Files this file imports (outgoing)
+        let in_view = self.scope.holds_all(&["m", "r"]);
         let q_out = format!(
-            "MATCH (m:Module)-[:IMPORTS]->(dep:Module) WHERE m.file = '{}' RETURN dep.file",
+            "MATCH (m:Module)-[r:IMPORTS]->(dep:Module) WHERE m.file = '{}' AND {in_view} RETURN dep.file",
             esc
         );
         let r = self
@@ -290,8 +314,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         }
 
         // Files that import this file (incoming)
+        let in_view = self.scope.holds_all(&["dep", "r"]);
         let q_in = format!(
-            "MATCH (m:Module)-[:IMPORTS]->(dep:Module) WHERE dep.file = '{}' RETURN m.file",
+            "MATCH (m:Module)-[r:IMPORTS]->(dep:Module) WHERE dep.file = '{}' AND {in_view} RETURN m.file",
             esc
         );
         let r2 = self
@@ -330,9 +355,11 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         })?;
 
         // Ancestors: walk INHERITS edges upward
+        let in_view = self.scope.holds("root");
+        let each_hop = self.scope.each_hop();
         let q_up = format!(
-            "MATCH (root:Symbol)-[:{}* 1..{}]->(ancestor:Symbol) \
-             WHERE root.id = '{}' \
+            "MATCH (root:Symbol)-[e:{}* 1..{} {each_hop}]->(ancestor:Symbol) \
+             WHERE root.id = '{}' AND {in_view} \
              RETURN ancestor.id, ancestor.name, ancestor.kind, ancestor.file",
             rel, max_depth, esc
         );
@@ -354,8 +381,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
         // Descendants: walk INHERITS edges downward
         let q_down = format!(
-            "MATCH (descendant:Symbol)-[:{}* 1..{}]->(root:Symbol) \
-             WHERE root.id = '{}' \
+            "MATCH (descendant:Symbol)-[e:{}* 1..{} {each_hop}]->(root:Symbol) \
+             WHERE root.id = '{}' AND {in_view} \
              RETURN descendant.id, descendant.name, descendant.kind, descendant.file",
             rel, max_depth, esc
         );
@@ -394,12 +421,16 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     /// indexing), not by extraction directly.
     pub fn get_test_coverage(&self) -> Result<TestCoverage> {
         // Testable kinds
-        let q_covered = "MATCH (s:Symbol)-[:TESTED_BY]->(t:Symbol) \
-                         WHERE s.kind IN ['Function','Method','Class','Struct','Trait','Interface'] \
-                         RETURN DISTINCT s.id, s.name, s.kind, s.file, t.id";
+        let in_view = self.scope.holds_all(&["s", "r"]);
+        let q_covered = format!(
+            "MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol) \
+             WHERE s.kind IN ['Function','Method','Class','Struct','Trait','Interface'] \
+             AND {in_view} \
+             RETURN DISTINCT s.id, s.name, s.kind, s.file, t.id"
+        );
         let r = self
             .exec
-            .query_rows(q_covered)
+            .query_rows(&q_covered)
             .map_err(|e| anyhow::anyhow!("query failed: {e}"))?;
         let mut covered = Vec::new();
         for row in r {
@@ -414,14 +445,19 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             }
         }
 
-        let q_uncovered = "MATCH (s:Symbol) \
-                           WHERE s.kind IN ['Function','Method','Class','Struct','Trait','Interface'] \
-                           AND NOT EXISTS { MATCH (s)-[:TESTED_BY]->(:Symbol) } \
-                           RETURN s.id, s.name, s.kind, s.file \
-                           ORDER BY s.file, s.start_line";
+        let in_view = self.scope.holds("s");
+        let in_view_edge = self.scope.holds("tb");
+        let q_uncovered = format!(
+            "MATCH (s:Symbol) \
+             WHERE s.kind IN ['Function','Method','Class','Struct','Trait','Interface'] \
+             AND {in_view} \
+             AND NOT EXISTS {{ MATCH (s)-[tb:TESTED_BY]->(:Symbol) WHERE {in_view_edge} }} \
+             RETURN s.id, s.name, s.kind, s.file \
+             ORDER BY s.file, s.start_line"
+        );
         let r2 = self
             .exec
-            .query_rows(q_uncovered)
+            .query_rows(&q_uncovered)
             .map_err(|e| anyhow::anyhow!("query failed: {e}"))?;
         let mut uncovered = Vec::new();
         for row in r2 {
@@ -450,8 +486,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     pub fn cross_cutting_for(&self, symbol_id: &str) -> Result<Vec<(String, String)>> {
         let esc = crate::escape_str(symbol_id);
+        let in_view = self.scope.holds_all(&["s", "c"]);
         let result = self.exec.query_rows(&format!(
-            "MATCH (s:Symbol)-[:HAS_CONCERN]->(c:Concern) WHERE s.id = '{}' RETURN c.kind, c.detail",
+            "MATCH (s:Symbol)-[:HAS_CONCERN]->(c:Concern) WHERE s.id = '{}' AND {in_view} RETURN c.kind, c.detail",
             esc
         )).map_err(|e| anyhow::anyhow!("cross_cutting query failed: {e}"))?;
 
@@ -492,20 +529,35 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0))
         };
+        let nodes = |label: &str| -> Result<u64> {
+            let in_view = self.scope.holds("n");
+            count(&format!(
+                "MATCH (n:{label}) WHERE {in_view} RETURN count(n)"
+            ))
+        };
+        let edges = |table: &str| -> Result<u64> {
+            let in_view = self.scope.holds("r");
+            count(&format!(
+                "MATCH ()-[r:{table}]->() WHERE {in_view} RETURN count(r)"
+            ))
+        };
         Ok(super::GraphStats {
-            symbols: count("MATCH (s:Symbol) RETURN count(s)")?,
-            modules: count("MATCH (m:Module) RETURN count(m)")?,
-            files: count("MATCH (f:File) RETURN count(f)")?,
-            folders: count("MATCH (d:Folder) RETURN count(d)")?,
-            calls: count("MATCH ()-[r:CALLS]->() RETURN count(r)")?,
-            inherits: count("MATCH ()-[r:INHERITS]->() RETURN count(r)")?,
-            contains: count("MATCH ()-[r:CONTAINS]->() RETURN count(r)")?,
+            symbols: nodes("Symbol")?,
+            modules: nodes("Module")?,
+            files: nodes("File")?,
+            folders: nodes("Folder")?,
+            calls: edges("CALLS")?,
+            inherits: edges("INHERITS")?,
+            contains: edges("CONTAINS")?,
         })
     }
 
     /// `file -> content_hash` for every indexed module.
     pub fn get_file_hashes(&self) -> Result<std::collections::HashMap<String, String>> {
-        let rows = self.raw_query("MATCH (m:Module) RETURN m.file, m.content_hash")?;
+        let in_view = self.scope.holds("m");
+        let rows = self.raw_query(&format!(
+            "MATCH (m:Module) WHERE {in_view} RETURN m.file, m.content_hash"
+        ))?;
         Ok(rows
             .into_iter()
             .filter(|r| r.len() >= 2)
@@ -515,7 +567,10 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     /// Every symbol as `(name, id, file, kind)` -- used by resolve_calls.
     pub fn get_all_symbols(&self) -> Result<Vec<(String, String, String, String)>> {
-        let rows = self.raw_query("MATCH (s:Symbol) RETURN s.name, s.id, s.file, s.kind")?;
+        let in_view = self.scope.holds("s");
+        let rows = self.raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN s.name, s.id, s.file, s.kind"
+        ))?;
         Ok(rows
             .into_iter()
             .filter(|r| r.len() >= 4)
@@ -526,9 +581,10 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     /// All symbols with 7 columns in fixed order:
     /// `[id, name, kind, file, docstring, start_line, end_line]`.
     pub fn get_symbols_for_search(&self) -> Result<Vec<Vec<String>>> {
-        self.raw_query(
-            "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line",
-        )
+        let in_view = self.scope.holds("s");
+        self.raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line"
+        ))
     }
 
     // ── Reads moved down from `KuzuBackend` ──────────────────────────
@@ -542,8 +598,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     pub fn symbol_metadata(&self, id: &str) -> Result<Option<SymbolMeta>> {
         let eid = crate::escape_str(id);
+        let in_view = self.scope.holds("s");
         let meta_rows = self.raw_query(&format!(
-            "MATCH (s:Symbol) WHERE s.id = '{}' RETURN s.docstring, s.complexity",
+            "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.docstring, s.complexity",
             eid
         ))?;
         if meta_rows.is_empty() {
@@ -554,7 +611,7 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let complexity: u32 = row.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
 
         let parent_rows = self.raw_query(&format!(
-            "MATCH (parent)-[:CONTAINS]->(s:Symbol) WHERE s.id = '{}' RETURN parent.id, parent.name",
+            "MATCH (parent)-[:CONTAINS]->(s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN parent.id, parent.name",
             eid
         ))?;
         let (parent_id, parent_name) = if let Some(pr) = parent_rows.first() {
@@ -572,8 +629,12 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     pub fn get_architecture_stats(&self) -> Result<ArchitectureStats> {
-        let lang_rows =
-            self.raw_query("MATCH (m:Module) RETURN m.language, count(m) ORDER BY count(m) DESC")?;
+        let in_view = self.scope.holds("s");
+        let in_view_m = self.scope.holds("m");
+        let in_view_r = self.scope.holds("r");
+        let lang_rows = self.raw_query(&format!(
+            "MATCH (m:Module) WHERE {in_view_m} RETURN m.language, count(m) ORDER BY count(m) DESC"
+        ))?;
         let languages: Vec<LanguageCount> = lang_rows
             .into_iter()
             .filter_map(|r| {
@@ -584,8 +645,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             })
             .collect();
 
-        let kind_rows =
-            self.raw_query("MATCH (s:Symbol) RETURN s.kind, count(s) ORDER BY count(s) DESC")?;
+        let kind_rows = self.raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN s.kind, count(s) ORDER BY count(s) DESC"
+        ))?;
         let kind_counts: Vec<KindCount> = kind_rows
             .into_iter()
             .filter_map(|r| {
@@ -596,9 +658,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             })
             .collect();
 
-        let hotspot_rows = self.raw_query(
-            "MATCH (s:Symbol) RETURN s.file, count(s) AS cnt ORDER BY cnt DESC LIMIT 10",
-        )?;
+        let hotspot_rows = self.raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN s.file, count(s) AS cnt ORDER BY cnt DESC LIMIT 10"
+        ))?;
         let hotspot_files: Vec<FileHotspot> = hotspot_rows
             .into_iter()
             .filter_map(|r| {
@@ -609,11 +671,11 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             })
             .collect();
 
-        let hub_rows = self.raw_query(
-            "MATCH ()-[r:CALLS]->(s:Symbol) \
+        let hub_rows = self.raw_query(&format!(
+            "MATCH ()-[r:CALLS]->(s:Symbol) WHERE {in_view_r} \
              RETURN s.name, s.file, count(r) AS calls, s.id, s.kind \
-             ORDER BY calls DESC LIMIT 10",
-        )?;
+             ORDER BY calls DESC LIMIT 10"
+        ))?;
         let hub_functions: Vec<HubFunction> = hub_rows
             .into_iter()
             .filter_map(|r| {
@@ -627,11 +689,13 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             })
             .collect();
 
-        let entry_rows = self.raw_query(
-            "MATCH (s:Symbol)-[:CALLS]->() WHERE s.kind IN ['Function', 'Method'] \
-             AND NOT EXISTS { MATCH ()-[:CALLS]->(s) } \
-             RETURN DISTINCT s.id, s.name, s.kind, s.file ORDER BY s.file, s.name LIMIT 20",
-        )?;
+        let in_view_inbound = self.scope.holds("inbound");
+        let entry_rows = self.raw_query(&format!(
+            "MATCH (s:Symbol)-[r:CALLS]->() WHERE s.kind IN ['Function', 'Method'] \
+             AND {in_view} AND {in_view_r} \
+             AND NOT EXISTS {{ MATCH ()-[inbound:CALLS]->(s) WHERE {in_view_inbound} }} \
+             RETURN DISTINCT s.id, s.name, s.kind, s.file ORDER BY s.file, s.name LIMIT 20"
+        ))?;
         let entry_points: Vec<DeadCodeRow> = entry_rows
             .into_iter()
             .filter_map(|r| {
@@ -654,18 +718,22 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     pub fn get_complexity_ranking(&self, file_filter: Option<&str>) -> Result<Vec<ComplexityRow>> {
+        let in_view = self.scope.holds("s");
         let cypher = if let Some(f) = file_filter {
             format!(
                 "MATCH (s:Symbol) WHERE (s.kind = 'Function' OR s.kind = 'Method' OR s.kind = 'Test') \
+                 AND {in_view} \
                  AND s.file CONTAINS '{}' RETURN s.name, s.file, s.start_line, s.complexity, s.id, s.kind \
                  ORDER BY s.complexity DESC",
                 crate::escape_str(f)
             )
         } else {
-            "MATCH (s:Symbol) WHERE (s.kind = 'Function' OR s.kind = 'Method' OR s.kind = 'Test') \
-             RETURN s.name, s.file, s.start_line, s.complexity, s.id, s.kind \
-             ORDER BY s.complexity DESC"
-                .to_string()
+            format!(
+                "MATCH (s:Symbol) WHERE (s.kind = 'Function' OR s.kind = 'Method' OR s.kind = 'Test') \
+                 AND {in_view} \
+                 RETURN s.name, s.file, s.start_line, s.complexity, s.id, s.kind \
+                 ORDER BY s.complexity DESC"
+            )
         };
         let rows = self.raw_query(&cypher)?;
         Ok(rows
@@ -684,7 +752,10 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     pub fn list_indexed_files(&self) -> Result<Vec<String>> {
-        let rows = self.raw_query("MATCH (s:Symbol) RETURN DISTINCT s.file ORDER BY s.file")?;
+        let in_view = self.scope.holds("s");
+        let rows = self.raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN DISTINCT s.file ORDER BY s.file"
+        ))?;
         Ok(rows
             .into_iter()
             .filter_map(|r| r.into_iter().next())
@@ -692,11 +763,14 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     pub fn find_uncalled_symbols(&self) -> Result<Vec<DeadCodeRow>> {
-        let rows = self.raw_query(
+        let in_view = self.scope.holds("s");
+        let in_view_inbound = self.scope.holds("inbound");
+        let rows = self.raw_query(&format!(
             "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] \
-             AND NOT EXISTS { MATCH ()-[:CALLS]->(s) } \
-             RETURN s.id, s.name, s.kind, s.file ORDER BY s.file, s.name",
-        )?;
+             AND {in_view} \
+             AND NOT EXISTS {{ MATCH ()-[inbound:CALLS]->(s) WHERE {in_view_inbound} }} \
+             RETURN s.id, s.name, s.kind, s.file ORDER BY s.file, s.name"
+        ))?;
         Ok(rows
             .into_iter()
             .filter_map(|r| {
@@ -714,17 +788,20 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         &self,
         kind_filter: Option<&[&str]>,
     ) -> Result<Vec<SymbolWithDocstring>> {
+        let in_view = self.scope.holds("s");
         let cypher = if let Some(kinds) = kind_filter {
             let cond: Vec<String> = kinds
                 .iter()
                 .map(|k| format!("s.kind = '{}'", crate::escape_str(k)))
                 .collect();
             format!(
-                "MATCH (s:Symbol) WHERE ({}) RETURN s.id, s.name, s.kind, s.file, s.docstring",
+                "MATCH (s:Symbol) WHERE ({}) AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring",
                 cond.join(" OR ")
             )
         } else {
-            "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring".to_string()
+            format!(
+                "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring"
+            )
         };
         let rows = self.raw_query(&cypher)?;
         Ok(rows
@@ -745,8 +822,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         use std::collections::HashMap;
 
         let esc = file.replace('\'', "\\'");
+        let in_view = self.scope.holds("s");
         let query = format!(
-            "MATCH (s:Symbol) WHERE s.file = '{esc}' \
+            "MATCH (s:Symbol) WHERE s.file = '{esc}' AND {in_view} \
              RETURN s.id, s.name, s.kind, s.start_line, s.end_line, s.complexity, s.parameters, s.return_type, s.visibility, s.parent \
              ORDER BY s.start_line"
         );
@@ -767,7 +845,7 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         }
 
         let stmt_query = format!(
-            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{esc}' \
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{esc}' AND {in_view} \
              RETURN s.id, count(st) ORDER BY s.id"
         );
         let mut stmt_counts: HashMap<String, usize> = HashMap::new();
@@ -781,7 +859,7 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         }
 
         let nesting_query = format!(
-            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{esc}' \
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{esc}' AND {in_view} \
              RETURN s.id, max(st.depth) ORDER BY s.id"
         );
         let mut nesting: HashMap<String, u32> = HashMap::new();
@@ -829,13 +907,16 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let example_test = self.find_example_test(file_filter)?;
         let templates = test_templates_for(&framework, test_type);
 
-        let q = String::from(
+        let in_view = self.scope.holds("s");
+        let in_view_edge = self.scope.holds("tb");
+        let q = format!(
             "MATCH (s:Symbol) \
              WHERE s.kind IN ['Function','Method','Class','Struct','Trait','Interface'] \
-             AND NOT EXISTS { MATCH (s)-[:TESTED_BY]->(:Symbol) } \
+             AND {in_view} \
+             AND NOT EXISTS {{ MATCH (s)-[tb:TESTED_BY]->(:Symbol) WHERE {in_view_edge} }} \
              RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line, \
                     s.visibility, s.parameters, s.return_type, s.complexity \
-             ORDER BY s.complexity DESC, s.file, s.start_line",
+             ORDER BY s.complexity DESC, s.file, s.start_line"
         );
         let result = self
             .exec
@@ -901,10 +982,13 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     fn detect_test_framework(&self) -> Result<String> {
-        let q = "MATCH (s:Symbol) WHERE s.kind = 'Test' RETURN s.docstring LIMIT 20";
+        let in_view = self.scope.holds("s");
+        let q = format!(
+            "MATCH (s:Symbol) WHERE s.kind = 'Test' AND {in_view} RETURN s.docstring LIMIT 20"
+        );
         let result = self
             .exec
-            .query_rows(q)
+            .query_rows(&q)
             .map_err(|e| anyhow::anyhow!("detect_test_framework failed: {e}"))?;
 
         let mut frameworks = std::collections::HashMap::new();
@@ -937,8 +1021,11 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             return Ok(fw.to_string());
         }
 
-        let q2 = "MATCH (d:Dependency) WHERE d.is_dev = true RETURN d.name LIMIT 100";
-        if let Ok(r2) = self.exec.query_rows(q2) {
+        let in_view_d = self.scope.holds("d");
+        let q2 = format!(
+            "MATCH (d:Dependency) WHERE d.is_dev = true AND {in_view_d} RETURN d.name LIMIT 100"
+        );
+        if let Ok(r2) = self.exec.query_rows(&q2) {
             for row in r2 {
                 let dep = row.first().cloned().unwrap_or_default();
                 match dep.as_str() {
@@ -975,9 +1062,11 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             }
         }
 
-        let q3 = "MATCH (s:Symbol) WHERE s.kind = 'Test' \
-                   RETURN s.language, count(s) ORDER BY count(s) DESC LIMIT 1";
-        if let Ok(r3) = self.exec.query_rows(q3) {
+        let q3 = format!(
+            "MATCH (s:Symbol) WHERE s.kind = 'Test' AND {in_view} \
+             RETURN s.language, count(s) ORDER BY count(s) DESC LIMIT 1"
+        );
+        if let Ok(r3) = self.exec.query_rows(&q3) {
             if let Some(row) = r3.first() {
                 let lang = row.first().cloned().unwrap_or_default();
                 let fw = match lang.as_str() {
@@ -1011,16 +1100,18 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     fn find_example_test(&self, file_filter: Option<&str>) -> Result<Option<ExampleTest>> {
+        let in_view = self.scope.holds("s");
         let q = if let Some(f) = file_filter {
             format!(
-                "MATCH (s:Symbol) WHERE s.kind = 'Test' AND s.file CONTAINS '{}' \
+                "MATCH (s:Symbol) WHERE s.kind = 'Test' AND s.file CONTAINS '{}' AND {in_view} \
                  RETURN s.id, s.name, s.file, s.start_line, s.end_line LIMIT 1",
                 f.replace('\'', "\\'")
             )
         } else {
-            "MATCH (s:Symbol) WHERE s.kind = 'Test' \
-             RETURN s.id, s.name, s.file, s.start_line, s.end_line LIMIT 1"
-                .to_string()
+            format!(
+                "MATCH (s:Symbol) WHERE s.kind = 'Test' AND {in_view} \
+                 RETURN s.id, s.name, s.file, s.start_line, s.end_line LIMIT 1"
+            )
         };
 
         let result = self
@@ -1060,16 +1151,25 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 /// A free function taking a connection, not a `GraphQuery` method: this is
 /// the only write that ever lived on that type, and `GraphQuery` now runs on
 /// a read-only executor that would refuse it.
-pub fn derive_tested_by_edges(conn: &GatedConnection) -> Result<usize> {
-    let _ = conn.query("MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol) DELETE r");
-    conn.query(
-        "MATCH (t:Symbol)-[:CALLS]->(s:Symbol) \
-         WHERE t.kind = 'Test' AND s.kind <> 'Test' \
-         CREATE (s)-[:TESTED_BY]->(t)",
-    )
+///
+/// It replaces the edges of `scope` and leaves every other view's alone.
+pub fn derive_tested_by_edges(conn: &GatedConnection, scope: Scope) -> Result<usize> {
+    let in_view = scope.holds("r");
+    let in_view_call = scope.holds_all(&["t", "c"]);
+    let views = scope.bit();
+    let _ = conn.query(&format!(
+        "MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol) WHERE {in_view} DELETE r"
+    ));
+    conn.query(&format!(
+        "MATCH (t:Symbol)-[c:CALLS]->(s:Symbol) \
+         WHERE t.kind = 'Test' AND s.kind <> 'Test' AND {in_view_call} \
+         CREATE (s)-[:TESTED_BY {{views: {views}}}]->(t)"
+    ))
     .map_err(|e| anyhow::anyhow!("derive TESTED_BY failed: {e}"))?;
     let mut r = conn
-        .query("MATCH ()-[r:TESTED_BY]->() RETURN count(r)")
+        .query(&format!(
+            "MATCH ()-[r:TESTED_BY]->() WHERE {in_view} RETURN count(r)"
+        ))
         .map_err(|e| anyhow::anyhow!("count TESTED_BY failed: {e}"))?;
     let count = r
         .next()

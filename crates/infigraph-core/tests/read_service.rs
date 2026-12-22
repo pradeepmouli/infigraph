@@ -220,7 +220,7 @@ fn remote_exec_satisfies_query_exec_against_a_live_service() {
     assert_eq!(rows, vec![vec!["a.rs".to_string()]]);
 
     // And the point of the trait: a real `GraphQuery` runs over it unchanged.
-    let q = infigraph_core::graph::GraphQuery::new_with(exec);
+    let q = infigraph_core::graph::GraphQuery::new_with(exec, infigraph_core::graph::Scope::SOLE);
     let via_graph_query = q.raw_query("MATCH (f:File) RETURN f.id").unwrap();
     assert_eq!(via_graph_query, rows);
 

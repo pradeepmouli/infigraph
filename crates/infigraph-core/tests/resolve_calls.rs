@@ -84,7 +84,14 @@ impl TestEnv {
         {
             let conn = store.connection().unwrap();
             let lock = store.write_lock().unwrap();
-            store.upsert_all_bulk(&conn, extractions, &lock).unwrap();
+            store
+                .upsert_all_bulk(
+                    &conn,
+                    extractions,
+                    &lock,
+                    infigraph_core::graph::Scope::SOLE,
+                )
+                .unwrap();
         }
         Self { _dir: dir, store }
     }
@@ -131,7 +138,13 @@ fn test_resolve_cross_file_call() {
     ];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert_eq!(stats.total_calls, 1, "one dangling call");
     assert_eq!(stats.resolved, 1, "should resolve to auth.py::authenticate");
@@ -155,7 +168,13 @@ fn test_resolve_no_dangling_calls() {
     }];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert_eq!(stats.total_calls, 0, "no dangling calls");
     assert_eq!(stats.resolved, 0);
@@ -218,13 +237,19 @@ fn test_resolve_receiver_aware() {
     ];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert_eq!(stats.resolved, 1, "should resolve User.save()");
 
     // Verify it resolved to User::save, not Admin::save
     let conn = env.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let callees = q.callees_of("main.py::handler").unwrap();
     assert!(
         callees.iter().any(|c| c.contains("User::save")),
@@ -263,7 +288,13 @@ fn test_resolve_receiver_with_no_local_symbol_becomes_external_call() {
     }];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert_eq!(
         stats.resolved, 0,
@@ -346,12 +377,18 @@ fn test_resolve_import_scope_preference() {
     ];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert_eq!(stats.resolved, 1);
 
     let conn = env.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let callees = q.callees_of("main.py::run").unwrap();
     assert!(
         callees.iter().any(|c| c.contains("utils.py")),
@@ -401,11 +438,19 @@ fn test_resolve_incremental_uses_full_graph() {
     {
         let conn = env.store.connection().unwrap();
         let lock = env.store.write_lock().unwrap();
-        env.store.upsert_all_bulk(&conn, &new_files, &lock).unwrap();
+        env.store
+            .upsert_all_bulk(&conn, &new_files, &lock, infigraph_core::graph::Scope::SOLE)
+            .unwrap();
     }
 
     // resolve_calls_incremental uses get_all_symbols() from the full graph
-    let stats = resolve::resolve_calls_incremental(&env.store, &new_files, None).unwrap();
+    let stats = resolve::resolve_calls_incremental(
+        &env.store,
+        &new_files,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(stats.resolved, 1, "should resolve helper from full graph");
 }
 
@@ -450,7 +495,13 @@ fn test_resolve_cross_file_inheritance() {
     ];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert!(
         stats.inherits_resolved >= 1,
@@ -458,7 +509,7 @@ fn test_resolve_cross_file_inheritance() {
     );
 
     let conn = env.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let hier = q.get_type_hierarchy("base.py::Animal", 3).unwrap();
     assert!(
         hier.descendants.iter().any(|d| d.name == "Dog"),
@@ -491,9 +542,14 @@ fn test_re_resolve_for_specific_files() {
 
     let env = TestEnv::new(&extractions);
 
-    let stats =
-        resolve::re_resolve_for_files(&env.store, &["a.py".to_string()], &extractions, None)
-            .unwrap();
+    let stats = resolve::re_resolve_for_files(
+        &env.store,
+        &["a.py".to_string()],
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert_eq!(stats.resolved, 1, "should re-resolve foo->bar");
 }
@@ -503,7 +559,13 @@ fn test_re_resolve_for_specific_files() {
 #[test]
 fn test_resolve_empty_extractions() {
     let env = TestEnv::new(&[]);
-    let stats = resolve::resolve_calls_incremental(&env.store, &[], None).unwrap();
+    let stats = resolve::resolve_calls_incremental(
+        &env.store,
+        &[],
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(stats.total_calls, 0);
     assert_eq!(stats.resolved, 0);
 }
@@ -567,11 +629,17 @@ fn test_resolve_class_method_calling_imported_function_no_duplicate_edge() {
     ];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(stats.resolved, 1);
 
     let conn = env.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let callees = q
         .callees_of("chat_service.py::ChatService::process_chat_request")
         .unwrap();
@@ -622,10 +690,16 @@ fn test_resolve_relative_import_with_name_collision() {
 
     let extractions = vec![risk_service, decoy, chat_service, messages_service];
     let env = TestEnv::new(&extractions);
-    resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     let conn = env.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let real_callers = q
         .callers_of("app/service/v3/services/risk_service.py::do_input_risk_screening")
         .unwrap();
@@ -724,14 +798,20 @@ fn test_resolve_same_file_bare_name_collision_prefers_own_class_method() {
     }];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(
         stats.unresolved, 0,
         "both calls should resolve, got stats: {stats:?}"
     );
 
     let conn = env.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let render_callees = q.callees_of("widget.py::Widget::render").unwrap();
     assert_eq!(
@@ -771,7 +851,13 @@ fn test_resolve_unresolvable_builtin() {
     }];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     assert_eq!(stats.total_calls, 1);
     assert_eq!(stats.unresolved, 1, "builtin call should be unresolved");
@@ -920,7 +1006,13 @@ fn test_learned_resolves_interface_dispatch() {
     // --- Without learned store: three ambiguous impls, no receiver, no import hint.
     // Resolver CANNOT disambiguate → call stays unresolved. This is the gap.
     let env = TestEnv::new(&extractions);
-    let stats_no_learn = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats_no_learn = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(stats_no_learn.total_calls, 1);
     assert_eq!(
         stats_no_learn.resolved, 0,
@@ -940,7 +1032,13 @@ fn test_learned_resolves_interface_dispatch() {
 
     // Re-resolve with learned patterns
     let env2 = TestEnv::new(&extractions);
-    let stats_learned = resolve::resolve_calls(&env2.store, &extractions, Some(&learned)).unwrap();
+    let stats_learned = resolve::resolve_calls(
+        &env2.store,
+        &extractions,
+        Some(&learned),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(stats_learned.total_calls, 1);
     assert_eq!(stats_learned.resolved, 1);
     assert_eq!(
@@ -950,7 +1048,7 @@ fn test_learned_resolves_interface_dispatch() {
 
     // Verify it resolved to the CORRECT impl, not just any impl
     let conn = env2.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let callees = q.callees_of("service.py::process_payment").unwrap();
     assert!(
         callees
@@ -1023,11 +1121,17 @@ fn self_call_resolves_to_the_method_on_its_own_type_not_a_same_named_sibling() {
     }];
 
     let env = TestEnv::new(&extractions);
-    let stats = resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    let stats = resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     assert_eq!(stats.resolved, 2, "both self-calls must resolve");
 
     let conn = env.store.connection().unwrap();
-    let q = infigraph_core::graph::GraphQuery::new(&conn);
+    let q = infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let alpha_callees = q.callees_of("shapes.rs::Alpha::hello").unwrap();
     assert!(
@@ -1057,7 +1161,7 @@ fn self_call_resolves_to_the_method_on_its_own_type_not_a_same_named_sibling() {
 /// What a function calls, as the ids the graph holds.
 fn callees_of(env: &TestEnv, id: &str) -> Vec<String> {
     let conn = env.store.connection().unwrap();
-    infigraph_core::graph::GraphQuery::new(&conn)
+    infigraph_core::graph::GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE)
         .callees_of(id)
         .unwrap()
         .iter()
@@ -1091,7 +1195,13 @@ function fourth() { const slice = 1; return slice; }
     let extractions = vec![extraction];
 
     let env = TestEnv::new(&extractions);
-    resolve::resolve_calls(&env.store, &extractions, None).unwrap();
+    resolve::resolve_calls(
+        &env.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
     let from_outer = callees_of(&env, "a.ts::outer");
     assert!(
