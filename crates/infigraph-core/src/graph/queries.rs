@@ -486,9 +486,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     pub fn cross_cutting_for(&self, symbol_id: &str) -> Result<Vec<(String, String)>> {
         let esc = crate::escape_str(symbol_id);
-        let in_view = self.scope.holds_all(&["s", "c"]);
+        let in_view = self.scope.holds_all(&["s", "e", "c"]);
         let result = self.exec.query_rows(&format!(
-            "MATCH (s:Symbol)-[:HAS_CONCERN]->(c:Concern) WHERE s.id = '{}' AND {in_view} RETURN c.kind, c.detail",
+            "MATCH (s:Symbol)-[e:HAS_CONCERN]->(c:Concern) WHERE s.id = '{}' AND {in_view} RETURN c.kind, c.detail",
             esc
         )).map_err(|e| anyhow::anyhow!("cross_cutting query failed: {e}"))?;
 
