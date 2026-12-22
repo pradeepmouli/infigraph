@@ -65,28 +65,117 @@ pub fn signature_of(signature_hash: &str) -> u64 {
     fnv1a64(signature_hash.as_bytes())
 }
 
-pub fn save(path: &Path, entries: &[BodyEntry]) -> Result<()> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for entry in entries {
-        payload.extend_from_slice(&(entry.id.len() as u32).to_le_bytes());
-        payload.extend_from_slice(entry.id.as_bytes());
-        payload.extend_from_slice(&entry.input_hash.to_le_bytes());
-        payload.extend_from_slice(&entry.signature.to_le_bytes());
-        payload.extend_from_slice(&entry.token_count.to_le_bytes());
-        for slot in entry.sketch {
-            payload.extend_from_slice(&slot.to_le_bytes());
+/// One entry of the file as it lies there: the fields an update decides by,
+/// and the bytes to copy when it keeps the entry. The vector is most of an
+/// entry and is only decoded by a reader that compares bodies.
+#[derive(Debug, Clone, Copy)]
+pub struct Stored<'a> {
+    pub id: &'a str,
+    pub input_hash: u64,
+    pub signature: u64,
+    token_count: u32,
+    /// `64 x u32`, little endian.
+    sketch: &'a [u8],
+    /// `dim x f32`, little endian.
+    embedding: &'a [u8],
+    /// The whole entry, as [`encode`] wrote it.
+    bytes: &'a [u8],
+}
+
+impl Stored<'_> {
+    pub fn is_embedded(&self) -> bool {
+        !self.embedding.is_empty()
+    }
+
+    pub fn embedding(&self) -> Vec<f32> {
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        self.embedding
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    /// Whether writing `entry` in this one's place would change nothing.
+    pub fn is(&self, entry: &BodyEntry) -> bool {
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        encode(entry, &mut bytes);
+        bytes == self.bytes
+    }
+
+    fn decode(&self) -> BodyEntry {
+        let mut sketch = [0u32; SKETCH_LEN];
+        for (slot, c) in sketch.iter_mut().zip(self.sketch.chunks(4)) {
+            *slot = u32::from_le_bytes(c.try_into().unwrap());
         }
-        payload.extend_from_slice(&(entry.embedding.len() as u32).to_le_bytes());
-        for v in &entry.embedding {
-            payload.extend_from_slice(&v.to_le_bytes());
+        BodyEntry {
+            id: self.id.to_string(),
+            input_hash: self.input_hash,
+            signature: self.signature,
+            token_count: self.token_count,
+            sketch,
+            embedding: self.embedding(),
         }
     }
-    let mut file = Vec::with_capacity(payload.len() + 13);
+}
+
+fn encode(entry: &BodyEntry, out: &mut Vec<u8>) {
+    out.extend_from_slice(&(entry.id.len() as u32).to_le_bytes());
+    out.extend_from_slice(entry.id.as_bytes());
+    out.extend_from_slice(&entry.input_hash.to_le_bytes());
+    out.extend_from_slice(&entry.signature.to_le_bytes());
+    out.extend_from_slice(&entry.token_count.to_le_bytes());
+    for slot in entry.sketch {
+        out.extend_from_slice(&slot.to_le_bytes());
+    }
+    out.extend_from_slice(&(entry.embedding.len() as u32).to_le_bytes());
+    for v in &entry.embedding {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+pub fn save(path: &Path, entries: &[BodyEntry]) -> Result<()> {
+    write(path, entries.len(), |out| {
+        for entry in entries {
+            encode(entry, out);
+        }
+    })
+}
+
+/// Writes the file from the entries in `kept`, byte for byte as they were
+/// read, and those in `new`, ordered by id. An id is in one of the two.
+pub fn save_merged(path: &Path, kept: &[Stored<'_>], new: &[BodyEntry]) -> Result<()> {
+    enum From<'a> {
+        Kept(&'a [u8]),
+        New(&'a BodyEntry),
+    }
+    let mut all: Vec<(&str, From)> = kept
+        .iter()
+        .map(|s| (s.id, From::Kept(s.bytes)))
+        .chain(new.iter().map(|e| (e.id.as_str(), From::New(e))))
+        .collect();
+    all.sort_unstable_by_key(|(id, _)| *id);
+    write(path, all.len(), |out| {
+        out.reserve(kept.iter().map(|s| s.bytes.len()).sum());
+        for (_, entry) in &all {
+            match entry {
+                From::Kept(bytes) => out.extend_from_slice(bytes),
+                From::New(entry) => encode(entry, out),
+            }
+        }
+    })
+}
+
+/// `entries` is what appends every entry; the header, the count and the
+/// checksum around them are written here.
+fn write(path: &Path, count: usize, entries: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
+    let mut file = Vec::new();
     file.extend_from_slice(&MAGIC);
     file.push(FORMAT_VERSION);
-    file.extend_from_slice(&payload);
-    file.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
+    let payload = file.len();
+    file.extend_from_slice(&(count as u32).to_le_bytes());
+    entries(&mut file);
+    let checksum = fnv1a64(&file[payload..]);
+    file.extend_from_slice(&checksum.to_le_bytes());
     atomic_write(path, &file).context("write the clone bodies sidecar")
 }
 
@@ -94,6 +183,12 @@ pub fn save(path: &Path, entries: &[BodyEntry]) -> Result<()> {
 /// corrupt file is an error, never a panic or a partial result.
 pub fn load(path: &Path) -> Result<Vec<BodyEntry>> {
     let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    Ok(entries(&data, path)?.iter().map(Stored::decode).collect())
+}
+
+/// [`load`] over the file's bytes, `path` naming them in errors, with every
+/// entry left where it is in them.
+pub fn entries<'a>(data: &'a [u8], path: &Path) -> Result<Vec<Stored<'a>>> {
     anyhow::ensure!(
         data.len() >= MAGIC.len() + 1 + 8 && data[..4] == MAGIC,
         "{} is not a clone bodies file",
@@ -118,31 +213,27 @@ pub fn load(path: &Path) -> Result<Vec<BodyEntry>> {
     let count = r.count(MIN_ENTRY_BYTES)?;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        let id = r.utf8_u32()?;
+        let start = r.position();
+        let id_len = r.u32()? as usize;
+        let id = std::str::from_utf8(r.bytes(id_len)?)
+            .context("clone bodies file: an id is not UTF-8")?;
         let input_hash = r.u64()?;
         let signature = r.u64()?;
         let token_count = r.u32()?;
-        let mut sketch = [0u32; SKETCH_LEN];
-        for slot in &mut sketch {
-            *slot = r.u32()?;
-        }
+        let sketch = r.bytes(4 * SKETCH_LEN)?;
         let dim = r.u32()? as usize;
         let float_bytes = dim
             .checked_mul(4)
             .context("clone bodies file: a dimension overflows")?;
-        #[allow(clippy::chunks_exact_to_as_chunks)]
-        let embedding = r
-            .bytes(float_bytes)?
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        entries.push(BodyEntry {
+        let embedding = r.bytes(float_bytes)?;
+        entries.push(Stored {
             id,
             input_hash,
             signature,
             token_count,
             sketch,
             embedding,
+            bytes: &payload[start..r.position()],
         });
     }
     Ok(entries)

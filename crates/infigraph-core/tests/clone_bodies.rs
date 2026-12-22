@@ -284,3 +284,65 @@ fn the_clone_report_leaves_a_symbol_with_no_body_span_out_of_its_counts() {
     assert!(!notes.contains("no body signal"), "{notes}");
     assert_eq!(report.symbols, 2, "{notes}");
 }
+
+fn sidecar(root: &Path) -> std::path::PathBuf {
+    root.join(".infigraph").join(BODIES_FILE)
+}
+
+/// An update copies the entries it keeps out of the file's bytes instead of
+/// decoding them. What it writes must be what a build from nothing writes.
+#[test]
+fn an_updated_file_is_byte_for_byte_the_one_built_from_nothing() {
+    let (dir, ig) = project(&[
+        ("a.py", TOTAL),
+        ("b.py", GRAND),
+        ("c.py", OTHER),
+        ("d.py", "def leaves(x):\n    return x - 1\n"),
+    ]);
+    update(&ig, dir.path(), &[]);
+
+    // One body changed, one function added, one file deleted, one untouched.
+    write(dir.path(), "a.py", &TOTAL.replace("item * 2", "item - 2"));
+    write(
+        dir.path(),
+        "c.py",
+        &format!("{OTHER}\ndef added(n):\n    return [n] * n\n"),
+    );
+    std::fs::remove_file(dir.path().join("d.py")).unwrap();
+    ig.index().unwrap();
+    update(&ig, dir.path(), &["a.py", "c.py"]);
+    let updated = std::fs::read(sidecar(dir.path())).unwrap();
+    let ids: Vec<String> = entries(dir.path()).into_keys().collect();
+    assert_eq!(ids.len(), 4, "total, grand, shout and added: {ids:?}");
+
+    std::fs::remove_file(sidecar(dir.path())).unwrap();
+    update(&ig, dir.path(), &[]);
+    let rebuilt = std::fs::read(sidecar(dir.path())).unwrap();
+    assert!(updated == rebuilt, "the two files differ");
+}
+
+/// An edit outside every body (here: a comment between functions) reindexes
+/// the file and changes nothing the sidecar holds.
+#[test]
+fn an_update_that_changes_no_body_leaves_the_file_alone() {
+    let (dir, ig) = project(&[("a.py", TOTAL), ("b.py", OTHER)]);
+    update(&ig, dir.path(), &[]);
+    let file = sidecar(dir.path());
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    write(dir.path(), "a.py", &format!("{TOTAL}\n# a note\n"));
+    ig.index().unwrap();
+    update(&ig, dir.path(), &["a.py"]);
+
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        before
+    );
+}
