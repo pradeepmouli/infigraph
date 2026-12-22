@@ -265,13 +265,16 @@ pub fn detect_cross_cutting(backend: &dyn GraphBackend) -> Result<Vec<ConcernMat
         // `stats()` do -- an unscoped MATCH leaks every repo's middleware/DI
         // edges in shared-Neo4j mode, since Symbol nodes carry no `repo`
         // property directly (only File nodes do).
+        let in_view = backend.scope().holds_all(&["a", "r"]);
         let query = if let Some(repo) = backend.repo_filter() {
             let r = repo.replace('\'', "\\'");
             format!(
-                "MATCH (f:File {{repo: '{r}'}})-[:DEFINES]->(a:Symbol)-[:{edge_kind}]->(b:Symbol) RETURN a.id, b.id"
+                "MATCH (f:File {{repo: '{r}'}})-[:DEFINES]->(a:Symbol)-[r:{edge_kind}]->(b:Symbol) WHERE {in_view} RETURN a.id, b.id"
             )
         } else {
-            format!("MATCH (a:Symbol)-[:{edge_kind}]->(b:Symbol) RETURN a.id, b.id")
+            format!(
+                "MATCH (a:Symbol)-[r:{edge_kind}]->(b:Symbol) WHERE {in_view} RETURN a.id, b.id"
+            )
         };
         if let Ok(rows) = backend.raw_query(&query) {
             for row in rows {

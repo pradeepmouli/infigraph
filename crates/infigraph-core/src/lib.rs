@@ -1372,8 +1372,9 @@ impl CodeIndex {
             format!("{rel}/")
         };
         let backend = self.backend().context("call init() first")?;
+        let in_view = backend.scope().holds("f");
         let rows = backend.raw_query(&format!(
-            "MATCH (f:File) WHERE f.id STARTS WITH '{}' RETURN f.id",
+            "MATCH (f:File) WHERE f.id STARTS WITH '{}' AND {in_view} RETURN f.id",
             prefix.replace('\'', "\\'")
         ))?;
         let count = rows.len();

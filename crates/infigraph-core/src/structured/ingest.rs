@@ -1,4 +1,5 @@
 use crate::graph::gated::GatedConnection;
+use crate::graph::Scope;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -9,6 +10,7 @@ pub fn ingest_data(
     conn: &GatedConnection<'_>,
     schema: &SchemaMeta,
     data: &[serde_json::Value],
+    scope: Scope,
 ) -> Result<IngestResult> {
     for ddl in schema.generate_ddl() {
         match conn.query(&ddl) {
@@ -67,7 +69,7 @@ pub fn ingest_data(
 
             for target in &targets {
                 let target_id = if edge.to_table == "Symbol" {
-                    resolve_symbol(conn, target).unwrap_or_else(|| {
+                    resolve_symbol(conn, target, scope).unwrap_or_else(|| {
                         eprintln!("[warn] unresolved symbol reference: '{}'", target);
                         target.clone()
                     })
@@ -133,10 +135,11 @@ pub fn ingest_data(
     })
 }
 
-fn resolve_symbol(conn: &GatedConnection<'_>, reference: &str) -> Option<String> {
+fn resolve_symbol(conn: &GatedConnection<'_>, reference: &str, scope: Scope) -> Option<String> {
     let esc = reference.replace('\'', "\\'");
+    let in_view = scope.holds("s");
     let query = format!(
-        "MATCH (s:Symbol) WHERE s.id = '{}' OR s.name = '{}' RETURN s.id LIMIT 1",
+        "MATCH (s:Symbol) WHERE (s.id = '{}' OR s.name = '{}') AND {in_view} RETURN s.id LIMIT 1",
         esc, esc
     );
     conn.query(&query)
@@ -148,6 +151,7 @@ pub fn ingest_directory(
     conn: &GatedConnection<'_>,
     schema: &SchemaMeta,
     dir_path: &Path,
+    scope: Scope,
 ) -> Result<IngestResult> {
     if !dir_path.is_dir() {
         bail!("'{}' is not a directory", dir_path.display());
@@ -167,7 +171,7 @@ pub fn ingest_directory(
         if !matches!(ext, "json" | "yaml" | "yml") {
             continue;
         }
-        let result = ingest_file(conn, schema, &path)?;
+        let result = ingest_file(conn, schema, &path, scope)?;
         total.nodes_created += result.nodes_created;
         total.edges_created += result.edges_created;
     }
@@ -179,6 +183,7 @@ pub fn ingest_file(
     conn: &GatedConnection<'_>,
     schema: &SchemaMeta,
     data_path: &Path,
+    scope: Scope,
 ) -> Result<IngestResult> {
     let content = std::fs::read_to_string(data_path)
         .with_context(|| format!("failed to read data file: {}", data_path.display()))?;
@@ -209,5 +214,5 @@ pub fn ingest_file(
         ),
     };
 
-    ingest_data(conn, schema, &data)
+    ingest_data(conn, schema, &data, scope)
 }

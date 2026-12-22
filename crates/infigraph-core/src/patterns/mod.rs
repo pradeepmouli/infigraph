@@ -145,14 +145,18 @@ fn strip_quotes(s: &str) -> String {
 
 fn detect_factory(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
     // Products may extend a base class or implement a contract.
-    let query = "\
-        MATCH (creator:Symbol)-[:CALLS]->(product:Symbol) \
-        WHERE creator.kind = 'Method' \
+    let in_view = backend.scope().holds_all(&["creator", "r"]);
+    let in_view_base = backend.scope().holds("base");
+    let query = format!(
+        "\
+        MATCH (creator:Symbol)-[r:CALLS]->(product:Symbol) \
+        WHERE creator.kind = 'Method' AND {in_view} \
         AND product.kind IN ['Class', 'Function'] \
-        AND EXISTS { MATCH (product)-[:INHERITS|IMPLEMENTS]->(:Symbol) } \
-        RETURN DISTINCT creator.parent, creator.name, creator.file, product.name, product.file";
+        AND EXISTS {{ MATCH (product)-[base:INHERITS|IMPLEMENTS]->(:Symbol) WHERE {in_view_base} }} \
+        RETURN DISTINCT creator.parent, creator.name, creator.file, product.name, product.file"
+    );
 
-    let rows = match backend.raw_query(query) {
+    let rows = match backend.raw_query(&query) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
@@ -227,13 +231,14 @@ fn detect_singleton(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
     let mut results: Vec<PatternMatch> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
+    let in_view = backend.scope().holds_all(&["cls", "method"]);
     for accessor in &singleton_names {
         let query = format!(
             "MATCH (cls:Symbol), (method:Symbol) \
              WHERE cls.kind = 'Class' \
              AND method.kind = 'Method' \
              AND method.parent = cls.name \
-             AND method.name = '{}' \
+             AND method.name = '{}' AND {in_view} \
              RETURN DISTINCT cls.name, cls.file, method.name",
             accessor
         );
@@ -284,18 +289,21 @@ fn detect_singleton(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
 
 fn detect_observer(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
     // Step 1: find methods whose names suggest registration of listeners
-    let register_query = "\
+    let in_view = backend.scope().holds("reg");
+    let register_query = format!(
+        "\
         MATCH (reg:Symbol) \
-        WHERE reg.kind = 'Method' \
+        WHERE reg.kind = 'Method' AND {in_view} \
         AND (reg.name CONTAINS 'register' \
              OR reg.name CONTAINS 'subscribe' \
              OR reg.name CONTAINS 'add_listener' \
              OR reg.name CONTAINS 'addEventListener' \
              OR reg.name CONTAINS 'addObserver' \
              OR reg.name CONTAINS 'on_') \
-        RETURN DISTINCT reg.parent, reg.name, reg.file";
+        RETURN DISTINCT reg.parent, reg.name, reg.file"
+    );
 
-    let reg_rows = match backend.raw_query(register_query) {
+    let reg_rows = match backend.raw_query(&register_query) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
@@ -319,17 +327,20 @@ fn detect_observer(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
     }
 
     // Step 2: check which of those classes also have notify-like methods
-    let notify_query = "\
+    let in_view = backend.scope().holds("n");
+    let notify_query = format!(
+        "\
         MATCH (n:Symbol) \
-        WHERE n.kind = 'Method' \
+        WHERE n.kind = 'Method' AND {in_view} \
         AND (n.name CONTAINS 'notify' \
              OR n.name CONTAINS 'emit' \
              OR n.name CONTAINS 'publish' \
              OR n.name CONTAINS 'dispatch' \
              OR n.name CONTAINS 'fire') \
-        RETURN DISTINCT n.parent, n.name, n.file";
+        RETURN DISTINCT n.parent, n.name, n.file"
+    );
 
-    let notify_rows = match backend.raw_query(notify_query) {
+    let notify_rows = match backend.raw_query(&notify_query) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
@@ -384,12 +395,15 @@ fn detect_observer(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
 fn detect_strategy(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
     // Kuzu/lbug may not support WITH + aggregation well, so fetch all
     // inheritance and implementation edges and aggregate in Rust.
-    let query = "\
-        MATCH (impl:Symbol)-[:INHERITS|IMPLEMENTS]->(iface:Symbol) \
-        WHERE iface.kind IN ['Class', 'Interface', 'Trait'] \
-        RETURN DISTINCT iface.name, iface.file, impl.name, impl.file";
+    let in_view = backend.scope().holds_all(&["iface", "r"]);
+    let query = format!(
+        "\
+        MATCH (impl:Symbol)-[r:INHERITS|IMPLEMENTS]->(iface:Symbol) \
+        WHERE iface.kind IN ['Class', 'Interface', 'Trait'] AND {in_view} \
+        RETURN DISTINCT iface.name, iface.file, impl.name, impl.file"
+    );
 
-    let rows = match backend.raw_query(query) {
+    let rows = match backend.raw_query(&query) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
@@ -453,17 +467,21 @@ fn detect_strategy(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
 // A class that inherits from X AND calls methods on the base type.
 
 fn detect_decorator(backend: &dyn GraphBackend) -> Vec<PatternMatch> {
-    let query = "\
-        MATCH (decorator:Symbol)-[:INHERITS|IMPLEMENTS]->(base:Symbol) \
-        WHERE decorator.kind = 'Class' \
+    let in_view = backend.scope().holds_all(&["decorator", "r"]);
+    let in_view_call = backend.scope().holds("c");
+    let query = format!(
+        "\
+        MATCH (decorator:Symbol)-[r:INHERITS|IMPLEMENTS]->(base:Symbol) \
+        WHERE decorator.kind = 'Class' AND {in_view} \
         AND base.kind IN ['Class', 'Interface', 'Trait'] \
-        AND EXISTS { \
-            MATCH (decorator)-[:CALLS]->(base_method:Symbol) \
-            WHERE base_method.parent = base.name \
-        } \
-        RETURN DISTINCT decorator.name, decorator.file, base.name, base.file";
+        AND EXISTS {{ \
+            MATCH (decorator)-[c:CALLS]->(base_method:Symbol) \
+            WHERE base_method.parent = base.name AND {in_view_call} \
+        }} \
+        RETURN DISTINCT decorator.name, decorator.file, base.name, base.file"
+    );
 
-    let rows = match backend.raw_query(query) {
+    let rows = match backend.raw_query(&query) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };

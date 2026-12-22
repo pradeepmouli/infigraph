@@ -946,6 +946,10 @@ pub struct GraphStore {
     /// statements may start a mid-write fold, since any other thread may hold a
     /// transaction this fold would wait on.
     writer_thread: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+    /// Whether this graph's tables had the `views` column when it was opened: always for a
+    /// writer, which migrates on open, and for a reader only when a writer of this schema
+    /// has opened the graph before. See [`GraphStore::sole_scope`].
+    has_views: bool,
     /// When a mid-write fold was last attempted (unix ms), to rate-limit retries.
     last_mid_fold_ms: std::sync::atomic::AtomicU64,
     /// WAL size at which a long write folds mid-write; [`MID_WRITE_FOLD_WAL_BYTES`]
@@ -1172,6 +1176,7 @@ impl GraphStore {
             _rw_guard: Some(RwDatabaseGuard::new(path)),
             lock_path,
             db_path: path.to_path_buf(),
+            has_views: true,
             fold_failure: std::sync::OnceLock::new(),
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
@@ -1191,6 +1196,20 @@ impl GraphStore {
         }
         drop(lock);
         Ok(store)
+    }
+
+    /// The scope of a handle on this store while a store has one view.
+    ///
+    /// [`Scope::SOLE`], except on a graph an older build wrote that this process opened
+    /// read-only: a read does not migrate, so that graph has no `views` column and every
+    /// scoped statement would fail to bind. It has one view by construction, so its
+    /// handles read all of it with [`Scope::UNSCOPED`] until a writer migrates it.
+    pub fn sole_scope(&self) -> Scope {
+        if self.has_views {
+            Scope::SOLE
+        } else {
+            Scope::UNSCOPED
+        }
     }
 
     /// Directory containing the graph database files. Used for disk-space
@@ -1281,11 +1300,13 @@ impl GraphStore {
             )
         })?;
         refuse_newer_schema(&db, path)?;
+        let has_views = read_stored_schema_version(&db) >= super::schema::VIEWS_SINCE_SCHEMA;
         Ok(Self {
             db,
             _rw_guard: None,
             lock_path,
             db_path: path.to_path_buf(),
+            has_views,
             fold_failure: std::sync::OnceLock::new(),
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),

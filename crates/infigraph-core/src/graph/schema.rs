@@ -193,6 +193,10 @@ pub const MIGRATIONS: &[&str] = &[
 /// the file lacks (`tests/engine_scope_assumptions.rs`), so it must not write this graph.
 pub const SCHEMA_VERSION: i64 = 2;
 
+/// The first [`SCHEMA_VERSION`] whose tables all carry `views`. A graph stamped below it
+/// has no such column until a writer opens it.
+pub const VIEWS_SINCE_SCHEMA: i64 = 2;
+
 /// Kuzu schema DDL for the infigraph graph.
 pub const CREATE_SCHEMA: &[&str] = &[
     // Node tables

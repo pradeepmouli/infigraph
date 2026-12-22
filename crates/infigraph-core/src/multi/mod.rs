@@ -355,8 +355,10 @@ impl Registry {
             let mut prism = CodeIndex::open(&entry.path, LanguageRegistry::new())?;
             prism.init()?;
 
+            // The text is the caller's, so each repo's own scope goes in where it
+            // says `$view_bit`: one repo's bit means nothing in another's graph.
             let backend = prism.backend().context("graph not initialized")?;
-            let query_result = backend.raw_query(cypher);
+            let query_result = backend.caller_query(cypher);
 
             match query_result {
                 Ok(rows) => {
@@ -395,11 +397,17 @@ pub fn extract_contracts(
         .map(|ns| format!(" AND s.file STARTS WITH '{}/'", crate::escape_str(ns)))
         .unwrap_or_default();
 
+    let in_view = prism
+        .backend()
+        .context("graph not initialized")?
+        .scope()
+        .holds("s");
+
     // 1. Route symbols (call-expression routes: Express, Gin, Django, etc.)
     let route_rows = raw_query_prism(
         prism,
         &format!(
-            "MATCH (s:Symbol) WHERE s.kind = 'Route'{} RETURN s.id, s.name, s.kind, s.file, s.docstring",
+            "MATCH (s:Symbol) WHERE s.kind = 'Route'{} AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring",
             ns_clause
         ),
     )?;
@@ -420,7 +428,7 @@ pub fn extract_contracts(
 
     // 2. Decorated functions with route info in docstring
     let decorated_rows = raw_query_prism(prism, &format!(
-        "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND s.docstring IS NOT NULL AND (s.docstring CONTAINS '@app.route' OR s.docstring CONTAINS '@app.get' OR s.docstring CONTAINS '@app.post' OR s.docstring CONTAINS '@router.get' OR s.docstring CONTAINS '@router.post' OR s.docstring CONTAINS '@router.put' OR s.docstring CONTAINS '@router.delete' OR s.docstring CONTAINS '@router.patch' OR s.docstring CONTAINS '#[get' OR s.docstring CONTAINS '#[post' OR s.docstring CONTAINS '@GetMapping' OR s.docstring CONTAINS '@PostMapping' OR s.docstring CONTAINS '@RequestMapping' OR s.docstring CONTAINS 'MapGet' OR s.docstring CONTAINS 'MapPost'){} RETURN s.id, s.name, s.kind, s.file, s.docstring",
+        "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND s.docstring IS NOT NULL AND (s.docstring CONTAINS '@app.route' OR s.docstring CONTAINS '@app.get' OR s.docstring CONTAINS '@app.post' OR s.docstring CONTAINS '@router.get' OR s.docstring CONTAINS '@router.post' OR s.docstring CONTAINS '@router.put' OR s.docstring CONTAINS '@router.delete' OR s.docstring CONTAINS '@router.patch' OR s.docstring CONTAINS '#[get' OR s.docstring CONTAINS '#[post' OR s.docstring CONTAINS '@GetMapping' OR s.docstring CONTAINS '@PostMapping' OR s.docstring CONTAINS '@RequestMapping' OR s.docstring CONTAINS 'MapGet' OR s.docstring CONTAINS 'MapPost'){} AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring",
         ns_clause
     ))?;
     let mut prefix_cache: std::collections::HashMap<String, String> =
@@ -460,7 +468,7 @@ pub fn extract_contracts(
     let svc_rows = raw_query_prism(
         prism,
         &format!(
-            "MATCH (s:Symbol) WHERE s.kind = 'Class' AND s.file ENDS WITH '.proto'{} RETURN s.name, s.file, s.id",
+            "MATCH (s:Symbol) WHERE s.kind = 'Class' AND s.file ENDS WITH '.proto'{} AND {in_view} RETURN s.name, s.file, s.id",
             ns_clause
         ),
     )?;
@@ -472,7 +480,7 @@ pub fn extract_contracts(
         let rpc_rows = raw_query_prism(
             prism,
             &format!(
-                "MATCH (s:Symbol) WHERE s.kind = 'Method' AND s.file = '{}' AND s.parent = '{}' RETURN s.name, s.id",
+                "MATCH (s:Symbol) WHERE s.kind = 'Method' AND s.file = '{}' AND s.parent = '{}' AND {in_view} RETURN s.name, s.id",
                 crate::escape_str(svc_file),
                 crate::escape_str(svc_id),
             ),
@@ -667,8 +675,17 @@ pub fn sync_group_contracts(
         all_contracts.extend(contracts);
 
         // Collect dependency names while graph is open
-        let dep_rows =
-            raw_query_prism(&prism, "MATCH (d:Dependency) RETURN d.name").unwrap_or_default();
+        let dep_rows = match prism.backend() {
+            Some(backend) => {
+                let in_view = backend.scope().holds("d");
+                backend
+                    .raw_query(&format!(
+                        "MATCH (d:Dependency) WHERE {in_view} RETURN d.name"
+                    ))
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
         let dep_names: Vec<String> = dep_rows
             .into_iter()
             .filter_map(|r| r.into_iter().next())
@@ -797,8 +814,9 @@ pub fn index_group(
                         format!("{}/{}", group.org, name)
                     };
                     let escaped_ns = crate::escape_str(&ns);
+                    let in_view = neo.scope().holds("s");
                     let cypher = format!(
-                        "MATCH (s:Symbol) WHERE s.id STARTS WITH '{escaped_ns}/' RETURN count(s) AS c"
+                        "MATCH (s:Symbol) WHERE s.id STARTS WITH '{escaped_ns}/' AND {in_view} RETURN count(s) AS c"
                     );
                     if let Ok(rows) = neo.raw_query(&cypher) {
                         let count: u64 = rows

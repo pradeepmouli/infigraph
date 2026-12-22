@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use infigraph_core::graph::query_exec::{LocalExec, QueryExec};
 use infigraph_core::graph::{
     add_views_to_present_rel_tables, names, CallsServiceEdge, Concern, CrossServiceEdgeCandidate,
-    GraphBackend, GraphStore, ResolvesToEdge, Scope, TaintFlowEdge, SCOPED_NODE_TABLES,
+    GraphStore, ResolvesToEdge, Scope, TaintFlowEdge, SCOPED_NODE_TABLES,
 };
 use infigraph_core::CodeIndex;
 
@@ -426,4 +426,70 @@ fn every_row_and_edge_written_by_an_index_carries_the_scope_bit() {
         (0, 0, 0, 0),
         "the sole view holds nothing in a graph written as view 3"
     );
+}
+
+/// A graph as the build before `views` left it: every table of today's schema, none with
+/// the column, stamped schema 1. (`graph_from_before_views` is a few tables only, enough
+/// for the migration and too few for the read paths.)
+fn schema_one_graph(dir: &Path) -> PathBuf {
+    let path = dir.join(names::STEM);
+    let store = GraphStore::open(&path).unwrap();
+    let all = tables(&store);
+    drop(store);
+
+    let db = kuzu::Database::new(&path, kuzu::SystemConfig::default()).unwrap();
+    let conn = kuzu::Connection::new(&db).unwrap();
+    for (table, _) in all.iter().filter(|(table, _)| table != "GraphMeta") {
+        let drop_column = format!("ALTER TABLE {table} DROP views");
+        conn.query(&drop_column)
+            .unwrap_or_else(|e| panic!("{drop_column}\n{e}"));
+    }
+    for statement in [
+        "MATCH (g:GraphMeta {id: 'singleton'}) SET g.schema_version = 1",
+        "CREATE (:Module {id: 'a.rs', name: 'a', file: 'a.rs'})",
+        "CREATE (:Symbol {id: 'a.rs::f', name: 'f', kind: 'Function', file: 'a.rs'})",
+        "CREATE (:Symbol {id: 'a.rs::g', name: 'g', kind: 'Function', file: 'a.rs'})",
+        "MATCH (m:Module {id: 'a.rs'}), (s:Symbol) CREATE (m)-[:CONTAINS]->(s)",
+        "MATCH (f:Symbol {id: 'a.rs::f'}), (g:Symbol {id: 'a.rs::g'}) CREATE (f)-[:CALLS]->(g)",
+    ] {
+        conn.query(statement)
+            .unwrap_or_else(|e| panic!("{statement}\n{e}"));
+    }
+    path
+}
+
+/// A read does not migrate. A graph from before `views`, opened read-only by this build,
+/// has no column for a scoped statement to bind, and it has one view: its handle reads
+/// all of it. Once a writer has opened it, readers scope as everywhere else.
+#[test]
+fn an_old_graph_opened_read_only_answers_before_any_writer_migrates_it() {
+    use infigraph_core::graph::{GraphBackend, KuzuBackend};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = schema_one_graph(dir.path());
+
+    let before = KuzuBackend::open_read_only(&path).unwrap();
+    assert_eq!(before.scope(), Scope::UNSCOPED);
+    assert!(
+        !has_views(&before.store(), "Symbol"),
+        "the read-only open must not have migrated the graph"
+    );
+    assert_eq!(before.callers_of("a.rs::g").unwrap(), ["a.rs::f"]);
+    assert_eq!(before.get_symbols_for_search().unwrap().len(), 2);
+    assert_eq!(
+        before
+            .caller_query(
+                "MATCH (s:Symbol) WHERE (s.views & $view_bit) <> 0 RETURN s.id ORDER BY s.id"
+            )
+            .unwrap(),
+        [["a.rs::f"], ["a.rs::g"]],
+        "a caller's view test reads as true where the column does not exist"
+    );
+    drop(before);
+
+    drop(GraphStore::open(&path).unwrap());
+
+    let after = KuzuBackend::open_read_only(&path).unwrap();
+    assert_eq!(after.scope(), Scope::SOLE);
+    assert_eq!(after.callers_of("a.rs::g").unwrap(), ["a.rs::f"]);
 }

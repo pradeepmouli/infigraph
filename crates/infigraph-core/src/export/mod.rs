@@ -37,11 +37,16 @@ fn json_escape(s: &str) -> String {
 /// CREATE (s1)-[:CALLS]->(s2);
 /// ```
 pub fn export_cypher<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> Result<()> {
+    let in_view_m = backend.scope().holds("m");
+    let in_view_s = backend.scope().holds("s");
+
     writeln!(writer, "// Infigraph graph export — Neo4j Cypher")?;
     writeln!(writer)?;
 
     // ── Module nodes ──
-    let modules = backend.raw_query("MATCH (m:Module) RETURN m.id, m.name, m.file, m.language")?;
+    let modules = backend.raw_query(&format!(
+        "MATCH (m:Module) WHERE {in_view_m} RETURN m.id, m.name, m.file, m.language"
+    ))?;
     writeln!(writer, "// Modules ({} nodes)", modules.len())?;
     for row in &modules {
         let id = cypher_escape(&row[0]);
@@ -56,9 +61,9 @@ pub fn export_cypher<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> Re
     writeln!(writer)?;
 
     // ── Symbol nodes ──
-    let symbols = backend.raw_query(
-        "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line, s.language, s.visibility, s.parent, s.docstring",
-    )?;
+    let symbols = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view_s} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line, s.language, s.visibility, s.parent, s.docstring"
+    ))?;
     writeln!(writer, "// Symbols ({} nodes)", symbols.len())?;
     for row in &symbols {
         let id = cypher_escape(&row[0]);
@@ -80,8 +85,9 @@ pub fn export_cypher<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> Re
 
     // ── Edges ──
     // CONTAINS (Module -> Symbol)
-    let contains =
-        backend.raw_query("MATCH (m:Module)-[:CONTAINS]->(s:Symbol) RETURN m.id, s.id")?;
+    let contains = backend.raw_query(&format!(
+        "MATCH (m:Module)-[:CONTAINS]->(s:Symbol) WHERE {in_view_s} RETURN m.id, s.id"
+    ))?;
     writeln!(writer, "// CONTAINS edges ({} edges)", contains.len())?;
     for row in &contains {
         let src = cypher_escape(&row[0]);
@@ -106,6 +112,9 @@ pub fn export_cypher<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> Re
 ///
 /// Includes all node properties as `<data>` elements with declared `<key>` definitions.
 pub fn export_graphml<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> Result<()> {
+    let in_view_m = backend.scope().holds("m");
+    let in_view_s = backend.scope().holds("s");
+
     writeln!(writer, r#"<?xml version="1.0" encoding="UTF-8"?>"#)?;
     writeln!(
         writer,
@@ -165,7 +174,9 @@ pub fn export_graphml<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> R
     writeln!(writer, r#"  <graph id="infigraph" edgedefault="directed">"#)?;
 
     // ── Module nodes ──
-    let modules = backend.raw_query("MATCH (m:Module) RETURN m.id, m.name, m.file, m.language")?;
+    let modules = backend.raw_query(&format!(
+        "MATCH (m:Module) WHERE {in_view_m} RETURN m.id, m.name, m.file, m.language"
+    ))?;
     for row in &modules {
         let id = xml_escape(&row[0]);
         let name = xml_escape(&row[1]);
@@ -180,9 +191,9 @@ pub fn export_graphml<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> R
     }
 
     // ── Symbol nodes ──
-    let symbols = backend.raw_query(
-        "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line, s.language, s.visibility, s.parent, s.docstring",
-    )?;
+    let symbols = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view_s} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line, s.language, s.visibility, s.parent, s.docstring"
+    ))?;
     for row in &symbols {
         let id = xml_escape(&row[0]);
         let name = xml_escape(&row[1]);
@@ -226,8 +237,9 @@ pub fn export_graphml<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> R
     // ── Edges ──
     let mut edge_id: u64 = 0;
 
-    let contains =
-        backend.raw_query("MATCH (m:Module)-[:CONTAINS]->(s:Symbol) RETURN m.id, s.id")?;
+    let contains = backend.raw_query(&format!(
+        "MATCH (m:Module)-[:CONTAINS]->(s:Symbol) WHERE {in_view_s} RETURN m.id, s.id"
+    ))?;
     for row in &contains {
         let src = xml_escape(&row[0]);
         let dst = xml_escape(&row[1]);
@@ -259,15 +271,21 @@ pub fn export_graphml<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> R
 /// Each node has `id`, `type` (Module/Symbol), and all relevant properties.
 /// Each edge has `source`, `target`, and `label`.
 pub fn export_json<W: Write>(backend: &dyn GraphBackend, writer: &mut W) -> Result<()> {
+    let in_view_m = backend.scope().holds("m");
+    let in_view_s = backend.scope().holds("s");
+
     // ── Collect nodes ──
-    let modules = backend.raw_query("MATCH (m:Module) RETURN m.id, m.name, m.file, m.language")?;
-    let symbols = backend.raw_query(
-        "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line, s.language, s.visibility, s.parent, s.docstring",
-    )?;
+    let modules = backend.raw_query(&format!(
+        "MATCH (m:Module) WHERE {in_view_m} RETURN m.id, m.name, m.file, m.language"
+    ))?;
+    let symbols = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view_s} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line, s.language, s.visibility, s.parent, s.docstring"
+    ))?;
 
     // ── Collect edges ──
-    let contains =
-        backend.raw_query("MATCH (m:Module)-[:CONTAINS]->(s:Symbol) RETURN m.id, s.id")?;
+    let contains = backend.raw_query(&format!(
+        "MATCH (m:Module)-[:CONTAINS]->(s:Symbol) WHERE {in_view_s} RETURN m.id, s.id"
+    ))?;
     let relationships = backend.symbol_relationships()?;
 
     // Build output using manual JSON to avoid adding serde_json as a dependency

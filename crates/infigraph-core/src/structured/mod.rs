@@ -153,7 +153,7 @@ node_table = "Bad"
             serde_json::json!({"item_id": "A3", "title": "Third", "priority": 3}),
         ];
 
-        let result = ingest_data(&conn, &schema, &data).unwrap();
+        let result = ingest_data(&conn, &schema, &data, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 3);
 
         let qr = conn
@@ -180,7 +180,7 @@ node_table = "Bad"
         )
         .unwrap();
 
-        let result = ingest_file(&conn, &schema, tmp.path()).unwrap();
+        let result = ingest_file(&conn, &schema, tmp.path(), crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 1);
     }
 
@@ -197,7 +197,7 @@ node_table = "Bad"
         )
         .unwrap();
 
-        let result = ingest_file(&conn, &schema, tmp.path()).unwrap();
+        let result = ingest_file(&conn, &schema, tmp.path(), crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 1);
     }
 
@@ -220,7 +220,8 @@ node_table = "Bad"
         .unwrap();
         std::fs::write(data_dir.path().join("ignore.txt"), "not a data file").unwrap();
 
-        let result = ingest_directory(&conn, &schema, data_dir.path()).unwrap();
+        let result =
+            ingest_directory(&conn, &schema, data_dir.path(), crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 2);
     }
 
@@ -231,7 +232,7 @@ node_table = "Bad"
         let schema = simple_schema();
 
         let data = vec![serde_json::json!({"item_id": "X1", "priority": 1})];
-        let err = ingest_data(&conn, &schema, &data).unwrap_err();
+        let err = ingest_data(&conn, &schema, &data, crate::graph::Scope::SOLE).unwrap_err();
         assert!(
             err.to_string().contains("title"),
             "error should mention missing field 'title': {err}"
@@ -269,7 +270,7 @@ node_table = "Bad"
             serde_json::json!({"id": "n1", "label": "Node 1", "links": ["n2"]}),
         ];
 
-        let result = ingest_data(&conn, &schema, &data).unwrap();
+        let result = ingest_data(&conn, &schema, &data, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 2);
         assert_eq!(result.edges_created, 1);
     }
@@ -312,7 +313,7 @@ node_table = "Bad"
 
         let data = vec![serde_json::json!({"id": "exists", "refs": ["does_not_exist"]})];
 
-        let result = ingest_data(&conn, &schema, &data).unwrap();
+        let result = ingest_data(&conn, &schema, &data, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 1);
         assert_eq!(
             result.edges_created, 0,
@@ -329,7 +330,7 @@ node_table = "Bad"
         let tmp = tempfile::NamedTempFile::with_suffix(".csv").unwrap();
         std::fs::write(tmp.path(), "a,b\n1,2").unwrap();
 
-        let err = ingest_file(&conn, &schema, tmp.path()).unwrap_err();
+        let err = ingest_file(&conn, &schema, tmp.path(), crate::graph::Scope::SOLE).unwrap_err();
         assert!(
             err.to_string().contains("Unsupported"),
             "should mention unsupported format: {err}"
@@ -586,7 +587,7 @@ node_table = "TGNode"
         let schema = simple_schema();
 
         let data: Vec<serde_json::Value> = vec![];
-        let result = ingest_data(&conn, &schema, &data).unwrap();
+        let result = ingest_data(&conn, &schema, &data, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 0);
         assert_eq!(result.edges_created, 0);
     }
@@ -638,7 +639,7 @@ node_table = "TGNode"
             serde_json::json!({"sid": "S2", "title": "Foo"}),
         ];
 
-        let result = ingest_data(&conn, &schema, &data).unwrap();
+        let result = ingest_data(&conn, &schema, &data, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 2);
     }
 
@@ -649,11 +650,11 @@ node_table = "TGNode"
         let schema = simple_schema();
 
         let data1 = vec![serde_json::json!({"item_id": "DUP", "title": "Original", "priority": 1})];
-        ingest_data(&conn, &schema, &data1).unwrap();
+        ingest_data(&conn, &schema, &data1, crate::graph::Scope::SOLE).unwrap();
 
         // CREATE with same PK should error — no upsert semantics
         let data2 = vec![serde_json::json!({"item_id": "DUP", "title": "Updated", "priority": 9})];
-        let result = ingest_data(&conn, &schema, &data2);
+        let result = ingest_data(&conn, &schema, &data2, crate::graph::Scope::SOLE);
         assert!(
             result.is_err(),
             "duplicate id should error (CREATE, not MERGE)"
@@ -702,7 +703,7 @@ node_table = "TGNode"
             serde_json::json!({"id": "p1", "label": "Source", "relates_to": ["p2"], "weight": 5, "note": "important"}),
         ];
 
-        let result = ingest_data(&conn, &schema, &data).unwrap();
+        let result = ingest_data(&conn, &schema, &data, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 2);
         assert_eq!(result.edges_created, 1);
 
@@ -735,7 +736,8 @@ node_table = "TGNode"
         // non-data file should be ignored
         std::fs::write(data_dir.path().join("readme.txt"), "ignore me").unwrap();
 
-        let result = ingest_directory(&conn, &schema, data_dir.path()).unwrap();
+        let result =
+            ingest_directory(&conn, &schema, data_dir.path(), crate::graph::Scope::SOLE).unwrap();
         assert_eq!(result.nodes_created, 3);
     }
 

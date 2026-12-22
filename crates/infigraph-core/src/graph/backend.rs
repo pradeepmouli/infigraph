@@ -253,6 +253,21 @@ pub trait GraphBackend: Send + Sync {
 
     fn raw_query(&self, query: &str) -> Result<Vec<Vec<String>>>;
 
+    /// How many worktree views this handle's store holds. One, until worktrees share a
+    /// store: the backend that keeps the view registry overrides this.
+    fn views_in_store(&self) -> usize {
+        1
+    }
+
+    /// Run Cypher a caller wrote (the query tools), for this handle's view: see
+    /// [`prepare_caller_cypher`](super::scope::prepare_caller_cypher). Statements this
+    /// crate builds carry their scope already and go through [`raw_query`](Self::raw_query).
+    fn caller_query(&self, cypher: &str) -> Result<Vec<Vec<String>>> {
+        let prepared =
+            super::scope::prepare_caller_cypher(cypher, self.scope(), self.views_in_store())?;
+        self.raw_query(&prepared)
+    }
+
     /// Return all symbols with 7 columns in fixed order:
     /// [id, name, kind, file, docstring, start_line, end_line].
     /// Used by search to build BM25 index + display results.

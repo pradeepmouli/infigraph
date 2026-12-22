@@ -103,9 +103,11 @@ pub fn enrich_review(
         let escaped_file = sym.file.replace('\'', "\\'");
 
         // Resolve symbol ID
+        let in_view = backend.scope().holds("s");
         let id_query = format!(
             "MATCH (s:Symbol) \
              WHERE s.name = '{escaped_name}' AND s.file ENDS WITH '{escaped_file}' \
+             AND {in_view} \
              RETURN s.id, s.start_line, s.end_line, s.complexity"
         );
         let rows = backend.raw_query(&id_query).unwrap_or_default();
@@ -185,9 +187,11 @@ fn find_similar_symbols(
     exclude_file: &str,
 ) -> Vec<SimilarSymbol> {
     let escaped = name.replace('\'', "\\'");
+    let in_view = backend.scope().holds("s");
     let query = format!(
         "MATCH (s:Symbol) \
          WHERE s.name CONTAINS '{escaped}' AND NOT s.file ENDS WITH '{exclude_file}' \
+         AND {in_view} \
          RETURN s.name, s.file \
          LIMIT 5"
     );

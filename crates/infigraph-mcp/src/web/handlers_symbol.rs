@@ -30,9 +30,10 @@ pub(crate) fn api_search(params: &Value) -> Value {
                 None => return json!({"error": "not initialized"}),
             };
 
-            let rows = match backend
-                .raw_query("MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring")
-            {
+            let in_view = backend.scope().holds("s");
+            let rows = match backend.raw_query(&format!(
+                "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring"
+            )) {
                 Ok(r) => r,
                 Err(e) => return json!({"error": e.to_string()}),
             };
@@ -117,7 +118,7 @@ pub(crate) fn api_query(params: &Value) -> Value {
                 Some(b) => b,
                 None => return json!({"error": "not initialized"}),
             };
-            match backend.raw_query(cypher) {
+            match backend.caller_query(cypher) {
                 Ok(rows) => json!({"rows": rows}),
                 Err(e) => json!({"error": e.to_string()}),
             }

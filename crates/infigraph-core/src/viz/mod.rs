@@ -79,9 +79,10 @@ pub fn generate_symbol_html(
 }
 
 fn query_nodes(backend: &dyn GraphBackend) -> Result<Vec<VizNode>> {
-    let rows = backend.raw_query(
-        "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line",
-    )?;
+    let in_view = backend.scope().holds("s");
+    let rows = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line"
+    ))?;
 
     let mut nodes = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -107,8 +108,10 @@ fn query_edges(backend: &dyn GraphBackend) -> Result<Vec<VizEdge>> {
     }
 
     // CONTAINS edges (Module -> Symbol)
-    let contains_rows =
-        backend.raw_query("MATCH (m:Module)-[:CONTAINS]->(s:Symbol) RETURN m.id, s.id")?;
+    let in_view = backend.scope().holds("s");
+    let contains_rows = backend.raw_query(&format!(
+        "MATCH (m:Module)-[:CONTAINS]->(s:Symbol) WHERE {in_view} RETURN m.id, s.id"
+    ))?;
     for row in &contains_rows {
         if row.len() >= 2 {
             edges.push(VizEdge {
@@ -136,6 +139,8 @@ fn query_symbol_subgraph(
     queue.push_back((symbol_id.to_string(), 0));
     visited.insert(symbol_id.to_string());
 
+    let in_view_from = backend.scope().holds_all(&["a", "r"]);
+    let in_view_to = backend.scope().holds_all(&["b", "r"]);
     while let Some((id, hop)) = queue.pop_front() {
         if hop >= depth {
             continue;
@@ -144,7 +149,7 @@ fn query_symbol_subgraph(
 
         // Outgoing CALLS
         let q = format!(
-            "MATCH (a:Symbol)-[:CALLS|READS|WRITES]->(b:Symbol) WHERE a.id = '{esc}' RETURN b.id"
+            "MATCH (a:Symbol)-[r:CALLS|READS|WRITES]->(b:Symbol) WHERE a.id = '{esc}' AND {in_view_from} RETURN b.id"
         );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
@@ -157,7 +162,7 @@ fn query_symbol_subgraph(
         }
         // Incoming CALLS (callers)
         let q = format!(
-            "MATCH (a:Symbol)-[:CALLS|READS|WRITES]->(b:Symbol) WHERE b.id = '{esc}' RETURN a.id"
+            "MATCH (a:Symbol)-[r:CALLS|READS|WRITES]->(b:Symbol) WHERE b.id = '{esc}' AND {in_view_to} RETURN a.id"
         );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
@@ -169,7 +174,7 @@ fn query_symbol_subgraph(
             }
         }
         // INHERITS both directions
-        let q = format!("MATCH (a:Symbol)-[:INHERITS|IMPLEMENTS]->(b:Symbol) WHERE a.id = '{esc}' OR b.id = '{esc}' RETURN a.id, b.id");
+        let q = format!("MATCH (a:Symbol)-[r:INHERITS|IMPLEMENTS]->(b:Symbol) WHERE (a.id = '{esc}' OR b.id = '{esc}') AND {in_view_from} RETURN a.id, b.id");
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
                 for nid in row {
@@ -183,10 +188,11 @@ fn query_symbol_subgraph(
 
     // Fetch node details for all visited IDs
     let mut nodes = Vec::new();
+    let in_view = backend.scope().holds("s");
     for id in &visited {
         let esc = id.replace('\'', "\\'");
         let q = format!(
-            "MATCH (s:Symbol) WHERE s.id = '{esc}' RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line"
+            "MATCH (s:Symbol) WHERE s.id = '{esc}' AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line"
         );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
@@ -355,11 +361,12 @@ pub fn generate_group_html(
     let mut agg: HashMap<(String, String, String), usize> = HashMap::new();
 
     for (repo_name, backend) in repo_backends {
+        let in_view = backend.scope().holds_all(&["a", "r"]);
         let rows = backend
-            .raw_query(
-                "MATCH (a:Symbol)-[r:CALLS_SERVICE]->(b:Symbol) \
-                 RETURN r.method, r.target_service, b.id, r.protocol",
-            )
+            .raw_query(&format!(
+                "MATCH (a:Symbol)-[r:CALLS_SERVICE]->(b:Symbol) WHERE {in_view} \
+                 RETURN r.method, r.target_service, b.id, r.protocol"
+            ))
             .unwrap_or_default();
         for row in rows {
             if row.len() < 3 {

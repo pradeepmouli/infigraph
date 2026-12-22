@@ -101,8 +101,9 @@ pub fn detect_reflection_sites(
     backend: &dyn GraphBackend,
     root: &Path,
 ) -> Result<Vec<ReflectionSite>> {
+    let in_view = backend.scope().holds("s");
     let result = backend
-        .raw_query("MATCH (s:Symbol) WHERE s.docstring IS NOT NULL AND s.docstring <> '' RETURN s.id, s.docstring, s.file")?;
+        .raw_query(&format!("MATCH (s:Symbol) WHERE s.docstring IS NOT NULL AND s.docstring <> '' AND {in_view} RETURN s.id, s.docstring, s.file"))?;
 
     let all_symbols = load_symbol_names(backend)?;
     let config_values = scan_config_files(root);
@@ -199,7 +200,10 @@ fn extract_string_arg(after_pattern: &str) -> String {
 }
 
 fn load_symbol_names(backend: &dyn GraphBackend) -> Result<HashMap<String, String>> {
-    let result = backend.raw_query("MATCH (s:Symbol) RETURN s.id, s.name")?;
+    let in_view = backend.scope().holds("s");
+    let result = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name"
+    ))?;
 
     let mut map = HashMap::new();
     for row in result {

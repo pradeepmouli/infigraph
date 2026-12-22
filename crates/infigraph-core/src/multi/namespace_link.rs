@@ -55,9 +55,13 @@ pub fn link_cross_repo_namespace_calls(
         let caller_ns_clause = caller_ns
             .map(|n| format!(" AND a.id STARTS WITH '{}/'", crate::escape_str(n)))
             .unwrap_or_default();
+        let caller_scope = caller_backend.scope();
+        let views = caller_scope.bit();
+        let in_view_edge = caller_scope.holds_all(&["a", "r"]);
+        let in_view_ends = caller_scope.holds_all(&["a", "b"]);
         let unresolved = caller_backend.raw_query(&format!(
-            "MATCH (a:Symbol)-[:EXTERNAL_CALL]->(e:ExternalRef) \
-             WHERE true{caller_ns_clause} \
+            "MATCH (a:Symbol)-[r:EXTERNAL_CALL]->(e:ExternalRef) \
+             WHERE {in_view_edge}{caller_ns_clause} \
              RETURN a.id, e.qualifier, e.method"
         ))?;
 
@@ -100,8 +104,9 @@ pub fn link_cross_repo_namespace_calls(
                 let repo_ns_clause = repo_ns
                     .map(|n| format!(" AND s.id STARTS WITH '{}/'", crate::escape_str(n)))
                     .unwrap_or_default();
+                let in_view = repo_backend.scope().holds("s");
                 let query = format!(
-                    "MATCH (s:Symbol) WHERE s.id ENDS WITH '{}'{repo_ns_clause} RETURN s.id",
+                    "MATCH (s:Symbol) WHERE s.id ENDS WITH '{}'{repo_ns_clause} AND {in_view} RETURN s.id",
                     qualified_suffix.replace('\'', "\\'")
                 );
                 let hits = repo_backend.raw_query(&query).unwrap_or_default();
@@ -131,7 +136,7 @@ pub fn link_cross_repo_namespace_calls(
             // Skip if already linked (idempotent — safe to re-run on an
             // already-processed group, same as link_cross_service_calls).
             let check_edge = format!(
-                "MATCH (a:Symbol {{id: '{caller_id_esc}'}})-[:CALLS_SERVICE]->(b:Symbol {{id: '{target_id_esc}'}}) RETURN a.id"
+                "MATCH (a:Symbol {{id: '{caller_id_esc}'}})-[r:CALLS_SERVICE]->(b:Symbol {{id: '{target_id_esc}'}}) WHERE {in_view_edge} RETURN a.id"
             );
             let existing = caller_backend.raw_query(&check_edge).unwrap_or_default();
             if !existing.is_empty() {
@@ -151,7 +156,7 @@ pub fn link_cross_repo_namespace_calls(
                  ON CREATE SET t.name = '{qualified_suffix_name}', t.kind = 'ExternalService', \
                  t.file = '(external)', t.start_line = 0, t.end_line = 0, \
                  t.signature_hash = '', t.language = 'external', t.visibility = 'public', \
-                 t.parent = '', t.docstring = '{docstring_esc}', t.complexity = 0",
+                 t.parent = '', t.docstring = '{docstring_esc}', t.complexity = 0, t.views = {views}",
                 qualified_suffix_name = method.replace('\'', "\\'"),
                 docstring_esc = docstring.replace('\'', "\\'"),
             );
@@ -161,7 +166,8 @@ pub fn link_cross_repo_namespace_calls(
 
             let insert = format!(
                 "MATCH (a:Symbol {{id: '{caller_id_esc}'}}), (b:Symbol {{id: '{target_id_esc}'}}) \
-                 CREATE (a)-[:CALLS_SERVICE {{protocol: 'static_lib', qualifier: '{qualifier_esc}'}}]->(b)"
+                 WHERE {in_view_ends} \
+                 CREATE (a)-[:CALLS_SERVICE {{protocol: 'static_lib', qualifier: '{qualifier_esc}', views: {views}}}]->(b)"
             );
             if caller_backend.raw_query(&insert).is_ok() {
                 // Kuzu returns an empty-but-Ok result when the CREATE's MATCH

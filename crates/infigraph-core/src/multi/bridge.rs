@@ -3,8 +3,16 @@ use anyhow::Result;
 use crate::graph::GraphBackend;
 
 pub fn promote_bridges_to_calls(backend: &dyn GraphBackend) -> Result<usize> {
-    let query = "MATCH (a:Symbol)-[b:BRIDGE_TO]->(t:Symbol) RETURN a.id, t.id, b.bridge_kind";
-    let bridges = backend.raw_query(query)?;
+    let scope = backend.scope();
+    let views = scope.bit();
+    let in_view_bridge = scope.holds_all(&["a", "b"]);
+    let in_view_call = scope.holds_all(&["a", "r"]);
+    let in_view_ends = scope.holds_all(&["a", "b"]);
+    let query = format!(
+        "MATCH (a:Symbol)-[b:BRIDGE_TO]->(t:Symbol) WHERE {in_view_bridge} \
+         RETURN a.id, t.id, b.bridge_kind"
+    );
+    let bridges = backend.raw_query(&query)?;
 
     let mut promoted = 0;
     for row in &bridges {
@@ -15,7 +23,7 @@ pub fn promote_bridges_to_calls(backend: &dyn GraphBackend) -> Result<usize> {
         let target_id = &row[1];
 
         let check = format!(
-            "MATCH (a:Symbol {{id: '{}'}})-[:CALLS]->(b:Symbol {{id: '{}'}}) RETURN a.id",
+            "MATCH (a:Symbol {{id: '{}'}})-[r:CALLS]->(b:Symbol {{id: '{}'}}) WHERE {in_view_call} RETURN a.id",
             source_id.replace('\'', "\\'"),
             target_id.replace('\'', "\\'"),
         );
@@ -25,7 +33,7 @@ pub fn promote_bridges_to_calls(backend: &dyn GraphBackend) -> Result<usize> {
         }
 
         let insert = format!(
-            "MATCH (a:Symbol {{id: '{}'}}), (b:Symbol {{id: '{}'}}) CREATE (a)-[:CALLS]->(b)",
+            "MATCH (a:Symbol {{id: '{}'}}), (b:Symbol {{id: '{}'}}) WHERE {in_view_ends} CREATE (a)-[:CALLS {{views: {views}}}]->(b)",
             source_id.replace('\'', "\\'"),
             target_id.replace('\'', "\\'"),
         );

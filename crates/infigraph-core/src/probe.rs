@@ -134,6 +134,11 @@ fn open_and_scan(path: &Path) -> anyhow::Result<()> {
         // un-iterated query proves nothing. A damaged image faults here (a
         // signal the parent judges); a query that merely errors (a full
         // buffer pool) is no verdict on the file.
+        //
+        // Deliberately not scoped to a view. The question is whether the FILE
+        // reads, so every view's rows count; and a graph written before the
+        // `views` column existed opens read-only without it, where a scoped
+        // query would error and leave a healthy graph undecided.
         let rows = conn
             .query("MATCH (s:Symbol) RETURN s.id, s.name, s.file")
             .map_err(|e| anyhow::anyhow!("probe query failed: {e}"))?;

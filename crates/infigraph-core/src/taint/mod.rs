@@ -29,8 +29,9 @@ pub fn build_source_cache(
     backend: &dyn GraphBackend,
     root: &Path,
 ) -> Result<(Vec<FuncInfo>, SourceCache)> {
+    let in_view = backend.scope().holds("s");
     let result = backend
-        .raw_query("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Test'] AND s.file IS NOT NULL RETURN s.id, s.file, s.start_line, s.end_line")?;
+        .raw_query(&format!("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Test'] AND s.file IS NOT NULL AND {in_view} RETURN s.id, s.file, s.start_line, s.end_line"))?;
 
     let mut functions = Vec::new();
     let mut files_needed: HashSet<String> = HashSet::new();
@@ -85,8 +86,9 @@ pub struct TaintFlow {
 }
 
 pub fn detect_taint_flows(backend: &dyn GraphBackend, root: &Path) -> Result<Vec<TaintFlow>> {
+    let in_view = backend.scope().holds("s");
     let result = backend
-        .raw_query("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Test'] AND s.file IS NOT NULL RETURN s.id, s.file, s.start_line, s.end_line")?;
+        .raw_query(&format!("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Test'] AND s.file IS NOT NULL AND {in_view} RETURN s.id, s.file, s.start_line, s.end_line"))?;
 
     let mut functions: Vec<(String, String, u32, u32)> = Vec::new();
     for row in result {

@@ -61,7 +61,7 @@ impl ObservedGraph {
                 let conn = store.connection()?;
                 let local = LocalExec::new(&conn);
                 let exec: &dyn QueryExec = &local;
-                Ok(f(&GraphQuery::new_with(exec, super::Scope::SOLE)))
+                Ok(f(&GraphQuery::new_with(exec, store.sole_scope())))
             }
         }
     }

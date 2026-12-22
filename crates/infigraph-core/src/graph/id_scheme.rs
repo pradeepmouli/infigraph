@@ -64,6 +64,11 @@ pub fn stored(exec: &dyn QueryExec) -> Option<i64> {
 
 /// True when the graph holds symbols written under an older scheme. A graph
 /// that cannot be read says no: never act on a state that is not known.
+///
+/// The counts in this module are of every view's symbols, on purpose: the id
+/// scheme is a property of the graph file, and a graph is outdated or empty
+/// as a whole. They also run on a graph opened read-only from before the
+/// `views` column, where a scoped count would not bind.
 pub fn outdated(exec: &dyn QueryExec) -> bool {
     stored(exec).is_some_and(|scheme| scheme < ID_SCHEME)
         && first_int(exec, "MATCH (s:Symbol) RETURN count(*)").is_some_and(|n| n > 0)

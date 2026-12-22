@@ -587,8 +587,10 @@ pub(crate) fn cmd_bridges_promote(root: &Path) -> Result<()> {
         .context("graph not initialized -- run 'infigraph index' first")?;
 
     // Find BRIDGE_TO edges where both endpoints are resolved symbols, promote to CALLS
-    let bridge_rows =
-        backend.raw_query("MATCH (a:Symbol)-[r:BRIDGE_TO]->(b:Symbol) RETURN a.id, b.id")?;
+    let in_view = backend.scope().holds_all(&["a", "r"]);
+    let bridge_rows = backend.raw_query(&format!(
+        "MATCH (a:Symbol)-[r:BRIDGE_TO]->(b:Symbol) WHERE {in_view} RETURN a.id, b.id"
+    ))?;
 
     if bridge_rows.is_empty() {
         println!("No BRIDGE_TO edges found to promote.");
@@ -596,9 +598,10 @@ pub(crate) fn cmd_bridges_promote(root: &Path) -> Result<()> {
     }
 
     let count = bridge_rows.len();
+    let views = backend.scope().bit();
     for row in &bridge_rows {
         let _ = backend.raw_query(&format!(
-            "MATCH (a:Symbol {{id: '{}'}})-[r:BRIDGE_TO]->(b:Symbol {{id: '{}'}}) DELETE r CREATE (a)-[:CALLS]->(b)",
+            "MATCH (a:Symbol {{id: '{}'}})-[r:BRIDGE_TO]->(b:Symbol {{id: '{}'}}) WHERE {in_view} DELETE r CREATE (a)-[:CALLS {{views: {views}}}]->(b)",
             row[0].replace('\'', "\\'"),
             row[1].replace('\'', "\\'"),
         ));

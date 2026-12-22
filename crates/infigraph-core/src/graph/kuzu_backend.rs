@@ -104,9 +104,10 @@ impl KuzuBackend {
     /// Still takes the store by value: all 21 call sites hand over an owned
     /// one, and sharing is this type's business, not theirs.
     pub fn from_store(store: GraphStore) -> Self {
+        let scope = store.sole_scope();
         Self {
             store: std::sync::Arc::new(store),
-            scope: Scope::SOLE,
+            scope,
         }
     }
 
@@ -825,7 +826,7 @@ impl GraphBackend for KuzuBackend {
     ) -> Result<crate::structured::IngestResult> {
         let _lock = self.store.write_lock()?;
         let conn = self.store.connection()?;
-        crate::structured::ingest_data(&conn, schema, data)
+        crate::structured::ingest_data(&conn, schema, data, self.scope)
     }
 
     fn ingest_structured_file(
@@ -835,7 +836,7 @@ impl GraphBackend for KuzuBackend {
     ) -> Result<crate::structured::IngestResult> {
         let _lock = self.store.write_lock()?;
         let conn = self.store.connection()?;
-        crate::structured::ingest_file(&conn, schema, path)
+        crate::structured::ingest_file(&conn, schema, path, self.scope)
     }
 
     fn ingest_structured_directory(
@@ -845,7 +846,7 @@ impl GraphBackend for KuzuBackend {
     ) -> Result<crate::structured::IngestResult> {
         let _lock = self.store.write_lock()?;
         let conn = self.store.connection()?;
-        crate::structured::ingest_directory(&conn, schema, dir)
+        crate::structured::ingest_directory(&conn, schema, dir, self.scope)
     }
 }
 
