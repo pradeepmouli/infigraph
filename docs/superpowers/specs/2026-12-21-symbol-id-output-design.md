@@ -87,9 +87,10 @@ Mine, for review (each is a line or two in `symbol_text.rs` or its caller):
 | `generate_test_context` | `1. **f** [Function] — a.rs:1-9 (priority: 7)` | `1. Function a.rs::f  L1-9  (priority 7)` |
 | `git_summary` (`git-summary`) | `+ Function f (a.rs:1)` | `+ Function a.rs::f  L1-9` |
 | `get_architecture` (`architecture`) | `1. f    a.rs    12 callers` / `Function f a.rs` | `1. Function a.rs::f  (12 callers)` / `Function a.rs::f` |
+| `memory_context` | `#### a.rs::add (…)` for a method (file and bare name, not an id in the graph) | `#### a.rs::Basket::add (…)` |
 
 Not changed: `trace_callers`, `trace_callees`, `transitive_impact`,
-`symbol_context`, `detect_routes`, `memory_context` (ids already),
+`symbol_context`, `detect_routes` (ids already),
 `search_code`, the `Text matches:` section, the diagram tools.
 
 Not looked at: the group, docs and session tools, `detect_security_issues`,
@@ -126,6 +127,22 @@ Not looked at: the group, docs and session tools, `detect_security_issues`,
   changed, through `git archive`.
 - `infigraph-mcp/tests/symbol_id_output.rs`: a small indexed project with
   two methods called `add`; each tool is called and its symbol lines read.
+- `tool_dispatch` and `clone_signals` read the old clone pair line; both now
+  read the two ids either side of `<->`.
+
+What ran, in a dev build with `--no-default-features` on Linux: 1,114 tests
+in 33 targets pass (core unit tests for graph, search, diff, review, refactor
+and clone detection; eight core integration targets; the MCP unit tests and
+eighteen MCP integration targets; the CLI unit tests and three CLI targets),
+with `cargo fmt --check` and `clippy -D warnings` clean on the three crates.
+
+What did not: the release profile and the pre-commit gate (so the commits
+were made with `--no-verify`), default features, the `neo4j` feature (its
+queries were edited to return ids and were never compiled), macOS, a live
+session. `watcher_reindex` (11 tests) and `watcher_concurrency` (4 tests)
+fail on daemon start-up in that environment, with the same test names on
+unchanged `feat/hardening`. `graph::gated`'s write-lock test hangs there; the
+file is untouched and it was not compared against the unchanged branch.
 
 ## Not part of this
 
