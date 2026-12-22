@@ -235,14 +235,13 @@ fn copy_without_a_column_list_fails_on_a_table_with_an_extra_column() {
     run(&conn, "ALTER TABLE C ADD views INT64 DEFAULT 1");
 
     let nodes = write_lines(&dir.path().join("nodes.csv"), &["a", "b"]);
-    let err = conn
-        .query(&format!("COPY N FROM '{nodes}' (HEADER=false)"))
-        .err()
-        .expect(
+    let Err(err) = conn.query(&format!("COPY N FROM '{nodes}' (HEADER=false)")) else {
+        panic!(
             "a load that names no columns must fail once the table has a column the file \
              lacks. If this now succeeds the engine fills defaults by itself, and the \
-             column lists on every COPY are no longer needed for that",
+             column lists on every COPY are no longer needed for that"
         );
+    };
     assert!(
         err.to_string().contains("expected 2 values per row"),
         "the failure should be the column count, got: {err}"
@@ -254,10 +253,9 @@ fn copy_without_a_column_list_fails_on_a_table_with_an_extra_column() {
 
     run(&conn, "CREATE (:N {id: 'a'}), (:N {id: 'b'})");
     let rels = write_lines(&dir.path().join("rels.csv"), &["a,b"]);
-    let err = conn
-        .query(&format!("COPY C FROM '{rels}' (HEADER=false)"))
-        .err()
-        .expect("the same holds for a rel table");
+    let Err(err) = conn.query(&format!("COPY C FROM '{rels}' (HEADER=false)")) else {
+        panic!("the same holds for a rel table");
+    };
     assert!(
         err.to_string().contains("values per row"),
         "the failure should be the column count, got: {err}"

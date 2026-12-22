@@ -1023,6 +1023,9 @@ pub(crate) fn write_absent_edges_stamped<S: AsRef<str>, D: AsRef<str>>(
     Ok(())
 }
 
+/// `(table, views, pairs)`: the edges of one table that carried one value of `views`.
+type SavedEdges = (&'static str, i64, Vec<(String, String)>);
+
 /// The edges into the symbols of `files` that come from other files, read
 /// before those symbols are deleted and written back by [`Self::restore`].
 ///
@@ -1034,8 +1037,7 @@ pub(crate) fn write_absent_edges_stamped<S: AsRef<str>, D: AsRef<str>>(
 /// now resolves to something new is not picked up (only the resolver does that).
 #[derive(Default)]
 pub(crate) struct IncomingEdges {
-    /// `(table, views, pairs)`: the edges of one table that carried one value of `views`.
-    saved: Vec<(&'static str, i64, Vec<(String, String)>)>,
+    saved: Vec<SavedEdges>,
     scope: Option<Scope>,
 }
 

@@ -27,13 +27,16 @@ const ENTRY: &str = "app/service.py::entry";
 const BASE: &str = "app/base.py::Base";
 const GROUP: &str = "leak-group";
 
+/// The arguments of each call to make, without `path`.
+type Calls = fn() -> Vec<Value>;
+
 enum Kind {
-    /// Reads the code graph. Each value is one call's arguments, without `path`.
-    Read(fn() -> Vec<Value>),
+    /// Reads the code graph.
+    Read(Calls),
     /// Reads the code graph and then replaces what an earlier run of itself wrote. Asked
     /// on a graph whose other views share no edge with the project's rows: replacing a
     /// row that another view's edge still holds is a later part's writer.
-    ReadAndWrite(fn() -> Vec<Value>),
+    ReadAndWrite(Calls),
     /// Not a read of the code graph, and why.
     NotAGraphRead(#[allow(dead_code)] &'static str),
 }
@@ -330,10 +333,7 @@ fn ask(root: &Path, tool: &str, calls: &[Value]) -> String {
         .join("\n")
 }
 
-fn ask_all(
-    root: &Path,
-    which: fn(&Kind) -> Option<fn() -> Vec<Value>>,
-) -> Vec<(&'static str, String)> {
+fn ask_all(root: &Path, which: fn(&Kind) -> Option<Calls>) -> Vec<(&'static str, String)> {
     let only = std::env::var("SCOPE_LEAK_ONLY").ok();
     TOOLS
         .iter()
