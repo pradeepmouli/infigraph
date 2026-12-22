@@ -1112,6 +1112,26 @@ fn a_client_that_disconnects_marks_its_write_gone() {
     svc.shutdown();
 }
 
+/// The connection thread looks for a departed client every `GONE_POLL`. The
+/// coordinator can pick the write up inside that gap, so `is_gone` must
+/// already know: otherwise a rebuild starts for a client that was killed.
+#[cfg(unix)]
+#[test]
+fn a_write_picked_up_right_after_its_client_leaves_is_already_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (svc, _port, rx, _l) = control_service(dir.path());
+    let mut s = send_write(dir.path());
+    let _ = read_reply::<_, ()>(&mut s).unwrap();
+    let PortMsg::Write { reply, .. } = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+    else {
+        panic!("a write")
+    };
+    assert!(!reply.is_gone(), "its client is still waiting");
+    drop(s);
+    assert!(reply.is_gone(), "known at once, not at the next poll");
+    svc.shutdown();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_write_waiting_for_a_slot_gives_up_when_its_client_leaves() {

@@ -5651,7 +5651,7 @@ mod tests {
         // A reopen backoff makes a synchronous write `NotYet`.
         router.backoff.record_failure();
         let (reply, _rx) = WriteReply::channel();
-        let gone = reply.gone_flag();
+        let waiting = reply.client();
         let Routed::NotYet(request, reply) = router.route(
             WriteRequest::UpsertRepo {
                 namespace: "n".into(),
@@ -5662,7 +5662,7 @@ mod tests {
         };
         let mut deferred = VecDeque::from([(request, reply)]);
         assert_eq!(drop_gone(&mut deferred), 0, "its client is still there");
-        gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        waiting.set_gone();
         assert_eq!(drop_gone(&mut deferred), 1);
         assert!(deferred.is_empty());
     }

@@ -20,6 +20,7 @@ The daemon ran `embed::update_embeddings` after every index drain. On a large pr
 - **What clears the waiting files:** a full reindex, the reconcile after SCIP imports, and any client update. A daemon that stops runs what is waiting first.
 - **What is stale while an update waits:** the vector of an edited symbol is the previous text's, for up to `settle_max_secs`. Its name and text are current, since search reads those from the graph, and a new symbol with no vector is embedded at query time.
 - **Past 64 files the whole graph's text is read,** as before: the filter compares every symbol's file with every name in the list.
+- **The coordinator asks a write's connection whether its client left, at pickup.** It used to go by a flag that the connection thread refreshes every 250ms. Without an update between a drain and the next write, a rebuild whose client had just been killed could start inside that gap.
 - **An update that wrote only the delta now leaves its log line,** or the updates of a burst could not be counted.
 
 ## Measurements

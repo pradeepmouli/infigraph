@@ -475,21 +475,23 @@ impl PipeCancel {
 }
 
 impl ReadStream {
-    /// Whether the client has hung up. A write's client sends nothing after
-    /// its frame, so any readable state -- EOF, or stray bytes -- means the
-    /// connection is over (#204 D2). Never blocks.
+    /// Whether the client has hung up. Never blocks.
     #[cfg(unix)]
     pub(crate) fn peer_closed(&self) -> bool {
-        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use std::os::fd::AsFd as _;
         let interprocess::local_socket::Stream::UdSocket(s) = &self.inner;
-        let mut pollfd = libc::pollfd {
-            fd: s.as_fd().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd, borrowed from a stream that outlives the
-        // call.
-        unsafe { libc::poll(&mut pollfd, 1, 0) > 0 }
+        hung_up(s.as_fd())
+    }
+
+    /// `peer_closed` for another thread to ask while this stream's own waits.
+    /// It holds a duplicate of the socket, so the client sees EOF only once
+    /// the probe is dropped too. `None` if the socket cannot be duplicated.
+    #[cfg(unix)]
+    pub(crate) fn left_probe(&self) -> Option<super::coordinator_port::LeftProbe> {
+        use std::os::fd::AsFd as _;
+        let interprocess::local_socket::Stream::UdSocket(s) = &self.inner;
+        let socket = s.as_fd().try_clone_to_owned().ok()?;
+        Some(Box::new(move || hung_up(socket.as_fd())))
     }
 
     /// Windows named pipes: not detected; the write's work runs and its
@@ -498,6 +500,27 @@ impl ReadStream {
     pub(crate) fn peer_closed(&self) -> bool {
         false
     }
+
+    /// Not detected on Windows, as for `peer_closed`.
+    #[cfg(not(unix))]
+    pub(crate) fn left_probe(&self) -> Option<super::coordinator_port::LeftProbe> {
+        None
+    }
+}
+
+/// Whether the other end of `socket` has hung up. A write's client sends
+/// nothing after its frame, so any readable state -- EOF, or stray bytes --
+/// means the connection is over (#204 D2).
+#[cfg(unix)]
+fn hung_up(socket: std::os::fd::BorrowedFd<'_>) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let mut pollfd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, whose descriptor is borrowed for the call.
+    unsafe { libc::poll(&mut pollfd, 1, 0) > 0 }
 }
 
 impl Write for ReadStream {
