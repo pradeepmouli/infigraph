@@ -95,6 +95,10 @@ once. A new worktree costs what its differing files cost.
   previous graph all replace the graph file whole.
 - `GraphBackend` has four implementations. The Neo4j one has its own queries
   and the Cozo one its own schema.
+- A bulk load with no column list fails on a table that has a column the
+  file lacks (tried on lbug 0.23.1). Once `views` exists, every load has to
+  name its columns, and a binary built before the change cannot bulk-load
+  into the graph.
 
 ## Approaches
 
@@ -385,7 +389,9 @@ views.
 
 ## Phases
 
-Each phase can ship alone. The plan comes after this note is approved.
+Each phase can ship alone. The plan is
+`docs/superpowers/plans/2026-12-22-one-graph-per-repo.md`: the first phase to
+the task, the later ones to the decision.
 
 1. **Scope everywhere, one view.** `Scope` becomes a required argument, the
    predicate helper and the leak fixture exist, `views` is on every row and
@@ -471,3 +477,5 @@ as re-adding one view; four phases with the query scope first.
   SCIP enrichment and generations; half-written versions; the wait behind
   another view's writes; the daemon's other per-root state; which backends.
   Each is now answered in the text or listed under Open questions.
+- 2026-12-22: plan written; one engine finding from it added to the
+  constraints (bulk loads and added columns).
