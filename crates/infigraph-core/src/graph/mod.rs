@@ -20,6 +20,7 @@ pub mod query_exec;
 pub mod remote_exec;
 pub mod rows;
 pub(crate) mod schema;
+pub mod scope;
 mod session_store;
 mod shared;
 pub mod store;
@@ -53,6 +54,7 @@ pub use queries::{
     SymbolRow, SymbolWithDocstring, TestContext, TestCoverage, TestTarget, TypeHierarchy,
 };
 pub use schema::{add_views_to_present_rel_tables, SCOPED_NODE_TABLES};
+pub use scope::Scope;
 pub use session_store::{
     caller_key, owner_of, record_id, session_key, EmbeddingSweep, Owner, Scan, SessionData,
     SessionStore, Skipped, SESSION_ENV_VARS,
