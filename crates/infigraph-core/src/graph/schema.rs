@@ -76,14 +76,14 @@ pub const MIGRATIONS: &[&str] = &[
     "ALTER TABLE Symbol ADD return_type STRING DEFAULT ''",
     "ALTER TABLE Symbol ADD category STRING DEFAULT 'impl'",
     "ALTER TABLE Symbol ADD scip_id STRING DEFAULT ''",
-    "CREATE NODE TABLE IF NOT EXISTS Statement(id STRING, kind STRING, condition STRING, start_line INT32, end_line INT32, depth INT32, parent_symbol STRING, PRIMARY KEY(id))",
-    "CREATE REL TABLE IF NOT EXISTS HAS_STATEMENT(FROM Symbol TO Statement)",
-    "CREATE NODE TABLE IF NOT EXISTS Concern(id STRING, kind STRING, detail STRING, PRIMARY KEY(id))",
-    "CREATE REL TABLE IF NOT EXISTS HAS_CONCERN(FROM Symbol TO Concern)",
-    "CREATE NODE TABLE IF NOT EXISTS ConfigBinding(id STRING, kind STRING, key STRING, value STRING, `profile` STRING, source_file STRING, PRIMARY KEY(id))",
-    "CREATE REL TABLE IF NOT EXISTS HAS_CONFIG(FROM Symbol TO ConfigBinding)",
-    "CREATE REL TABLE IF NOT EXISTS RESOLVES_TO(FROM Symbol TO Symbol, mechanism STRING, config_source STRING)",
-    "CREATE REL TABLE IF NOT EXISTS TAINT_FLOW(FROM Symbol TO Symbol, source_kind STRING, sink_kind STRING, path STRING)",
+    "CREATE NODE TABLE IF NOT EXISTS Statement(id STRING, kind STRING, condition STRING, start_line INT32, end_line INT32, depth INT32, parent_symbol STRING, views INT64 DEFAULT 1, PRIMARY KEY(id))",
+    "CREATE REL TABLE IF NOT EXISTS HAS_STATEMENT(FROM Symbol TO Statement, views INT64 DEFAULT 1)",
+    "CREATE NODE TABLE IF NOT EXISTS Concern(id STRING, kind STRING, detail STRING, views INT64 DEFAULT 1, PRIMARY KEY(id))",
+    "CREATE REL TABLE IF NOT EXISTS HAS_CONCERN(FROM Symbol TO Concern, views INT64 DEFAULT 1)",
+    "CREATE NODE TABLE IF NOT EXISTS ConfigBinding(id STRING, kind STRING, key STRING, value STRING, `profile` STRING, source_file STRING, views INT64 DEFAULT 1, PRIMARY KEY(id))",
+    "CREATE REL TABLE IF NOT EXISTS HAS_CONFIG(FROM Symbol TO ConfigBinding, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS RESOLVES_TO(FROM Symbol TO Symbol, mechanism STRING, config_source STRING, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS TAINT_FLOW(FROM Symbol TO Symbol, source_kind STRING, sink_kind STRING, path STRING, views INT64 DEFAULT 1)",
     // AIF3X-331 #16: INJECTS_DEPENDENCY/REGISTERS_MIDDLEWARE start as
     // language-plugin custom edges (see python_pack's CustomEdgeDef) but
     // callers_of() now names them explicitly, so they must always exist — a
@@ -93,8 +93,8 @@ pub const MIGRATIONS: &[&str] = &[
     // DEPENDS_ON already exists below as the unrelated Module->Dependency
     // package-manager-dependency table (a name collision on a Symbol->Symbol
     // table of the same name would clash with that existing table's schema).
-    "CREATE REL TABLE IF NOT EXISTS INJECTS_DEPENDENCY(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS REGISTERS_MIDDLEWARE(FROM Symbol TO Symbol)",
+    "CREATE REL TABLE IF NOT EXISTS INJECTS_DEPENDENCY(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS REGISTERS_MIDDLEWARE(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
     // R3.3.4 (docs/DESIGN-hardening.md §3.3.4): split the single R3.3.3
     // `generation` counter into two, so SCIP-enrichment staleness relative
     // to AST-only watcher reindexes is a distinguishable, surfaceable gap
@@ -128,8 +128,8 @@ pub const MIGRATIONS: &[&str] = &[
     // If the same repos later get group-linked and the real symbol becomes
     // resolvable, resolve_with_map's normal strategies take priority and this
     // fallback simply stops firing for that call site — the two coexist.
-    "CREATE NODE TABLE IF NOT EXISTS ExternalRef(id STRING, qualifier STRING, method STRING, PRIMARY KEY(id))",
-    "CREATE REL TABLE IF NOT EXISTS EXTERNAL_CALL(FROM Symbol TO ExternalRef)",
+    "CREATE NODE TABLE IF NOT EXISTS ExternalRef(id STRING, qualifier STRING, method STRING, views INT64 DEFAULT 1, PRIMARY KEY(id))",
+    "CREATE REL TABLE IF NOT EXISTS EXTERNAL_CALL(FROM Symbol TO ExternalRef, views INT64 DEFAULT 1)",
     // Cross-repo namespace-qualified C++ linking (multi::namespace_link) needs
     // to distinguish its static-lib edges from the pre-existing HTTP/gRPC
     // CALLS_SERVICE edges (method/path/target_service columns above), and to
@@ -138,6 +138,47 @@ pub const MIGRATIONS: &[&str] = &[
     // one, so both columns must be added via ALTER rather than assumed.
     "ALTER TABLE CALLS_SERVICE ADD protocol STRING DEFAULT ''",
     "ALTER TABLE CALLS_SERVICE ADD qualifier STRING DEFAULT ''",
+    // The worktree scope (graph::scope): which views hold a row or an edge, a bit per
+    // view. Every table gains the column except `GraphMeta`. A graph made before it gets
+    // the column here, and every row it already holds reads 1, the only view such a graph
+    // has. On a graph that already has it these fail and are ignored, like every `ALTER`
+    // above. Edge tables that a language plugin created are not named here;
+    // `add_views_to_present_rel_tables` finds them in the catalog.
+    "ALTER TABLE Statement ADD views INT64 DEFAULT 1",
+    "ALTER TABLE HAS_STATEMENT ADD views INT64 DEFAULT 1",
+    "ALTER TABLE Concern ADD views INT64 DEFAULT 1",
+    "ALTER TABLE HAS_CONCERN ADD views INT64 DEFAULT 1",
+    "ALTER TABLE ConfigBinding ADD views INT64 DEFAULT 1",
+    "ALTER TABLE HAS_CONFIG ADD views INT64 DEFAULT 1",
+    "ALTER TABLE RESOLVES_TO ADD views INT64 DEFAULT 1",
+    "ALTER TABLE TAINT_FLOW ADD views INT64 DEFAULT 1",
+    "ALTER TABLE INJECTS_DEPENDENCY ADD views INT64 DEFAULT 1",
+    "ALTER TABLE REGISTERS_MIDDLEWARE ADD views INT64 DEFAULT 1",
+    "ALTER TABLE ExternalRef ADD views INT64 DEFAULT 1",
+    "ALTER TABLE EXTERNAL_CALL ADD views INT64 DEFAULT 1",
+    "ALTER TABLE Symbol ADD views INT64 DEFAULT 1",
+    "ALTER TABLE Module ADD views INT64 DEFAULT 1",
+    "ALTER TABLE Cluster ADD views INT64 DEFAULT 1",
+    "ALTER TABLE File ADD views INT64 DEFAULT 1",
+    "ALTER TABLE Folder ADD views INT64 DEFAULT 1",
+    "ALTER TABLE Dependency ADD views INT64 DEFAULT 1",
+    "ALTER TABLE CALLS ADD views INT64 DEFAULT 1",
+    "ALTER TABLE DEPENDS_ON ADD views INT64 DEFAULT 1",
+    "ALTER TABLE IMPORTS ADD views INT64 DEFAULT 1",
+    "ALTER TABLE CONTAINS ADD views INT64 DEFAULT 1",
+    "ALTER TABLE INHERITS ADD views INT64 DEFAULT 1",
+    "ALTER TABLE IMPLEMENTS ADD views INT64 DEFAULT 1",
+    "ALTER TABLE TESTED_BY ADD views INT64 DEFAULT 1",
+    "ALTER TABLE READS ADD views INT64 DEFAULT 1",
+    "ALTER TABLE WRITES ADD views INT64 DEFAULT 1",
+    "ALTER TABLE REFERENCES ADD views INT64 DEFAULT 1",
+    "ALTER TABLE MEMBER_OF ADD views INT64 DEFAULT 1",
+    "ALTER TABLE SIMILAR_TO ADD views INT64 DEFAULT 1",
+    "ALTER TABLE BRIDGE_TO ADD views INT64 DEFAULT 1",
+    "ALTER TABLE CONTAINS_FILE ADD views INT64 DEFAULT 1",
+    "ALTER TABLE CONTAINS_FOLDER ADD views INT64 DEFAULT 1",
+    "ALTER TABLE DEFINES ADD views INT64 DEFAULT 1",
+    "ALTER TABLE CALLS_SERVICE ADD views INT64 DEFAULT 1",
 ];
 
 /// The schema version THIS binary writes (R8.1, #85). Bump it whenever
@@ -146,7 +187,11 @@ pub const MIGRATIONS: &[&str] = &[
 /// this refuses with a `Config`-style error instead of open-and-guess.
 /// Older/unstamped databases are migrated forward by the unconditional
 /// DDL pass exactly as before, then stamped.
-pub const SCHEMA_VERSION: i64 = 1;
+///
+/// 2: every table but `GraphMeta` carries `views`. A binary from before it names no
+/// columns on some of its bulk loads, and such a load fails on a table that has a column
+/// the file lacks (`tests/engine_scope_assumptions.rs`), so it must not write this graph.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Kuzu schema DDL for the infigraph graph.
 pub const CREATE_SCHEMA: &[&str] = &[
@@ -168,6 +213,7 @@ pub const CREATE_SCHEMA: &[&str] = &[
         return_type STRING,
         category STRING,
         scip_id STRING,
+        views INT64 DEFAULT 1,
         PRIMARY KEY(id)
     )",
     "CREATE NODE TABLE IF NOT EXISTS Module(
@@ -177,12 +223,14 @@ pub const CREATE_SCHEMA: &[&str] = &[
         language STRING,
         content_hash STRING,
         summary STRING,
+        views INT64 DEFAULT 1,
         PRIMARY KEY(id)
     )",
     "CREATE NODE TABLE IF NOT EXISTS Cluster(
         id STRING,
         name STRING,
         description STRING,
+        views INT64 DEFAULT 1,
         PRIMARY KEY(id)
     )",
     "CREATE NODE TABLE IF NOT EXISTS File(
@@ -191,12 +239,14 @@ pub const CREATE_SCHEMA: &[&str] = &[
         path STRING,
         language STRING,
         symbol_count INT32,
+        views INT64 DEFAULT 1,
         PRIMARY KEY(id)
     )",
     "CREATE NODE TABLE IF NOT EXISTS Folder(
         id STRING,
         name STRING,
         path STRING,
+        views INT64 DEFAULT 1,
         PRIMARY KEY(id)
     )",
     "CREATE NODE TABLE IF NOT EXISTS Dependency(
@@ -205,6 +255,7 @@ pub const CREATE_SCHEMA: &[&str] = &[
         version STRING,
         ecosystem STRING,
         is_dev BOOLEAN,
+        views INT64 DEFAULT 1,
         PRIMARY KEY(id)
     )",
     "CREATE NODE TABLE IF NOT EXISTS Statement(
@@ -215,33 +266,34 @@ pub const CREATE_SCHEMA: &[&str] = &[
         end_line INT32,
         depth INT32,
         parent_symbol STRING,
+        views INT64 DEFAULT 1,
         PRIMARY KEY(id)
     )",
     // Relationship tables
-    "CREATE REL TABLE IF NOT EXISTS CALLS(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS DEPENDS_ON(FROM Module TO Dependency, is_dev BOOLEAN)",
-    "CREATE REL TABLE IF NOT EXISTS IMPORTS(FROM Module TO Module)",
-    "CREATE REL TABLE IF NOT EXISTS CONTAINS(FROM Module TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS INHERITS(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS IMPLEMENTS(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS TESTED_BY(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS READS(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS WRITES(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS REFERENCES(FROM Symbol TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS MEMBER_OF(FROM Symbol TO Cluster)",
-    "CREATE REL TABLE IF NOT EXISTS SIMILAR_TO(FROM Symbol TO Symbol, score FLOAT)",
-    "CREATE REL TABLE IF NOT EXISTS BRIDGE_TO(FROM Symbol TO Symbol, bridge_kind STRING, detail STRING)",
-    "CREATE REL TABLE IF NOT EXISTS CONTAINS_FILE(FROM Folder TO File)",
-    "CREATE REL TABLE IF NOT EXISTS CONTAINS_FOLDER(FROM Folder TO Folder)",
-    "CREATE REL TABLE IF NOT EXISTS DEFINES(FROM File TO Symbol)",
-    "CREATE REL TABLE IF NOT EXISTS CALLS_SERVICE(FROM Symbol TO Symbol, method STRING, path STRING, target_service STRING, protocol STRING DEFAULT '', qualifier STRING DEFAULT '')",
-    "CREATE REL TABLE IF NOT EXISTS HAS_STATEMENT(FROM Symbol TO Statement)",
-    "CREATE NODE TABLE IF NOT EXISTS Concern(id STRING, kind STRING, detail STRING, PRIMARY KEY(id))",
-    "CREATE REL TABLE IF NOT EXISTS HAS_CONCERN(FROM Symbol TO Concern)",
-    "CREATE NODE TABLE IF NOT EXISTS ConfigBinding(id STRING, kind STRING, key STRING, value STRING, `profile` STRING, source_file STRING, PRIMARY KEY(id))",
-    "CREATE REL TABLE IF NOT EXISTS HAS_CONFIG(FROM Symbol TO ConfigBinding)",
-    "CREATE REL TABLE IF NOT EXISTS RESOLVES_TO(FROM Symbol TO Symbol, mechanism STRING, config_source STRING)",
-    "CREATE REL TABLE IF NOT EXISTS TAINT_FLOW(FROM Symbol TO Symbol, source_kind STRING, sink_kind STRING, path STRING)",
+    "CREATE REL TABLE IF NOT EXISTS CALLS(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS DEPENDS_ON(FROM Module TO Dependency, is_dev BOOLEAN, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS IMPORTS(FROM Module TO Module, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS CONTAINS(FROM Module TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS INHERITS(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS IMPLEMENTS(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS TESTED_BY(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS READS(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS WRITES(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS REFERENCES(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS MEMBER_OF(FROM Symbol TO Cluster, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS SIMILAR_TO(FROM Symbol TO Symbol, score FLOAT, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS BRIDGE_TO(FROM Symbol TO Symbol, bridge_kind STRING, detail STRING, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS CONTAINS_FILE(FROM Folder TO File, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS CONTAINS_FOLDER(FROM Folder TO Folder, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS DEFINES(FROM File TO Symbol, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS CALLS_SERVICE(FROM Symbol TO Symbol, method STRING, path STRING, target_service STRING, protocol STRING DEFAULT '', qualifier STRING DEFAULT '', views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS HAS_STATEMENT(FROM Symbol TO Statement, views INT64 DEFAULT 1)",
+    "CREATE NODE TABLE IF NOT EXISTS Concern(id STRING, kind STRING, detail STRING, views INT64 DEFAULT 1, PRIMARY KEY(id))",
+    "CREATE REL TABLE IF NOT EXISTS HAS_CONCERN(FROM Symbol TO Concern, views INT64 DEFAULT 1)",
+    "CREATE NODE TABLE IF NOT EXISTS ConfigBinding(id STRING, kind STRING, key STRING, value STRING, `profile` STRING, source_file STRING, views INT64 DEFAULT 1, PRIMARY KEY(id))",
+    "CREATE REL TABLE IF NOT EXISTS HAS_CONFIG(FROM Symbol TO ConfigBinding, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS RESOLVES_TO(FROM Symbol TO Symbol, mechanism STRING, config_source STRING, views INT64 DEFAULT 1)",
+    "CREATE REL TABLE IF NOT EXISTS TAINT_FLOW(FROM Symbol TO Symbol, source_kind STRING, sink_kind STRING, path STRING, views INT64 DEFAULT 1)",
     // R3.3.3/R3.3.4 (docs/DESIGN-hardening.md §3.3.3-4): a single-row table
     // holding two monotonically incremented generation counters.
     // `ast_generation` is bumped once per completed write to the graph
@@ -260,7 +312,7 @@ use super::gated::GatedConnection;
 
 pub fn ensure_custom_edge_table(conn: &GatedConnection<'_>, edge_name: &str) -> anyhow::Result<()> {
     let ddl = format!(
-        "CREATE REL TABLE IF NOT EXISTS {}(FROM Symbol TO Symbol)",
+        "CREATE REL TABLE IF NOT EXISTS {}(FROM Symbol TO Symbol, views INT64 DEFAULT 1)",
         edge_name
     );
     match conn.query(&ddl) {
@@ -278,4 +330,54 @@ pub fn ensure_custom_edge_table(conn: &GatedConnection<'_>, edge_name: &str) -> 
             }
         }
     }
+}
+
+/// The node tables whose rows belong to a view. `GraphMeta` is the store's own.
+pub const SCOPED_NODE_TABLES: &[&str] = &[
+    "Symbol",
+    "Module",
+    "File",
+    "Folder",
+    "Statement",
+    "Concern",
+    "ConfigBinding",
+    "Cluster",
+    "Dependency",
+    "ExternalRef",
+];
+
+/// Adds `views` to every rel table this graph holds that lacks it, and returns how many it
+/// altered. `MIGRATIONS` names the built-in tables; this covers the ones it cannot name,
+/// the edge tables `ensure_custom_edge_table` created for a language plugin before the
+/// column existed. Without it `r.views` on such a table is a binder error, not an empty
+/// result. Runs on a writer's open, after `MIGRATIONS`.
+pub fn add_views_to_present_rel_tables(conn: &GatedConnection<'_>) -> anyhow::Result<usize> {
+    let read = |cypher: &str| -> anyhow::Result<Vec<Vec<String>>> {
+        let result = conn
+            .query(cypher)
+            .map_err(|e| anyhow::anyhow!("{cypher}: {e}"))?;
+        Ok(result
+            .map(|row| row.iter().map(|v| v.to_string()).collect())
+            .collect())
+    };
+    // `show_tables` rows are (id, name, type, database name, comment).
+    let rel_tables: Vec<String> = read("CALL show_tables() RETURN *")?
+        .into_iter()
+        .filter(|row| row.get(2).map(String::as_str) == Some("REL"))
+        .filter_map(|row| row.into_iter().nth(1))
+        .collect();
+    let mut altered = 0;
+    for table in rel_tables {
+        // `table_info` rows are (property id, name, type, default expression, ...).
+        let has_views = read(&format!("CALL table_info('{table}') RETURN *"))?
+            .iter()
+            .any(|row| row.get(1).map(String::as_str) == Some("views"));
+        if has_views {
+            continue;
+        }
+        conn.query(&format!("ALTER TABLE {table} ADD views INT64 DEFAULT 1"))
+            .map_err(|e| anyhow::anyhow!("failed to add views to edge table '{table}': {e}"))?;
+        altered += 1;
+    }
+    Ok(altered)
 }

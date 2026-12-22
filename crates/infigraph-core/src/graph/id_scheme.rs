@@ -251,9 +251,14 @@ mod tests {
         assert!(!outdated(&NoStamp(0)), "nothing in it to rename");
     }
 
+    /// The id scheme has its own stamp and never moves `SCHEMA_VERSION`. The version is 2
+    /// for another reason: the `views` column of the worktree scope.
     #[test]
-    fn the_table_layout_is_unchanged_so_an_older_binary_still_opens_it() {
-        assert_eq!(super::super::schema::SCHEMA_VERSION, 1);
+    fn the_id_scheme_is_not_what_the_schema_version_counts() {
+        assert_eq!(super::super::schema::SCHEMA_VERSION, 2);
+        assert!(super::super::schema::MIGRATIONS
+            .iter()
+            .any(|m| m.contains("GraphMeta ADD id_scheme")));
     }
 
     #[test]

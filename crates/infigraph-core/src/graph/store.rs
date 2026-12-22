@@ -654,14 +654,18 @@ fn read_stored_schema_version(db: &Database) -> i64 {
 /// side-effect-free. Older/unstamped versions return Ok: the unconditional
 /// CREATE/MIGRATIONS pass migrates them forward, exactly as before.
 fn refuse_newer_schema(db: &Database, db_path: &Path) -> Result<()> {
+    refuse_schema_newer_than(db, db_path, super::schema::SCHEMA_VERSION)
+}
+
+/// [`refuse_newer_schema`] for a binary that understands schemas up to `understands`.
+fn refuse_schema_newer_than(db: &Database, db_path: &Path, understands: i64) -> Result<()> {
     let stored = read_stored_schema_version(db);
-    if stored > super::schema::SCHEMA_VERSION {
+    if stored > understands {
         anyhow::bail!(
             "graph {} was written by a newer infigraph (schema v{stored}; this binary \
-             understands up to v{}) -- upgrade infigraph rather than opening it with \
-             this version",
+             understands up to v{understands}) -- upgrade infigraph rather than opening it \
+             with this version",
             db_path.display(),
-            super::schema::SCHEMA_VERSION
         );
     }
     Ok(())
@@ -1826,6 +1830,9 @@ impl GraphStore {
         for migration in MIGRATIONS {
             let _ = conn.query(migration);
         }
+        // Before the stamp: a graph stamped with this version has `views` on every
+        // table it holds, plugin edge tables included.
+        super::schema::add_views_to_present_rel_tables(&conn)?;
         // R8.1 (#85): stamp the schema version this binary just ensured.
         // ON CREATE initializes BOTH generation counters explicitly --
         // Kuzu's NULL+1=NULL arithmetic on a never-initialized column bit
@@ -3524,6 +3531,27 @@ mod tests {
             .map(|_| ())
             .expect_err("read-only must refuse a newer schema too");
         assert!(err.to_string().contains("newer infigraph"), "{err}");
+    }
+
+    /// Schema 2 added `views` to every table. A binary that knows only schema 1 names no
+    /// columns on some bulk loads, which fail on such a table, so it has to refuse the
+    /// graph before it writes anything. This is the check that binary runs, with its own
+    /// version in place of this build's.
+    #[test]
+    fn a_binary_that_knows_schema_one_refuses_schema_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(crate::graph::names::STEM);
+        drop(GraphStore::open(&db_path).unwrap());
+
+        let db = Database::new(&db_path, SystemConfig::default()).unwrap();
+        assert_eq!(read_stored_schema_version(&db), 2);
+        let err = refuse_schema_newer_than(&db, &db_path, 1)
+            .expect_err("a binary of schema 1 must refuse a graph of schema 2");
+        let text = err.to_string();
+        assert!(text.contains("newer infigraph"), "{text}");
+        assert!(text.contains("schema v2"), "{text}");
+        assert!(text.contains("up to v1"), "{text}");
+        refuse_schema_newer_than(&db, &db_path, 2).expect("this build opens it");
     }
 
     #[test]

@@ -820,7 +820,10 @@ pub(crate) fn copy_edges_with_bad_record_retry(
             );
             break;
         }
-        match conn.query(&format!("COPY {table} FROM '{}'", fwd_slash_path(edge_pq))) {
+        match conn.query(&format!(
+            "COPY {table} () FROM '{}'",
+            fwd_slash_path(edge_pq)
+        )) {
             Ok(_) => {
                 let _ = std::fs::remove_file(edge_pq);
                 return Ok(());

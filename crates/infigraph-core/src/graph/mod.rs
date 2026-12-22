@@ -52,6 +52,7 @@ pub use queries::{
     ImpactRow, KindCount, LanguageCount, ReferenceRow, SkeletonSymbol, SymbolDetail, SymbolMeta,
     SymbolRow, SymbolWithDocstring, TestContext, TestCoverage, TestTarget, TypeHierarchy,
 };
+pub use schema::{add_views_to_present_rel_tables, SCOPED_NODE_TABLES};
 pub use session_store::{
     caller_key, owner_of, record_id, session_key, EmbeddingSweep, Owner, Scan, SessionData,
     SessionStore, Skipped, SESSION_ENV_VARS,

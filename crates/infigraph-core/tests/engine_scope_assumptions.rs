@@ -291,3 +291,50 @@ fn copy_with_a_column_list_fills_the_default() {
         "a load that carries the column writes what the file says"
     );
 }
+
+/// A rel table's load takes its two ends first, then the properties the statement names, in
+/// that order. An empty list means the file holds the ends alone.
+#[test]
+fn a_rel_load_names_its_properties_after_the_two_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let conn = Connection::new(&db).unwrap();
+    old_schema(&conn);
+    run(&conn, "CREATE REL TABLE P(FROM N TO N, w STRING)");
+    run(&conn, "ALTER TABLE C ADD views INT64 DEFAULT 1");
+    run(&conn, "ALTER TABLE P ADD views INT64 DEFAULT 1");
+    run(
+        &conn,
+        "CREATE (:N {id: 'a'}), (:N {id: 'b'}), (:N {id: 'c'})",
+    );
+
+    let ends = write_lines(&dir.path().join("ends.csv"), &["a,b"]);
+    run(&conn, &format!("COPY C () FROM '{ends}' (HEADER=false)"));
+    let with_views = write_lines(&dir.path().join("views.csv"), &["b,c,2"]);
+    run(
+        &conn,
+        &format!("COPY C (views) FROM '{with_views}' (HEADER=false)"),
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "MATCH (a:N)-[r:C]->(b:N) RETURN a.id, b.id, r.views ORDER BY a.id"
+        ),
+        [["a", "b", "1"], ["b", "c", "2"]]
+    );
+
+    let one = write_lines(&dir.path().join("one.csv"), &["a,b,x"]);
+    run(&conn, &format!("COPY P (w) FROM '{one}' (HEADER=false)"));
+    let both = write_lines(&dir.path().join("both.csv"), &["b,c,y,2"]);
+    run(
+        &conn,
+        &format!("COPY P (w, views) FROM '{both}' (HEADER=false)"),
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "MATCH (a:N)-[r:P]->(b:N) RETURN a.id, r.w, r.views ORDER BY a.id"
+        ),
+        [["a", "x", "1"], ["b", "y", "2"]]
+    );
+}

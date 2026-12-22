@@ -115,7 +115,7 @@ impl GraphStore {
         let copy_ok = !folders_exist
             && conn
                 .query(&format!(
-                    "COPY Folder FROM '{}'",
+                    "COPY Folder (id, name, path) FROM '{}'",
                     fwd_slash_path(&folder_pq)
                 ))
                 .is_ok();
@@ -130,7 +130,7 @@ impl GraphStore {
             parquet_loader::write_edge_parquet(&cf_pq, &cf_refs)?;
             gate.tick()?;
             if let Err(e) = conn.query(&format!(
-                "COPY CONTAINS_FOLDER FROM '{}'",
+                "COPY CONTAINS_FOLDER () FROM '{}'",
                 fwd_slash_path(&cf_pq)
             )) {
                 eprintln!("warn: COPY CONTAINS_FOLDER failed ({e}), using UNWIND fallback");
@@ -153,7 +153,7 @@ impl GraphStore {
             parquet_loader::write_edge_parquet(&cfile_pq, &cfile_refs)?;
             gate.tick()?;
             if let Err(e) = conn.query(&format!(
-                "COPY CONTAINS_FILE FROM '{}'",
+                "COPY CONTAINS_FILE () FROM '{}'",
                 fwd_slash_path(&cfile_pq)
             )) {
                 eprintln!("warn: COPY CONTAINS_FILE failed ({e}), using UNWIND fallback");
@@ -538,11 +538,17 @@ impl GraphStore {
         // transaction that could roll them back.
         let mut gate = self.growth_gate(1);
         gate.tick()?;
-        conn.query(&format!("COPY Module FROM '{}'", fwd_slash_path(&mod_pq)))
-            .map_err(|e| anyhow::anyhow!("COPY Module failed: {e}"))?;
+        conn.query(&format!(
+            "COPY Module (id, name, file, language, content_hash, summary) FROM '{}'",
+            fwd_slash_path(&mod_pq)
+        ))
+        .map_err(|e| anyhow::anyhow!("COPY Module failed: {e}"))?;
         gate.tick()?;
-        conn.query(&format!("COPY File FROM '{}'", fwd_slash_path(&file_pq)))
-            .map_err(|e| anyhow::anyhow!("COPY File failed: {e}"))?;
+        conn.query(&format!(
+            "COPY File (id, name, path, language, symbol_count) FROM '{}'",
+            fwd_slash_path(&file_pq)
+        ))
+        .map_err(|e| anyhow::anyhow!("COPY File failed: {e}"))?;
         gate.tick()?;
         conn.query(&format!(
             "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, category, scip_id) FROM '{}'",
@@ -574,7 +580,7 @@ impl GraphStore {
             )?;
             gate.tick()?;
             conn.query(&format!(
-                "COPY Statement FROM '{}'",
+                "COPY Statement (id, kind, condition, start_line, end_line, depth, parent_symbol) FROM '{}'",
                 fwd_slash_path(&stmt_pq)
             ))
             .map_err(|e| anyhow::anyhow!("COPY Statement failed: {e}"))?;
