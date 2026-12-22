@@ -52,6 +52,22 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "benchmark binary: sizes a database directory",
     ),
     (
+        "crates/infigraph-core/src/search/grep_line.rs",
+        "<WalkBuilder::new>",
+        "`infigraph grep` searches a directory its command line NAMED. The main walk goes through \
+         `walk_builder`; this fallback runs only when the ignore rules skip that whole directory \
+         (`vendor`, one under an ignored parent) and turns the filters off, because naming a \
+         directory is how to search it, as `grep -r` would",
+    ),
+    (
+        "crates/infigraph-core/src/search/grep_line.rs",
+        "<ignore::Walk>",
+        "`infigraph grep` searches a directory its command line NAMED. The main walk goes through \
+         `walk_builder`; this fallback runs only when the ignore rules skip that whole directory \
+         (`vendor`, one under an ignored parent) and turns the filters off, because naming a \
+         directory is how to search it, as `grep -r` would",
+    ),
+    (
         "crates/infigraph-core/src/clone.rs",
         "copy_dir_excluding",
         "deliberately unfiltered: copies a project's own `.infigraph/` directory, excluding \
