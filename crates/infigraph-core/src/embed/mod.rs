@@ -274,12 +274,19 @@ pub fn embedder_marker_after(
 // alone (see `embed::delta`). Off means every update rewrites the whole file,
 // as before. `delta_min_vectors`: a store smaller than this is always
 // written whole.
+//
+// `settle_secs`: how long after the last reindex, with no other following, the
+// daemon updates the embeddings (0: after every one). `settle_max_secs`: the
+// longest a reindex waits for that when they never stop. See
+// `daemon::embed_settle`.
 crate::settings! {
     embed {
         #[legacy = "INFIGRAPH_MODEL_DIR"]
         model_dir: String = String::new(),
         delta_writes: crate::settings::Toggle = crate::settings::Toggle(true),
         delta_min_vectors: u64 = delta::DELTA_MIN_BASE_VECTORS as u64,
+        settle_secs: u64 = 30,
+        settle_max_secs: u64 = 120,
     }
 }
 

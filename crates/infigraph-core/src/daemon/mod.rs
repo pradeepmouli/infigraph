@@ -2,6 +2,7 @@ pub(crate) mod backoff;
 pub mod control;
 pub mod coordinator_port;
 pub(crate) mod drain;
+pub(crate) mod embed_settle;
 pub mod fault;
 pub mod idle_exit;
 pub mod lease;
@@ -1228,6 +1229,10 @@ where
     // When the last SCIP import landed and its embeddings are not yet
     // reconciled (see `SCIP_EMBED_SETTLE`).
     let mut scip_embeddings_pending_since: Option<std::time::Instant> = None;
+    // What drains wrote and no embeddings update has covered yet, and how long
+    // it waits for the next drain (see `embed_settle`).
+    let mut pending_embeddings = embed_settle::PendingEmbeddings::default();
+    let embed_settle = embed_settle::Settle::from_settings();
     // A `WriteRequest::IndexDocs` running on `docs_control` (docs opt-in),
     // reaped by `finish_docs_write` below.
     let mut docs_write_in_flight: Option<PendingDocsWrite> = None;
@@ -1525,7 +1530,6 @@ where
                 removed_in_drain,
             } = drain_in_flight.take().expect("checked is_some just above");
             let (guard, finish) = finish_drain(&infigraph_dir, drain_rt.block_on(handle));
-            let mut embed_after_drain: Option<Vec<String>> = None;
             match finish {
                 DrainFinish::Completed(outcome) => {
                     fault::clear(&infigraph_dir, None);
@@ -1539,6 +1543,18 @@ where
                     // Without it a removals-only session could never trip
                     // the periodic whole-project pass below.
                     changes_since_periodic += outcome.extractions.len() + removed_in_drain.len();
+                    // Their embeddings are updated once drains settle (below).
+                    // Removals count: a drain that only removed files has
+                    // vectors to prune.
+                    pending_embeddings.add(
+                        outcome
+                            .extractions
+                            .iter()
+                            .map(|e| e.file.clone())
+                            .chain(outcome.removals.iter().cloned())
+                            .chain(removed_in_drain.iter().cloned()),
+                        std::time::Instant::now(),
+                    );
 
                     // R3.3.5: only extractions that actually made it into
                     // `outcome` were confirmed written (a per-file read/parse
@@ -1565,23 +1581,10 @@ where
                             });
                         }
                     }
-                    // Embedded after `index.lock` is released (below): the
-                    // loop thread is the only writer of `embeddings.bin`
-                    // (clients ask it through `UpdateEmbeddings`), so the
-                    // update needs no lock of its own, and holding the
-                    // graph's write lock through it only kept every other
-                    // writer waiting.
-                    embed_after_drain = Some(
-                        outcome
-                            .extractions
-                            .iter()
-                            .map(|e| e.file.clone())
-                            .collect::<Vec<String>>(),
-                    );
                     // One lent handle for the batch. A handler whose write failed says so, and
                     // the rest of the batch is not handed a store we now suspect: it is dropped
-                    // and reopened as a failed drain's is, and the embeddings update below,
-                    // which would read it, is skipped.
+                    // and reopened as a failed drain's is. The embeddings update waiting on
+                    // this drain opens a store of its own when it is due.
                     let held = crate::watch::HeldStore::new(Arc::clone(&prism));
                     let mut handler_failed = false;
                     for extraction in &outcome.extractions {
@@ -1600,7 +1603,6 @@ where
                     }
                     drop(held);
                     if handler_failed {
-                        embed_after_drain = None;
                         poison_watch_db(&mut held_prism);
                     }
                 }
@@ -1616,14 +1618,27 @@ where
                 DrainFinish::Failed => poison_watch_db(&mut held_prism),
             }
             drop(guard);
-            if let (Some(files), Some(backend)) = (embed_after_drain, prism.backend()) {
-                if !files.is_empty() {
-                    let changed: Vec<&str> = files.iter().map(String::as_str).collect();
-                    if let Err(e) = crate::embed::update_embeddings(backend, root, &changed) {
-                        eprintln!("[watch] embedding update failed: {e}");
-                    }
-                }
-            }
+        }
+
+        // The embeddings of what drains wrote, once they have settled. This
+        // loop thread is the only writer of `embeddings.bin` (clients ask it
+        // through `UpdateEmbeddings`), so the update needs no lock of its own,
+        // and `index.lock` was released above: holding it here only kept every
+        // other writer waiting. Between a drain's reap and the next one's
+        // start, so an update never competes with a drain; not during a full
+        // reindex, which ends by reconciling every symbol of the graph it
+        // swaps in.
+        if drain_in_flight.is_none()
+            && full_reindex_in_flight.is_none()
+            && pending_embeddings.due(embed_settle, std::time::Instant::now())
+        {
+            update_settled_embeddings(
+                root,
+                &shared_registry,
+                &mut held_prism,
+                &mut reopen_backoff,
+                &mut pending_embeddings,
+            );
         }
 
         // Reap a finished full-reindex build the same way the regular drain
@@ -1655,6 +1670,8 @@ where
             drop(reindex_slot);
 
             if let Some(languages) = scheduled_languages {
+                // The swap reconciled every symbol's embeddings.
+                pending_embeddings.clear();
                 // The swapped-in graph has fresh counters, so the staleness
                 // trigger's retry gate from the old graph is meaningless --
                 // whether or not enrichment gets spawned below. Left in
@@ -1923,7 +1940,9 @@ where
             scip_import_in_flight.is_some(),
         ) {
             scip_embeddings_pending_since = None;
-            if !reconcile_embeddings_after_scip(root, &held_prism) {
+            if reconcile_embeddings_after_scip(root, &held_prism) {
+                pending_embeddings.clear();
+            } else {
                 // No store open (a failed handler's was just dropped): try again after the
                 // next settle, when the loop has reopened it.
                 scip_embeddings_pending_since = Some(std::time::Instant::now());
@@ -2149,6 +2168,8 @@ where
                 eprintln!("[daemon] dropped {dropped} write(s): their clients disconnected");
             }
             for (request, reply) in std::mem::take(&mut deferred) {
+                let updates_embeddings = matches!(request, WriteRequest::UpdateEmbeddings { .. });
+                let request = pending_embeddings.folded_into(request);
                 match route_write(
                     root,
                     request,
@@ -2167,7 +2188,11 @@ where
                     docs_write_in_flight.is_some(),
                     &mut reindex_gate,
                 ) {
-                    Routed::Done => {}
+                    Routed::Done => {
+                        if updates_embeddings {
+                            pending_embeddings.clear();
+                        }
+                    }
                     Routed::Started(PendingWork::FullReindex(p)) => {
                         full_reindex_in_flight = Some(p);
                         // Any rebuild answers a pending recovery sentinel.
@@ -2437,8 +2462,17 @@ where
     }
     // Imports whose embeddings were still waiting to settle are reconciled
     // now rather than left for the next daemon to find stale.
-    if scip_embeddings_pending_since.take().is_some() {
-        let _ = reconcile_embeddings_after_scip(root, &held_prism);
+    if scip_embeddings_pending_since.take().is_some()
+        && reconcile_embeddings_after_scip(root, &held_prism)
+    {
+        pending_embeddings.clear();
+    }
+    // Likewise the drains whose embeddings had not settled. Only through a
+    // store that is already open, and not into a project that is gone.
+    if !pending_embeddings.is_empty() && !path_is_gone(root, root_identity) {
+        if let Some(backend) = held_prism.as_ref().and_then(|p| p.backend()) {
+            run_settled_update(root, backend, &mut pending_embeddings);
+        }
     }
     // A docs index that started gets `DOCS_WRITE_STOP_GRACE` to finish and
     // answer its client (#204 D3: started work is never cancelled). It cannot
@@ -3654,6 +3688,45 @@ fn reconcile_embeddings_after_scip(root: &Path, held: &HeldPrism) -> bool {
         Err(e) => eprintln!("[daemon] scip-import: embedding update failed: {e}"),
     }
     true
+}
+
+/// Runs the embeddings update that settled drains left pending, through the
+/// daemon's own store, opening it first if needed. Left pending while a live
+/// writer holds the graph or the reopen backs off.
+fn update_settled_embeddings(
+    root: &Path,
+    registry: &Arc<crate::lang::LanguageRegistry>,
+    held: &mut HeldPrism,
+    reopen_backoff: &mut ReopenBackoff,
+    pending: &mut embed_settle::PendingEmbeddings,
+) {
+    if !reopen_backoff.should_attempt() || (held.is_none() && wait_for_graph_writer(root)) {
+        return;
+    }
+    match watch_db(root, registry, held) {
+        Ok(prism) => {
+            reopen_backoff.succeeded(root);
+            if let Some(backend) = prism.backend() {
+                run_settled_update(root, backend, pending);
+            }
+        }
+        Err(e) => log_reopen_failure(root, "watch", reopen_backoff, &e),
+    }
+}
+
+/// One update over everything `pending` holds. A failure is logged and
+/// recorded (`last_run`) and the files are not retried: the generation marker
+/// stays behind, which is what reports the vectors as stale.
+fn run_settled_update(
+    root: &Path,
+    backend: &dyn crate::graph::GraphBackend,
+    pending: &mut embed_settle::PendingEmbeddings,
+) {
+    let files = pending.take();
+    let changed: Vec<&str> = files.iter().map(String::as_str).collect();
+    if let Err(e) = crate::embed::update_embeddings(backend, root, &changed) {
+        eprintln!("[watch] embedding update failed: {e}");
+    }
 }
 
 /// Give one rebuild's result to every client waiting on it (#164).
