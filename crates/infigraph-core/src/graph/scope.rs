@@ -72,6 +72,10 @@ impl Scope {
     /// predicates are the literal `true` and its per-hop filter is empty, so a statement
     /// built for any backend stays valid there. Such a graph has one view by construction,
     /// which is why reading all of it leaks nothing.
+    ///
+    /// Not for a caller to pick: a handle gets it from the store it reads
+    /// (`GraphStore::sole_scope`, [`sole_scope_behind`]) or is a backend without the column.
+    #[doc(hidden)]
     pub const UNSCOPED: Scope = Scope {
         bit: 1,
         filters: false,
@@ -112,13 +116,43 @@ impl Scope {
             .join(" AND ")
     }
 
-    /// The per-hop filter of a variable-length pattern, to follow the range:
-    /// `-[e:CALLS* 1..3 (r, n | WHERE (r.views & 4) <> 0)]->`.
+    /// The per-hop filter of a variable-length pattern, to follow the range (or the `*`
+    /// of an unbounded one): `-[e:CALLS* 1..3 (r, n | WHERE (r.views & 4) <> 0)]->`.
+    /// It binds `r` and `n` for the hop, so a statement that uses it names nothing else so.
     pub fn each_hop(self) -> String {
         if !self.filters {
             return String::new();
         }
         format!("(r, n | WHERE {})", self.holds("r"))
+    }
+}
+
+/// The scope of a handle on the graph behind `exec`, while a store has one view, for a
+/// handle that is not told which store it reads: [`Scope::SOLE`], or [`Scope::UNSCOPED`]
+/// when the graph was written before `views` and nothing has migrated it. `None` when the
+/// graph could not be asked.
+///
+/// A handle that opened the store itself asks the store (`GraphStore::sole_scope`). One
+/// that reads through the daemon cannot: the daemon may be of the build before `views`,
+/// kept running across an upgrade, serving a graph on which no scoped statement binds.
+pub fn sole_scope_behind(exec: &dyn super::query_exec::QueryExec) -> Option<Scope> {
+    let version = exec.query_rows("MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version");
+    match version {
+        Ok(rows) => {
+            let stamped = rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|v| v.trim_matches('"').parse::<i64>().ok())
+                .unwrap_or(0);
+            Some(if stamped >= super::schema::VIEWS_SINCE_SCHEMA {
+                Scope::SOLE
+            } else {
+                Scope::UNSCOPED
+            })
+        }
+        // No such table or column: a graph from before the schema was stamped at all.
+        Err(e) if format!("{e:#}").contains("Binder exception") => Some(Scope::UNSCOPED),
+        Err(_) => None,
     }
 }
 

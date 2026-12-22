@@ -10,7 +10,8 @@
 //! calls that exercise it or the reason it is not a read of the code graph, and
 //! `the_inventory_names_every_tool` fails by name when one is missing.
 //!
-//! `SCOPE_LEAK_SHOW=1` prints every answer, and `SCOPE_LEAK_ONLY=<tool>` asks one tool only
+//! `SCOPE_LEAK_SHOW=1` prints every answer, and `SCOPE_LEAK_ONLY=<tool>[,<tool>]` asks only
+//! the tools it names
 //! (each call opens the project anew, which is where the minutes go).
 
 use serde_json::{json, Value};
@@ -191,7 +192,13 @@ const TOOLS: &[(&str, Kind)] = &[
     ("get_doc_context", Read(|| for_symbol(DOUBLE))),
     ("stale_docs", Read(no_arguments)),
     ("missing_docs", Read(|| vec![json!({"min_lines": 0})])),
-    ("doc_entry", DOCUMENTS),
+    (
+        "doc_entry",
+        NotAGraphRead(
+            "edits a document; it resolves its target through the same link check as \
+             stale_docs and missing_docs",
+        ),
+    ),
     (
         "detect_clones",
         Read(|| vec![json!({"threshold": 0.1, "limit": 100})]),
@@ -208,7 +215,11 @@ const TOOLS: &[(&str, Kind)] = &[
     ("review", Read(no_arguments)),
     (
         "doctor",
-        NotAGraphRead("the health of the installation and its files"),
+        NotAGraphRead(
+            "a report of the machine (free disk, versions) that differs call to call; it reads \
+             the code graph only through the document link check, which stale_docs and \
+             missing_docs exercise here",
+        ),
     ),
     ("index_docs", DOCUMENTS),
     ("search_docs", DOCUMENTS),
@@ -254,11 +265,20 @@ fn with_history(views: &TwoViews) {
     let (day_one, day_two) = ("2026-01-01T00:00:00", "2026-01-02T00:00:00");
     support::docs::git(root, &["init", "-q"], day_one);
     helpers("n * 2 + 0");
+    // A glossary beside the code, so the tools that link documents to symbols have
+    // entries to resolve against the code graph.
+    support::docs::write(
+        root,
+        "app/GLOSSARY.md",
+        "# Glossary\n\n### `app/helpers.py::double`\n\nTwice its argument.\n\n\
+         ### `app/base.py::Base`\n\nWhat every service extends.\n",
+    );
     support::docs::git(root, &["add", "app", "tests", "package.json"], day_one);
     support::docs::git(root, &["commit", "-q", "-m", "one"], day_one);
     helpers("n * 2");
     support::docs::git(root, &["commit", "-q", "-am", "two"], day_two);
     helpers("n + n");
+    support::docs::index_documents(root);
 }
 
 /// The project in a group of its own, for the tools that read a group.
@@ -300,9 +320,14 @@ fn ask(root: &Path, tool: &str, calls: &[Value]) -> String {
             let started = std::time::Instant::now();
             let mut args = call.clone();
             args["path"] = json!(root);
+            // Asking about another view's id is meant to find nothing, and may say so
+            // with an error. Any other call has to run: a tool that fails here answers
+            // the same both times and would pass while leaking.
+            let asks_for_a_copy = call.to_string().contains(MARKER);
             let answer = match infigraph_mcp::dispatch_tool(tool, &args) {
                 Ok(text) => text,
-                Err(e) => format!("ERROR: {e:#}"),
+                Err(e) if asks_for_a_copy => format!("ERROR: {e:#}"),
+                Err(e) => panic!("{tool} {call} should run in this fixture: {e:#}"),
             };
             // A tool that writes its answer to a file answers with the file.
             let written: Vec<String> = answer
@@ -337,7 +362,10 @@ fn ask_all(root: &Path, which: fn(&Kind) -> Option<Calls>) -> Vec<(&'static str,
     let only = std::env::var("SCOPE_LEAK_ONLY").ok();
     TOOLS
         .iter()
-        .filter(|(tool, _)| only.as_deref().is_none_or(|only| only == *tool))
+        .filter(|(tool, _)| {
+            only.as_deref()
+                .is_none_or(|only| only.split(',').any(|name| name == *tool))
+        })
         .filter_map(|(tool, kind)| which(kind).map(|calls| (*tool, ask(root, tool, &calls()))))
         .collect()
 }
@@ -419,6 +447,7 @@ fn a_tool_answers_the_same_with_other_views_in_the_graph() {
         ("review", "double"),
         ("semantic_diff", "double"),
         ("get_dependencies", "left-pad"),
+        ("get_doc_context", "Twice its argument"),
         ("export_graph", DOUBLE),
         ("list_files", "app/helpers.py"),
     ] {

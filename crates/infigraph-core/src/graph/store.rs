@@ -1853,8 +1853,8 @@ impl GraphStore {
             let _ = conn.query(migration);
         }
         // Before the stamp: a graph stamped with this version has `views` on every
-        // table it holds, plugin edge tables included.
-        super::schema::add_views_to_present_rel_tables(&conn)?;
+        // table of the code graph, plugin edge tables included, or this open fails.
+        super::schema::add_views_where_missing(&conn)?;
         // R8.1 (#85): stamp the schema version this binary just ensured.
         // ON CREATE initializes BOTH generation counters explicitly --
         // Kuzu's NULL+1=NULL arithmetic on a never-initialized column bit

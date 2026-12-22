@@ -218,6 +218,26 @@ fn a_variable_length_pattern_filters_every_hop() {
         ["b", "c"],
         "the per-hop filter follows only edges that hold the bit"
     );
+    // The same filter after a bare `*`, with no range: the blast radius of a review
+    // walks callers this way, backwards, and reads an engine error as "nobody calls it".
+    assert_eq!(
+        column(
+            &conn,
+            "MATCH (s:N {id: 'a'})-[e:C|D* (r, n | WHERE (r.views & 1) <> 0)]->(t:N) \
+             RETURN DISTINCT t.id ORDER BY t.id"
+        ),
+        ["b", "c"],
+        "the per-hop filter is accepted on an unbounded walk"
+    );
+    assert_eq!(
+        column(
+            &conn,
+            "MATCH (s:N {id: 'c'})<-[e:C|D* (r, n | WHERE (r.views & 1) <> 0)]-(t:N) \
+             RETURN DISTINCT t.id ORDER BY t.id"
+        ),
+        ["a", "b"],
+        "and backwards"
+    );
 }
 
 fn write_lines(path: &Path, lines: &[&str]) -> String {

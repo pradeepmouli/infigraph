@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use infigraph_core::graph::query_exec::{LocalExec, QueryExec};
 use infigraph_core::graph::{
-    add_views_to_present_rel_tables, names, CallsServiceEdge, Concern, CrossServiceEdgeCandidate,
+    add_views_where_missing, names, CallsServiceEdge, Concern, CrossServiceEdgeCandidate,
     GraphStore, ResolvesToEdge, Scope, TaintFlowEdge, SCOPED_NODE_TABLES,
 };
 use infigraph_core::CodeIndex;
@@ -172,9 +172,9 @@ fn opening_twice_alters_nothing_the_second_time() {
     assert_every_table_has_views(&store);
     let conn = store.connection().unwrap();
     assert_eq!(
-        add_views_to_present_rel_tables(&conn).unwrap(),
+        add_views_where_missing(&conn).unwrap(),
         0,
-        "every rel table already has the column, so there is nothing left to alter"
+        "every table already has the column, so there is nothing left to alter"
     );
     drop(conn);
     assert_eq!(
@@ -492,4 +492,66 @@ fn an_old_graph_opened_read_only_answers_before_any_writer_migrates_it() {
     let after = KuzuBackend::open_read_only(&path).unwrap();
     assert_eq!(after.scope(), Scope::SOLE);
     assert_eq!(after.callers_of("a.rs::g").unwrap(), ["a.rs::f"]);
+}
+
+/// The same holds for a handle that is not told which store it reads: one that reads
+/// through an executor (the daemon's read service, or the direct-read hatch) asks the
+/// graph for its schema first. A daemon of the build before `views` serves such a graph
+/// to a client of this build for as long as it keeps running.
+#[test]
+fn a_handle_that_reads_through_an_executor_asks_the_graph_whether_it_has_views() {
+    use infigraph_core::graph::scope::sole_scope_behind;
+    use infigraph_core::graph::{DaemonKuzuBackend, GraphBackend};
+
+    let dir = tempfile::tempdir().unwrap();
+    let infigraph_dir = dir.path().join(".infigraph");
+    std::fs::create_dir_all(&infigraph_dir).unwrap();
+    let path = schema_one_graph(&infigraph_dir);
+
+    {
+        let store = GraphStore::open_read_only(&path).unwrap();
+        let conn = store.connection().unwrap();
+        assert_eq!(
+            sole_scope_behind(&LocalExec::new(&conn)),
+            Some(Scope::UNSCOPED)
+        );
+    }
+
+    // The hatch that reads the file when the daemon is broken: the case in which an
+    // unmigrated graph is most likely.
+    std::env::set_var("INFIGRAPH_DIRECT_READS", "1");
+    let hatch = DaemonKuzuBackend::open(dir.path()).unwrap();
+    assert_eq!(hatch.callers_of("a.rs::g").unwrap(), ["a.rs::f"]);
+    assert_eq!(hatch.scope(), Scope::UNSCOPED);
+    drop(hatch);
+
+    drop(GraphStore::open(&path).unwrap());
+    let store = GraphStore::open_read_only(&path).unwrap();
+    let conn = store.connection().unwrap();
+    assert_eq!(sole_scope_behind(&LocalExec::new(&conn)), Some(Scope::SOLE));
+    let hatch = DaemonKuzuBackend::open(dir.path()).unwrap();
+    assert_eq!(hatch.scope(), Scope::SOLE);
+    assert_eq!(hatch.callers_of("a.rs::g").unwrap(), ["a.rs::f"]);
+}
+
+/// A graph is stamped with this schema only when every table of the code graph has the
+/// column. The node tables get it from one `ALTER` each, whose failure the migration
+/// list ignores as it ignores "already there": the pass before the stamp looks at the
+/// catalog and adds what is missing, or fails the open naming the table.
+#[test]
+fn a_node_table_left_without_views_gets_it_before_the_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(names::STEM);
+    let store = GraphStore::open(&path).unwrap();
+    {
+        let conn = store.connection().unwrap();
+        // What a failed `ALTER TABLE Symbol ADD views` leaves behind.
+        conn.query("ALTER TABLE Symbol DROP views").unwrap();
+    }
+    assert!(!has_views(&store, "Symbol"));
+
+    let conn = store.connection().unwrap();
+    assert_eq!(add_views_where_missing(&conn).unwrap(), 1);
+    drop(conn);
+    assert_every_table_has_views(&store);
 }

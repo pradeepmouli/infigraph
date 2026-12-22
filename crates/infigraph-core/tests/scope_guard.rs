@@ -15,8 +15,14 @@ use std::path::{Path, PathBuf};
 
 use infigraph_core::graph::SCOPED_NODE_TABLES;
 
-/// Crates whose sources build statements for the embedded graph.
-const CRATES: &[&str] = &["infigraph-core", "infigraph-cli", "infigraph-mcp"];
+/// Crates whose sources build statements for the embedded code graph.
+const CRATES: &[&str] = &[
+    "infigraph-core",
+    "infigraph-cli",
+    "infigraph-mcp",
+    // Its own store is the document graph, but its link checks read the code graph.
+    "infigraph-docs",
+];
 
 /// Files for stores that have no `views` column, or that this part leaves unscoped.
 const UNSCOPED_FILES: &[(&str, &str)] = &[
@@ -43,6 +49,22 @@ const UNSCOPED_FILES: &[(&str, &str)] = &[
     (
         "infigraph-core/src/graph/store_bench.rs",
         "the write benchmark's own scratch tables",
+    ),
+    (
+        "infigraph-docs/src/store.rs",
+        "the document graph: another database, with tables of its own",
+    ),
+    (
+        "infigraph-docs/src/query.rs",
+        "the document graph: another database, with tables of its own",
+    ),
+    (
+        "infigraph-docs/src/neo4j_store.rs",
+        "the document graph: another database, with tables of its own",
+    ),
+    (
+        "infigraph-docs/src/combined.rs",
+        "the document graph: another database, with tables of its own",
     ),
 ];
 
@@ -282,6 +304,12 @@ fn opens_a_pattern(statement: &str, keyword: &str) -> bool {
     statement.match_indices(keyword).any(|(at, _)| {
         let before_ok = at == 0 || !is_ident(bytes[at - 1]);
         let after = statement[at + keyword.len()..].trim_start();
+        // `MATCH (a)...`, or a named path: `MATCH p = (a)...`.
+        let after = after
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .trim_start()
+            .trim_start_matches('=')
+            .trim_start();
         before_ok && after.starts_with('(')
     })
 }
@@ -459,6 +487,7 @@ fn read(b: &B) {
     let ddl = "CREATE NODE TABLE Symbol(id STRING)";
     let meta = "MATCH (g:GraphMeta) RETURN g.schema_version";
     let any_table = format!("MATCH (n:{table}) RETURN count(n)");
+    let path = "MATCH p = (a:Symbol)-[:CALLS*]->(b) RETURN length(p)";
     let by_id = format!("MATCH (g:GraphMeta {{id:{id}}}) RETURN g.id");
 }
 
@@ -485,7 +514,11 @@ fn after_the_tests<'a>(x: &'a str) {
             ),
             (7, "MATCH (a)-[r:CALLS]->(b) RETURN count(r)".to_string()),
             (12, "MATCH (n:{table}) RETURN count(n)".to_string()),
-            (22, "MATCH (m:Module) RETURN m.id".to_string()),
+            (
+                13,
+                "MATCH p = (a:Symbol)-[:CALLS*]->(b) RETURN length(p)".to_string()
+            ),
+            (23, "MATCH (m:Module) RETURN m.id".to_string()),
         ]
     );
 }

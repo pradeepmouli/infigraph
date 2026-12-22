@@ -392,7 +392,7 @@ fn the_fixture_catches_a_statement_that_forgets_its_view() {
 /// The other views read their own rows: the scope filters, it does not hide everything.
 #[test]
 fn each_view_reads_its_own_rows() {
-    let views = two_views::build();
+    let views = two_views::build_copies_only();
     let symbols_of = |scope: Scope| {
         let backend = KuzuBackend::open_read_only(&views.graph_path())
             .unwrap()

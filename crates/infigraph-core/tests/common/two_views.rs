@@ -11,7 +11,11 @@
 //! - the **far** view (bit 4): the copy again with [`MARKER`] in every id, name and path.
 //!   A statement that lists rows and forgets the view prints the marker.
 //!
-//! Then edges that cross, each carrying the other view's bit and never A's: from an A row
+//! Some of A's rows are then shared: the rows of two files, and the edges between them,
+//! get the twin's bit beside A's, as the rows of a file two worktrees have in common do.
+//! A statement that tests `views = 1` where it means "has bit 1" loses them.
+//!
+//! And edges that cross, each carrying the other view's bit and never A's: from an A row
 //! to a copy, from a copy to an A row, and between two A rows that A itself does not join.
 //! The last kind is what an edge between two shared rows looks like when only another
 //! worktree has it: both ends are in view A and the edge is not. Edges inside one file's
@@ -58,7 +62,8 @@ pub struct TwoViews {
     pub far: Scope,
 }
 
-/// What one table holds after [`TwoViews::add_foreign_views`].
+/// What one table holds after [`TwoViews::add_foreign_views`]: `in_a` rows with view A's
+/// bit, `foreign` rows with any other view's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableCount {
     pub table: String,
@@ -95,7 +100,7 @@ impl TwoViews {
         let conn = store.connection().unwrap();
         run(
             &LocalExec::new(&conn),
-            &format!("MATCH (n:{table}) WHERE n.views = 1 RETURN n.id ORDER BY n.id"),
+            &format!("MATCH (n:{table}) WHERE (n.views & 1) <> 0 RETURN n.id ORDER BY n.id"),
         )
         .into_iter()
         .map(|mut row| row.remove(0))
@@ -142,6 +147,9 @@ impl TwoViews {
             } else {
                 an_edge_of_its_own(&exec, rel, self.far.bit());
             }
+        }
+        if crossing {
+            share_with_the_twin(&exec, &catalog, self.twin.bit());
         }
 
         let counts = catalog.counts(&exec);
@@ -395,7 +403,7 @@ impl Catalog {
                 is_rel: false,
                 in_a: count(
                     exec,
-                    &format!("MATCH (n:{name}) WHERE n.views = 1 RETURN count(n)"),
+                    &format!("MATCH (n:{name}) WHERE (n.views & 1) <> 0 RETURN count(n)"),
                 ),
                 foreign: count(
                     exec,
@@ -410,7 +418,7 @@ impl Catalog {
                 is_rel: true,
                 in_a: count(
                     exec,
-                    &format!("MATCH ()-[r:{name}]->() WHERE r.views = 1 RETURN count(r)"),
+                    &format!("MATCH ()-[r:{name}]->() WHERE (r.views & 1) <> 0 RETURN count(r)"),
                 ),
                 foreign: count(
                     exec,
@@ -572,6 +580,55 @@ fn crossing_edges(exec: &dyn QueryExec, rel: &RelTable, twin_bit: i64, far_bit: 
                 (from, to),
                 &format!("a.views = {far_bit} AND b.views = {far_bit}"),
                 far_bit,
+            );
+        }
+    }
+}
+
+/// Files of view A whose rows the twin view holds too, as two worktrees hold the rows of
+/// a file neither has changed.
+const SHARED_FILES: &[&str] = &["app/base.py", "app/service.py"];
+
+/// Give the twin's bit to the rows of [`SHARED_FILES`] and to the edges between them, so
+/// that view A holds rows whose `views` is not exactly its own bit. A statement that
+/// tests `views = 1` where it means "has bit 1" loses these rows, and answers differently.
+fn share_with_the_twin(exec: &dyn QueryExec, catalog: &Catalog, twin_bit: i64) {
+    let files = SHARED_FILES
+        .iter()
+        .map(|f| quoted(f))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let both = 1 | twin_bit;
+    let mut shared = 0;
+    for table in &catalog.nodes {
+        let name = &table.name;
+        for column in ["file", "path"] {
+            if table.columns.iter().any(|c| c == column) {
+                run(
+                    exec,
+                    &format!(
+                        "MATCH (n:{name}) WHERE n.views = 1 AND n.{column} IN [{files}] \
+                         SET n.views = {both}"
+                    ),
+                );
+            }
+        }
+        shared += count(
+            exec,
+            &format!("MATCH (n:{name}) WHERE n.views = {both} RETURN count(n)"),
+        );
+    }
+    assert!(shared > 0, "no row of view A was shared with the twin");
+    for rel in &catalog.rels {
+        let name = &rel.name;
+        for (from, to) in &rel.ends {
+            run(
+                exec,
+                &format!(
+                    "MATCH (a:{from})-[r:{name}]->(b:{to}) \
+                     WHERE r.views = 1 AND a.views = {both} AND b.views = {both} \
+                     SET r.views = {both}"
+                ),
             );
         }
     }

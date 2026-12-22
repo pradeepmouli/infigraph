@@ -143,7 +143,7 @@ pub const MIGRATIONS: &[&str] = &[
     // the column here, and every row it already holds reads 1, the only view such a graph
     // has. On a graph that already has it these fail and are ignored, like every `ALTER`
     // above. Edge tables that a language plugin created are not named here;
-    // `add_views_to_present_rel_tables` finds them in the catalog.
+    // `add_views_where_missing` finds them in the catalog.
     "ALTER TABLE Statement ADD views INT64 DEFAULT 1",
     "ALTER TABLE HAS_STATEMENT ADD views INT64 DEFAULT 1",
     "ALTER TABLE Concern ADD views INT64 DEFAULT 1",
@@ -350,12 +350,17 @@ pub const SCOPED_NODE_TABLES: &[&str] = &[
     "ExternalRef",
 ];
 
-/// Adds `views` to every rel table this graph holds that lacks it, and returns how many it
-/// altered. `MIGRATIONS` names the built-in tables; this covers the ones it cannot name,
-/// the edge tables `ensure_custom_edge_table` created for a language plugin before the
-/// column existed. Without it `r.views` on such a table is a binder error, not an empty
-/// result. Runs on a writer's open, after `MIGRATIONS`.
-pub fn add_views_to_present_rel_tables(conn: &GatedConnection<'_>) -> anyhow::Result<usize> {
+/// Add `views` to every table of the code graph that lacks it: every edge table the
+/// catalog holds (the ones language plugins and structured schemas made included, which
+/// no fixed list names) and every table of [`SCOPED_NODE_TABLES`]. Returns how many it
+/// altered.
+///
+/// Runs before the schema version is stamped, and its failure fails the open: a graph
+/// stamped with this version has the column on every table a scoped statement names.
+/// The fixed `ALTER`s in [`MIGRATIONS`] add it to the node tables first, but a failed
+/// migration is ignored there (it cannot tell "already there" from "could not"), so this
+/// pass is what makes the stamp true.
+pub fn add_views_where_missing(conn: &GatedConnection<'_>) -> anyhow::Result<usize> {
     let read = |cypher: &str| -> anyhow::Result<Vec<Vec<String>>> {
         let result = conn
             .query(cypher)
@@ -365,13 +370,18 @@ pub fn add_views_to_present_rel_tables(conn: &GatedConnection<'_>) -> anyhow::Re
             .collect())
     };
     // `show_tables` rows are (id, name, type, database name, comment).
-    let rel_tables: Vec<String> = read("CALL show_tables() RETURN *")?
+    let tables: Vec<String> = read("CALL show_tables() RETURN *")?
         .into_iter()
-        .filter(|row| row.get(2).map(String::as_str) == Some("REL"))
+        .filter(|row| {
+            row.get(2).map(String::as_str) == Some("REL")
+                || row
+                    .get(1)
+                    .is_some_and(|name| SCOPED_NODE_TABLES.contains(&name.as_str()))
+        })
         .filter_map(|row| row.into_iter().nth(1))
         .collect();
     let mut altered = 0;
-    for table in rel_tables {
+    for table in tables {
         // `table_info` rows are (property id, name, type, default expression, ...).
         let has_views = read(&format!("CALL table_info('{table}') RETURN *"))?
             .iter()
@@ -380,7 +390,7 @@ pub fn add_views_to_present_rel_tables(conn: &GatedConnection<'_>) -> anyhow::Re
             continue;
         }
         conn.query(&format!("ALTER TABLE {table} ADD views INT64 DEFAULT 1"))
-            .map_err(|e| anyhow::anyhow!("failed to add views to edge table '{table}': {e}"))?;
+            .map_err(|e| anyhow::anyhow!("failed to add views to table '{table}': {e}"))?;
         altered += 1;
     }
     Ok(altered)

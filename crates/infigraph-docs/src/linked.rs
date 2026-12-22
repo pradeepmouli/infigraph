@@ -147,17 +147,21 @@ pub(crate) fn mention_candidates(symbol_id: &str) -> Vec<String> {
 /// The ids a mention written as `target` can mean, at most two (a third would
 /// change nothing: more than one is already ambiguous).
 fn ids_named_by(backend: &dyn GraphBackend, target: &str) -> Vec<String> {
+    let in_view = backend.scope().holds("s");
     let cypher = match target.split_once("::") {
         Some((file, qualified)) if is_file_form(target) => {
             let id = escape_str(&format!("{file}::{}", qualified.replace('.', "::")));
             format!(
-                "MATCH (s:Symbol) WHERE s.id = '{id}' OR s.id ENDS WITH '/{id}' \
-                 RETURN s.id LIMIT 2"
+                "MATCH (s:Symbol) WHERE (s.id = '{id}' OR s.id ENDS WITH '/{id}') \
+                 AND {in_view} RETURN s.id LIMIT 2"
             )
         }
         _ => {
             let tail = escape_str(&target.replace('.', "::"));
-            format!("MATCH (s:Symbol) WHERE s.id ENDS WITH '::{tail}' RETURN s.id LIMIT 2")
+            format!(
+                "MATCH (s:Symbol) WHERE s.id ENDS WITH '::{tail}' AND {in_view} \
+                 RETURN s.id LIMIT 2"
+            )
         }
     };
     backend
@@ -176,7 +180,9 @@ fn group_of(backend: &dyn GraphBackend, symbol_id: &str) -> Option<(String, Vec<
     if !is_member_of(symbol_id, key) {
         return None;
     }
-    let rows = backend.raw_query(&group_query(&[key])).unwrap_or_default();
+    let rows = backend
+        .raw_query(&group_query(&[key], backend.scope()))
+        .unwrap_or_default();
     groups_in(&[key], &rows)
         .remove(key)
         .map(|group| (key.to_string(), group.spans))
