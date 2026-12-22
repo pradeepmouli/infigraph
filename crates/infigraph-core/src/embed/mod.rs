@@ -10,6 +10,7 @@ use crate::idle_cache::IdleCache;
 use crate::model::Symbol;
 
 pub mod delta;
+pub mod scan;
 pub use delta::DeltaPolicy;
 
 /// Compute the sibling temp path for an atomic write: same directory as
@@ -1049,7 +1050,10 @@ fn for_each_base_entry(
 /// Incrementally update embeddings for changed files.
 ///
 /// Loads existing embeddings and brings symbols in `changed_files` into scope for
-/// re-embedding (if `changed_files` is empty, every symbol is in scope). A symbol
+/// re-embedding (if `changed_files` is empty, every symbol is in scope), together
+/// with any symbol that has no vector. Only their text is read; the ids of every
+/// symbol are read whatever the scope, because orphans are pruned by them (see
+/// `scan`). A symbol
 /// only actually re-embeds when its input text's hash differs from the one stored
 /// alongside its vector (v3 format) — an unchanged input keeps its existing vector
 /// even when in scope. Orphaned symbols are pruned. If nothing was re-embedded and
@@ -1162,10 +1166,11 @@ pub fn update_embeddings_with(
         crate::clone_detect::build::record_update(backend, root, changed_files, make_embedder);
         clock.lap("clone-bodies.bin");
     }
-    // One line, and only for an update worth a line: it wrote the file or it
-    // was slow. An ordinary save's no-op reconcile says nothing.
+    // One line, and only for an update worth a line: it wrote the file or its
+    // delta, or it was slow. An ordinary save's no-op reconcile says nothing.
     if let Ok(n) = &result {
-        if clock.has_lap("write+hnsw") || clock.elapsed() >= std::time::Duration::from_secs(1) {
+        let wrote = clock.has_lap("write+hnsw") || clock.has_lap("write delta");
+        if wrote || clock.elapsed() >= std::time::Duration::from_secs(1) {
             eprintln!(
                 "[embeddings] updated ({n} on disk, {} file(s) in scope): {}",
                 changed_files.len(),
@@ -1212,13 +1217,6 @@ fn update_embeddings_inner(
     // rather than ahead of what was embedded. 0 = this backend has none.
     let generation = backend.current_ast_generation().unwrap_or(0);
 
-    let mut rows = backend.raw_query("MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.language, s.parameters, s.return_type")?;
-    // `[ignore] vector`. Dropped here, so the prune below also removes the
-    // vectors a file had before it was listed.
-    let ignored = crate::ignore_rules::VectorIgnore::load(root);
-    rows.retain(|row| !ignored.skips(row.get(3).map_or("", String::as_str)));
-
-    clock.lap("symbol scan");
     let emb_path = root.join(".infigraph").join("embeddings.bin");
     let hnsw_path = root.join(".infigraph").join("hnsw_index.usearch");
     // id -> input_hash for everything on disk, base and delta together; hash
@@ -1242,21 +1240,19 @@ fn update_embeddings_inner(
     }
 
     clock.lap("load vectors");
-    let changed_set: std::collections::HashSet<&str> = changed_files.iter().copied().collect();
+    // Every live id, and the text of the symbols in scope. Files under
+    // `[ignore] vector` are in neither, so the prune below also removes the
+    // vectors a file had before it was listed.
+    let scope = if stranded_delta { &[] } else { changed_files };
+    let symbols = scan::symbols(backend, root, scope, &|id| known.contains_key(id))?;
+    clock.lap("symbol scan");
 
     // Early cutoff: a symbol in scope only re-embeds when its input text hash
     // differs from the one stored beside its vector.
     let mut to_embed: Vec<(String, String, u64)> = Vec::new();
-    for row in &rows {
+    for row in &symbols.texts {
         let id = &row[0];
         let file = row.get(3).map(|s| s.as_str()).unwrap_or("");
-        let in_scope = changed_set.is_empty()
-            || stranded_delta
-            || changed_set.contains(file)
-            || !known.contains_key(id.as_str());
-        if !in_scope {
-            continue;
-        }
         let name = &row[1];
         let kind = &row[2];
         let doc = row.get(4).map(|s| s.as_str()).unwrap_or("");
@@ -1298,10 +1294,9 @@ fn update_embeddings_inner(
     let embedded = upserted.len();
 
     clock.lap("embed");
-    let all_ids: std::collections::HashSet<&str> = rows.iter().map(|r| r[0].as_str()).collect();
     let removed: Vec<String> = known
         .keys()
-        .filter(|id| !all_ids.contains(id.as_str()))
+        .filter(|id| !symbols.live.contains(id.as_str()))
         .cloned()
         .collect();
     let pruned = removed.len();
