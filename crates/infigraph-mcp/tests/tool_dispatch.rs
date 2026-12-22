@@ -467,9 +467,13 @@ fn test_graph_tools() {
         "path_prefix": "src/models.py", "threshold": -1.0, "store_edges": false
     })))
     .unwrap();
+    let same_file_pair = within_file.lines().any(|line| {
+        line.split_once(" <-> ").is_some_and(|(left, right)| {
+            left.trim().starts_with("src/models.py::") && right.starts_with("src/models.py::")
+        })
+    });
     assert!(
-        within_file.contains("pairs found")
-            && within_file.contains("src/models.py vs src/models.py"),
+        within_file.contains("pairs found") && same_file_pair,
         "the single file's own symbols are compared: {within_file}"
     );
 
