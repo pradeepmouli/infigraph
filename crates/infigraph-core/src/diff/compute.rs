@@ -255,11 +255,12 @@ fn extract_dir_symbols(
         let file = extraction.file.clone();
         for sym in &extraction.symbols {
             let kind_str = sym.kind.as_str().to_string();
-            // Key: "file::name::kind" -- stable across refs
-            let key = format!("{}::{}::{}", file, sym.name, kind_str);
+            // Keyed by the symbol's id (`file::Owner::name`), which is stable
+            // across refs and tells two methods of one name in a file apart.
             map.insert(
-                key,
+                sym.id.clone(),
                 FlatSym {
+                    id: sym.id.clone(),
                     file: file.clone(),
                     name: sym.name.clone(),
                     kind: kind_str,
@@ -307,6 +308,7 @@ pub(crate) fn diff_symbol_maps(
             }
             if !sig_matches(old_sym, new_sym) {
                 changes.push(SymbolChange {
+                    id: new_sym.id.clone(),
                     name: new_sym.name.clone(),
                     kind: new_sym.kind.clone(),
                     file: new_sym.file.clone(),
@@ -315,6 +317,7 @@ pub(crate) fn diff_symbol_maps(
                 });
             } else {
                 changes.push(SymbolChange {
+                    id: new_sym.id.clone(),
                     name: new_sym.name.clone(),
                     kind: new_sym.kind.clone(),
                     file: new_sym.file.clone(),
@@ -328,6 +331,7 @@ pub(crate) fn diff_symbol_maps(
             if let Some(old_sym) = old_by_name.get(&name_key) {
                 if old_sym.file != new_sym.file {
                     changes.push(SymbolChange {
+                        id: new_sym.id.clone(),
                         name: new_sym.name.clone(),
                         kind: new_sym.kind.clone(),
                         file: new_sym.file.clone(),
@@ -341,6 +345,7 @@ pub(crate) fn diff_symbol_maps(
             }
             // Truly new
             changes.push(SymbolChange {
+                id: new_sym.id.clone(),
                 name: new_sym.name.clone(),
                 kind: new_sym.kind.clone(),
                 file: new_sym.file.clone(),
@@ -367,6 +372,7 @@ pub(crate) fn diff_symbol_maps(
             let name_key = format!("{}::{}", old_sym.name, old_sym.kind);
             if !moved_names.contains(&name_key) {
                 changes.push(SymbolChange {
+                    id: old_sym.id.clone(),
                     name: old_sym.name.clone(),
                     kind: old_sym.kind.clone(),
                     file: old_sym.file.clone(),
@@ -405,9 +411,7 @@ pub(crate) fn diff_symbol_maps(
                 continue;
             }
             // Same file, same kind, different name — check structural match via sig_hash
-            let a_key = format!("{}::{}::{}", a.file, a.name, a.kind);
-            let r_key = format!("{}::{}::{}", r.file, r.name, r.kind);
-            if let (Some(a_sym), Some(r_sym)) = (new.get(&a_key), old.get(&r_key)) {
+            if let (Some(a_sym), Some(r_sym)) = (new.get(&a.id), old.get(&r.id)) {
                 if a_sym.sig_hash == r_sym.sig_hash && !a_sym.sig_hash.is_empty() {
                     rename_pairs.push((ai, ri, r.name.clone()));
                     used_removed.insert(ri);
@@ -457,6 +461,7 @@ mod tests {
 
     fn sym(file: &str, name: &str, kind: &str, sig_hash: &str, params: &str, ret: &str) -> FlatSym {
         FlatSym {
+            id: format!("{file}::{name}"),
             file: file.to_string(),
             name: name.to_string(),
             kind: kind.to_string(),
@@ -466,8 +471,9 @@ mod tests {
         }
     }
 
-    fn key(file: &str, name: &str, kind: &str) -> String {
-        format!("{}::{}::{}", file, name, kind)
+    /// The id `sym` gives a symbol: what the maps are keyed by.
+    fn key(file: &str, name: &str, _kind: &str) -> String {
+        format!("{file}::{name}")
     }
 
     #[test]

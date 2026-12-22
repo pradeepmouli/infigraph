@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use infigraph_core::graph::symbol_text;
 use infigraph_core::CodeIndex;
 use infigraph_languages::bundled_registry;
 
@@ -12,64 +13,7 @@ pub(crate) fn cmd_architecture(root: &Path) -> Result<()> {
     let backend = prism.backend().context("graph not initialized")?;
     let arch = backend.get_architecture_stats()?;
 
-    let mut out = String::new();
-
-    out.push_str("=== Language Breakdown ===\n");
-    if arch.languages.is_empty() {
-        out.push_str("  (no modules indexed)\n");
-    } else {
-        for l in &arch.languages {
-            out.push_str(&format!("  {:>20}: {} files\n", l.language, l.count));
-        }
-    }
-
-    out.push_str("\n=== Symbols by Kind ===\n");
-    if arch.kind_counts.is_empty() {
-        out.push_str("  (no symbols indexed)\n");
-    } else {
-        for k in &arch.kind_counts {
-            out.push_str(&format!("  {:>20}: {}\n", k.kind, k.count));
-        }
-    }
-
-    out.push_str("\n=== Hotspot Files (most symbols) ===\n");
-    if arch.hotspot_files.is_empty() {
-        out.push_str("  (no symbols indexed)\n");
-    } else {
-        for (i, h) in arch.hotspot_files.iter().enumerate() {
-            out.push_str(&format!(
-                "  {:>2}. {:60} {} symbols\n",
-                i + 1,
-                h.file,
-                h.count
-            ));
-        }
-    }
-
-    out.push_str("\n=== Hub Functions (most callers) ===\n");
-    if arch.hub_functions.is_empty() {
-        out.push_str("  (no call edges found)\n");
-    } else {
-        for (i, h) in arch.hub_functions.iter().enumerate() {
-            out.push_str(&format!(
-                "  {:>2}. {:30} {:40} {} callers\n",
-                i + 1,
-                h.name,
-                h.file,
-                h.calls
-            ));
-        }
-    }
-
-    out.push_str("\n=== Entry Points (call others, never called) ===\n");
-    if arch.entry_points.is_empty() {
-        out.push_str("  (none found)\n");
-    } else {
-        for e in &arch.entry_points {
-            out.push_str(&format!("  {:>8} {:30} {}\n", e.kind, e.name, e.file));
-        }
-    }
-
+    let out = symbol_text::architecture(&arch);
     println!("{}", out);
     Ok(())
 }
@@ -138,29 +82,7 @@ pub(crate) fn cmd_complexity(root: &Path, threshold: u32, file: Option<&str>) ->
         return Ok(());
     }
 
-    let total: u32 = rows.iter().map(|r| r.complexity).sum();
-    let avg = total as f64 / rows.len() as f64;
-    let hotspot_count = rows.iter().filter(|r| r.complexity >= threshold).count();
-
-    println!(
-        "Complexity: {} symbols, avg {:.1}, {} hotspots (>= {})\n",
-        rows.len(),
-        avg,
-        hotspot_count,
-        threshold
-    );
-
-    for r in rows.iter().take(30) {
-        let flag = if r.complexity >= threshold {
-            " ⚠"
-        } else {
-            ""
-        };
-        println!(
-            "  [{:>3}] {}  ({}:{}){}",
-            r.complexity, r.name, r.file, r.start_line, flag
-        );
-    }
+    print!("{}", symbol_text::complexity(&rows, threshold));
     Ok(())
 }
 
@@ -480,17 +402,7 @@ pub(crate) fn cmd_clones(root: &Path, threshold: f64, limit: usize) -> Result<()
     println!();
 
     for pair in &report.pairs {
-        println!(
-            "  {:.3}  {} ({}) <-> {} ({})  [{}]\n         {} vs {}",
-            pair.score,
-            pair.a.name,
-            pair.a.id,
-            pair.b.name,
-            pair.b.id,
-            pair.signal.label(),
-            pair.a.file,
-            pair.b.file
-        );
+        print!("{}", symbol_text::clone_pair(pair));
     }
 
     Ok(())

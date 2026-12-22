@@ -233,13 +233,13 @@ fn gather_code(
                     for sym in backend.symbols_in_file(diff_file).unwrap_or_default() {
                         if !seen_ids.contains(&sym.id) {
                             items.push(ScoredItem {
+                                rendered_text: format!(
+                                    "#### {} (recent edit)\nKind: {} | Lines: {}-{}\n\n",
+                                    sym.id, sym.kind, sym.start_line, sym.end_line
+                                ),
                                 id: sym.id,
                                 source_type: SourceType::Code,
                                 score: 0.6,
-                                rendered_text: format!(
-                                    "#### {}::{} (recent edit)\nKind: {} | Lines: {}-{}\n\n",
-                                    diff_file, sym.name, sym.kind, sym.start_line, sym.end_line
-                                ),
                             });
                         }
                     }
@@ -335,8 +335,8 @@ fn gather_file_symbols(
         let start_line = sym.start_line;
         let end_line = sym.end_line;
         let mut text = format!(
-            "#### {}::{} (anchor file)\nKind: {} | Lines: {}-{}\n",
-            file, sym.name, sym.kind, start_line, end_line
+            "#### {} (anchor file)\nKind: {} | Lines: {}-{}\n",
+            sym.id, sym.kind, start_line, end_line
         );
 
         let file_path = if std::path::Path::new(file).is_absolute() {
@@ -389,8 +389,8 @@ fn render_symbol_ids(
         };
 
         let mut text = format!(
-            "#### {}::{} (related, score: {:.3})\nKind: {} | Lines: {}-{}\n",
-            detail.file, detail.name, base_score, detail.kind, detail.start_line, detail.end_line
+            "#### {} (related, score: {:.3})\nKind: {} | Lines: {}-{}\n",
+            detail.id, base_score, detail.kind, detail.start_line, detail.end_line
         );
 
         let file_path = if std::path::Path::new(&detail.file).is_absolute() {
@@ -483,10 +483,9 @@ fn gather_l3_hybrid(
         let end_line: usize = row.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
         let file = &row[3];
         let kind = &row[2];
-        let name = &row[1];
         let docstring = row.get(4).filter(|s| !s.is_empty());
 
-        let mut text = format!("#### {}::{} (score: {:.3})\n", file, name, r.score);
+        let mut text = format!("#### {} (score: {:.3})\n", r.symbol_id, r.score);
         text.push_str(&format!(
             "Kind: {} | File: {}:{}-{}\n",
             kind, file, start_line, end_line

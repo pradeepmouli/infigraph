@@ -558,7 +558,7 @@ fn compress_list_files(raw: &str, args: &Value) -> String {
 }
 
 fn compress_dead_code(raw: &str, _args: &Value) -> String {
-    // Format: "Saved to ...\n(N lines, M bytes)\n\nPotentially dead code (K symbols):\n  Kind name (file)\n..."
+    // Format: "Saved to ...\n(N lines, M bytes)\n\nPotentially dead code (K symbols):\n  Kind file::Owner::name\n..."
     // Truncated at 4 items by the tool itself. Compress by grouping first 4 by file.
     if !raw.contains("Potentially dead code") {
         return raw.to_string();
@@ -584,14 +584,13 @@ fn compress_dead_code(raw: &str, _args: &Value) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        // "Function name (file/path.rs)"
-        if let Some(paren_start) = trimmed.rfind('(') {
-            let file = trimmed[paren_start + 1..].trim_end_matches(')');
-            let symbol = trimmed[..paren_start].trim();
+        // "Function file/path.rs::Owner::name": the id starts with the file.
+        let id = trimmed.split_once(' ').map_or(trimmed, |(_, id)| id);
+        if let Some((file, _)) = id.split_once("::") {
             by_file
                 .entry(file.to_string())
                 .or_default()
-                .push(symbol.to_string());
+                .push(trimmed.to_string());
         } else {
             out.push_str("  ");
             out.push_str(trimmed);
@@ -601,7 +600,7 @@ fn compress_dead_code(raw: &str, _args: &Value) -> String {
 
     for (file, symbols) in &by_file {
         if symbols.len() == 1 {
-            out.push_str(&format!("  {} ({file})\n", symbols[0]));
+            out.push_str(&format!("  {}\n", symbols[0]));
         } else {
             out.push_str(&format!(
                 "  {file} ({}x): {}\n",
@@ -667,7 +666,7 @@ fn compress_api_surface(raw: &str, _args: &Value, level: CompressionLevel) -> St
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with("[Route]") {
+        if trimmed.starts_with("Route ") {
             routes.push(trimmed.to_string());
         }
         symbols.push(trimmed.to_string());
@@ -678,7 +677,7 @@ fn compress_api_surface(raw: &str, _args: &Value, level: CompressionLevel) -> St
 }
 
 fn compress_git_summary(raw: &str, _args: &Value) -> String {
-    // Format: "Git Summary — last N commits\n\n━━ hash date — author — message\n   Files changed: N\n     file\n   Symbols touched (N):\n     + Kind name (file:line)\n..."
+    // Format: "Git Summary — last N commits\n\n━━ hash date — author — message\n   Files changed: N\n     file\n   Symbols touched (N):\n     + Kind file::name  L1-9\n..."
     // Compress: keep header + commit lines, collapse symbol lists >5 to count
     if !raw.starts_with("Git Summary") {
         return raw.to_string();
@@ -1937,10 +1936,10 @@ mod tests {
     fn test_compress_search_strips_docstrings_but_keeps_every_text_match() {
         let raw = r#"Search: 'auth login' (3 symbol results, 1 text matches)
 
-0.950  Function login (crates/auth/src/lib.rs:L23-45)
+Function crates/auth/src/lib.rs::login  L23-45  (score 0.950)
        "Authenticate a user with username and password"
-0.870  Function verify_token (crates/auth/src/lib.rs:L47-55)
-0.820  Test test_login (crates/auth/tests/auth_test.rs:L10-30)
+Function crates/auth/src/lib.rs::verify_token  L47-55  (score 0.870)
+Test crates/auth/tests/auth_test.rs::test_login  L10-30  (score 0.820)
 
 ---
 Text matches:
@@ -1957,10 +1956,14 @@ Document matches:
 
         let compressed = compress_search(raw, &json!({}), CompressionLevel::Summary);
 
-        // Should keep score lines
-        assert!(compressed.contains("0.950  Function login"));
-        assert!(compressed.contains("0.870  Function verify_token"));
-        assert!(compressed.contains("0.820  Test test_login"));
+        // Should keep every hit, whole: its id is what the next call takes
+        assert!(
+            compressed.contains("Function crates/auth/src/lib.rs::login  L23-45  (score 0.950)\n")
+        );
+        assert!(compressed
+            .contains("Function crates/auth/src/lib.rs::verify_token  L47-55  (score 0.870)\n"));
+        assert!(compressed
+            .contains("Test crates/auth/tests/auth_test.rs::test_login  L10-30  (score 0.820)\n"));
         // Should strip docstrings
         assert!(!compressed.contains("Authenticate a user"));
         // Should keep every text match, with its symbol (#167: this section is
@@ -1978,8 +1981,7 @@ Document matches:
 
     #[test]
     fn test_compress_doc_context_strips_source() {
-        let raw = r#"=== Function login ===
-File:  crates/auth/src/lib.rs:23-45
+        let raw = r#"=== Function crates/auth/src/lib.rs::login  L23-45 ===
 Doc:   Authenticate a user
 Complexity: 8
 
@@ -2006,8 +2008,7 @@ Callees (3):
         let compressed = compress_doc_context(raw, &json!({}), CompressionLevel::Summary);
 
         // Should keep header, doc, complexity
-        assert!(compressed.contains("=== Function login ==="));
-        assert!(compressed.contains("File:  crates/auth/src/lib.rs:23-45"));
+        assert!(compressed.contains("=== Function crates/auth/src/lib.rs::login  L23-45 ===\n"));
         assert!(compressed.contains("Complexity: 8"));
         // Should extract signature
         assert!(
@@ -2188,14 +2189,19 @@ Callees (3):
 
     #[test]
     fn test_compress_references_groups_by_file() {
-        let raw = "References to 'src/auth.rs::login' (5 total):\n\n  src/routes/auth.rs:12 — in login_handler\n  src/routes/auth.rs:34 — in logout_handler\n  src/tests/auth_test.rs:10 — in test_login\n  src/tests/auth_test.rs:25 — in test_login_fail\n  src/tests/auth_test.rs:40 — in test_login_expired\n";
+        let raw = "References to 'src/auth.rs::login' (5 total):\n\n  src/routes/auth.rs:12 — in src/routes/auth.rs::login_handler\n  src/routes/auth.rs:34 — in src/routes/auth.rs::logout_handler\n  src/tests/auth_test.rs:10 — in src/tests/auth_test.rs::test_login\n  src/tests/auth_test.rs:25 — in src/tests/auth_test.rs::test_login_fail\n  src/tests/auth_test.rs:40 — in src/tests/auth_test.rs::test_login_expired\n";
 
         let compressed = compress_references(raw, &json!({}), CompressionLevel::Summary);
 
         // Header preserved
         assert!(compressed.contains("References to 'src/auth.rs::login' (5 total):"));
         // Grouped by file with count
-        assert!(compressed.contains("src/routes/auth.rs (2x)"));
+        assert!(
+            compressed.contains(
+                "  src/routes/auth.rs (2x): L12,34 — src/routes/auth.rs::login_handler, src/routes/auth.rs::logout_handler\n"
+            ),
+            "{compressed}"
+        );
         assert!(compressed.contains("src/tests/auth_test.rs (3x)"));
         // Detail hint
         assert!(compressed.contains("detail=true"));
@@ -2329,27 +2335,44 @@ Callees (3):
 
     #[test]
     fn test_compress_dead_code_groups_by_file() {
-        let raw = "Saved to /tmp/dead.md\n(100 lines, 5000 bytes)\n\nPotentially dead code (4 symbols):\n  Function foo (src/a.rs)\n  Function bar (src/a.rs)\n  Function baz (src/b.rs)\n  Function qux (src/c.rs)\n";
+        let raw = "Saved to /tmp/dead.md\n(100 lines, 5000 bytes)\n\nPotentially dead code (4 symbols):\n  Function src/a.rs::foo\n  Method src/a.rs::Bar::new\n  Function src/b.rs::baz\n  Function src/c.rs::qux\n";
 
         let compressed = compress_dead_code(raw, &json!({}));
 
         assert!(compressed.contains("Potentially dead code (4 symbols):"));
-        assert!(compressed.contains("src/a.rs (2x): Function foo, Function bar"));
-        assert!(compressed.contains("Function baz (src/b.rs)"));
-        assert!(compressed.contains("Function qux (src/c.rs)"));
+        // Grouped by the file each id starts with; every symbol keeps its id.
+        assert!(
+            compressed
+                .contains("  src/a.rs (2x): Function src/a.rs::foo, Method src/a.rs::Bar::new\n"),
+            "{compressed}"
+        );
+        assert!(
+            compressed.contains("  Function src/b.rs::baz\n"),
+            "{compressed}"
+        );
+        assert!(
+            compressed.contains("  Function src/c.rs::qux\n"),
+            "{compressed}"
+        );
     }
 
     #[test]
     fn test_compress_api_surface_collapses_symbols_keeps_routes() {
-        let raw = "API Surface (8 symbols):\n\n## src/lib.rs\n  [Class] Foo (L1)\n  [Method] bar (L5)\n  [Method] baz (L10)\n## src/routes.rs\n  [Route] GET /users (L3) — route GET /users\n  [Route] POST /users (L8) — route POST /users\n";
+        let raw = "API Surface (8 symbols):\n\n## src/lib.rs\n  Class src/lib.rs::Foo  L1\n  Method src/lib.rs::Foo::bar  L5\n  Method src/lib.rs::Foo::baz  L10\n## src/routes.rs\n  Route src/routes.rs::GET /users  L3 — route GET /users\n  Route src/routes.rs::POST /users  L8 — route POST /users\n";
 
         let compressed = compress_api_surface(raw, &json!({}), CompressionLevel::Summary);
 
         assert!(compressed.contains("API Surface (8 symbols):"));
         assert!(compressed.contains("src/lib.rs (3 symbols)"));
-        assert!(!compressed.contains("[Class] Foo"));
-        assert!(compressed.contains("src/routes.rs (2 symbols, 2 routes)"));
-        assert!(compressed.contains("[Route] GET /users"));
+        assert!(!compressed.contains("Class src/lib.rs::Foo"));
+        assert!(
+            compressed.contains("src/routes.rs (2 symbols, 2 routes)"),
+            "{compressed}"
+        );
+        assert!(
+            compressed.contains("    Route src/routes.rs::GET /users  L3"),
+            "{compressed}"
+        );
     }
 
     #[test]
@@ -2654,12 +2677,12 @@ Callees (3):
 
     #[test]
     fn test_api_surface_minimal_count_only() {
-        let raw = "API Surface (5 symbols):\n\n## src/lib.rs\n  [Class] Foo (L1)\n  [Method] bar (L5)\n## src/routes.rs\n  [Route] GET /users (L3)\n";
+        let raw = "API Surface (5 symbols):\n\n## src/lib.rs\n  Class src/lib.rs::Foo  L1\n  Method src/lib.rs::Foo::bar  L5\n## src/routes.rs\n  Route src/routes.rs::GET /users  L3\n";
 
         let compressed = compress_api_surface(raw, &json!({}), CompressionLevel::Minimal);
         assert!(compressed.contains("API Surface (5 symbols):"));
         assert!(compressed.contains("2 files"));
-        assert!(!compressed.contains("[Class]"));
+        assert!(!compressed.contains("Class src/lib.rs::Foo"));
     }
 
     // --- Prose compression tests ---

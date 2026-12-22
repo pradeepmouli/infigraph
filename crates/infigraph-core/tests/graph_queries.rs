@@ -2053,8 +2053,8 @@ fn test_skeleton_output_format() {
 
     assert!(out.contains("# skel.py"), "should have file header");
     assert!(
-        out.contains("compute(x: int, y: int) -> int"),
-        "should have signature with params and return type"
+        out.contains("Function skel.py::compute  L10-25  (x: int, y: int) -> int\n"),
+        "the symbol, then its params and return type: {out}"
     );
     assert!(
         out.contains("# complexity: 5"),
@@ -2218,13 +2218,8 @@ fn test_skeleton_class_members_indented() {
     let class_line = lines.iter().find(|l| l.contains("MyClass")).unwrap();
     let method_line = lines.iter().find(|l| l.contains("do_thing")).unwrap();
 
-    fn content_after_colon(line: &str) -> &str {
-        line.find(": ").map(|i| &line[i + 2..]).unwrap_or(line)
-    }
-    let class_content = content_after_colon(class_line);
-    let method_content = content_after_colon(method_line);
-    let class_indent = class_content.len() - class_content.trim_start().len();
-    let method_indent = method_content.len() - method_content.trim_start().len();
+    let class_indent = class_line.len() - class_line.trim_start().len();
+    let method_indent = method_line.len() - method_line.trim_start().len();
     assert!(
         method_indent > class_indent,
         "method should be indented more than class: class={class_indent}, method={method_indent}"
@@ -2315,8 +2310,8 @@ fn test_skeleton_visibility_prefix() {
     let q = GraphQuery::new(&conn);
     let out = q.skeleton("vis.py").unwrap();
     assert!(
-        out.contains("private _internal"),
-        "should show visibility prefix for non-public: {out}"
+        out.contains("Function vis.py::_internal  L1-10  private ()\n"),
+        "a visibility that is not public follows the symbol: {out}"
     );
 }
 

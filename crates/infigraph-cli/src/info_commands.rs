@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use infigraph_core::daemon_protocol::{WatchAction, WatchRole};
+use infigraph_core::graph::symbol_text;
 use infigraph_core::CodeIndex;
 use infigraph_languages::bundled_registry;
 use serde_json::json;
@@ -48,13 +49,7 @@ pub(crate) fn cmd_symbols(root: &Path, file: &str) -> Result<()> {
         return Ok(());
     }
 
-    println!("Symbols in {}:", file);
-    for s in &symbols {
-        println!(
-            "  {:>8} {:30} L{}-{}",
-            s.kind, s.name, s.start_line, s.end_line
-        );
-    }
+    print!("{}", symbol_text::symbols_in_file(&symbols));
     Ok(())
 }
 
@@ -218,15 +213,7 @@ pub(crate) fn cmd_api_surface(root: &Path, file_filter: Option<&str>) -> Result<
         syms.retain(|s| s.file.contains(f));
     }
 
-    println!("API Surface ({} symbols):\n", syms.len());
-    let mut cur_file = String::new();
-    for s in &syms {
-        if s.file != cur_file {
-            println!("  {}", s.file);
-            cur_file = s.file.clone();
-        }
-        println!("    [{:<10}] L{:<5} {}", s.kind, s.line, s.name);
-    }
+    print!("{}", symbol_text::api_surface(&syms));
     Ok(())
 }
 
@@ -260,21 +247,7 @@ pub(crate) fn cmd_type_hierarchy(root: &Path, symbol: &str, depth: u32) -> Resul
     prism.init_read_only()?;
     let backend = prism.backend().context("graph not initialized")?;
     let hier = backend.get_type_hierarchy(symbol, depth)?;
-    println!("Type hierarchy for '{}':\n", hier.root_name);
-    println!("  Ancestors ({}):", hier.ancestors.len());
-    for a in &hier.ancestors {
-        println!("    ↑ {} [{}]  ({})", a.name, a.kind, a.file);
-    }
-    if hier.ancestors.is_empty() {
-        println!("    (none — root type)");
-    }
-    println!("\n  Descendants ({}):", hier.descendants.len());
-    for d in &hier.descendants {
-        println!("    ↓ {} [{}]  ({})", d.name, d.kind, d.file);
-    }
-    if hier.descendants.is_empty() {
-        println!("    (none — leaf type)");
-    }
+    print!("{}", symbol_text::type_hierarchy(&hier));
     Ok(())
 }
 
@@ -293,20 +266,7 @@ pub(crate) fn cmd_test_coverage(root: &Path, file_filter: Option<&str>) -> Resul
         cov.uncovered_count = cov.uncovered.len();
     }
 
-    println!(
-        "Test Coverage: {}%  ({} covered / {} uncovered)\n",
-        cov.coverage_pct, cov.covered_count, cov.uncovered_count
-    );
-
-    if !cov.uncovered.is_empty() {
-        println!("Uncovered ({}):", cov.uncovered.len());
-        for s in cov.uncovered.iter().take(50) {
-            println!("  ✗  {:<40} [{}]  {}", s.symbol_name, s.kind, s.file);
-        }
-        if cov.uncovered.len() > 50 {
-            println!("  ... and {} more", cov.uncovered.len() - 50);
-        }
-    }
+    print!("{}", symbol_text::test_coverage(&cov));
     Ok(())
 }
 
@@ -1468,88 +1428,7 @@ pub(crate) fn cmd_generate_test_context(
     let backend = prism.backend().context("graph not initialized")?;
     let ctx = backend.generate_test_context(file, limit, None)?;
 
-    println!("Test Generation Context\n");
-    println!("Framework: {}", ctx.framework);
-
-    if let Some(ref ex) = ctx.example_test {
-        println!("\nExample Test (style reference):");
-        println!(
-            "  {} — {}:{}-{}",
-            ex.name, ex.file, ex.start_line, ex.end_line
-        );
-        let file_path = root.join(&ex.file);
-        if let Ok(source) = std::fs::read_to_string(&file_path) {
-            let lines: Vec<&str> = source.lines().collect();
-            let start = (ex.start_line as usize).saturating_sub(1);
-            let end = (ex.end_line as usize).min(lines.len());
-            if start < end {
-                for (i, line) in lines[start..end].iter().enumerate() {
-                    println!("  {:4}  {}", start + i + 1, line);
-                }
-            }
-        }
-    }
-
-    println!(
-        "\nTargets ({} uncovered symbols, priority-ranked):\n",
-        ctx.targets.len()
-    );
-
-    for (i, t) in ctx.targets.iter().enumerate() {
-        println!(
-            "{}. {} [{}] — {}:{}-{} (priority: {})",
-            i + 1,
-            t.name,
-            t.kind,
-            t.file,
-            t.start_line,
-            t.end_line,
-            t.priority_score
-        );
-        if !t.visibility.is_empty() {
-            println!("   visibility: {}", t.visibility);
-        }
-        if !t.parameters.is_empty() {
-            println!("   params: {}", t.parameters);
-        }
-        if !t.return_type.is_empty() {
-            println!("   returns: {}", t.return_type);
-        }
-        if t.complexity > 1 {
-            println!("   complexity: {}", t.complexity);
-        }
-        if !t.callers.is_empty() {
-            println!("   callers: {}", t.callers.join(", "));
-        }
-        if !t.callees.is_empty() {
-            println!("   callees: {}", t.callees.join(", "));
-        }
-        if !t.branches.is_empty() {
-            println!("   branches ({}):", t.branches.len());
-            for b in &t.branches {
-                let indent = "   ".repeat(b.depth as usize + 2);
-                if b.condition.is_empty() {
-                    println!("{}L{}: {}", indent, b.line, b.kind);
-                } else {
-                    println!("{}L{}: {} ({})", indent, b.line, b.kind, b.condition);
-                }
-            }
-        }
-
-        let file_path = root.join(&t.file);
-        if let Ok(source) = std::fs::read_to_string(&file_path) {
-            let lines: Vec<&str> = source.lines().collect();
-            let start = (t.start_line as usize).saturating_sub(1);
-            let end = (t.end_line as usize).min(lines.len());
-            if start < end {
-                for (i, line) in lines[start..end].iter().enumerate() {
-                    println!("   {:4}  {}", start + i + 1, line);
-                }
-            }
-        }
-        println!();
-    }
-
+    print!("{}", symbol_text::test_context(&ctx, root));
     Ok(())
 }
 

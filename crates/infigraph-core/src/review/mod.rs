@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::diff;
-use crate::graph::GraphBackend;
+use crate::graph::{symbol_text, GraphBackend};
 use crate::lang::LanguageRegistry;
 use crate::security;
 
@@ -46,6 +46,8 @@ pub struct ReviewReport {
 /// A symbol that changed between the base and HEAD.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangedSymbol {
+    /// `file::Owner::name`, as the diff extracted it.
+    pub id: String,
     pub name: String,
     pub kind: String,
     pub file: String,
@@ -55,6 +57,7 @@ pub struct ChangedSymbol {
 /// A symbol affected by the changes (in the blast radius or test list).
 #[derive(Debug, Clone, Serialize)]
 pub struct AffectedSymbol {
+    pub id: String,
     pub name: String,
     pub kind: String,
     pub file: String,
@@ -72,6 +75,8 @@ pub struct SecurityFinding {
 /// A high-complexity symbol in the changed files.
 #[derive(Debug, Clone, Serialize)]
 pub struct ComplexityHotspot {
+    pub id: String,
+    pub kind: String,
     pub name: String,
     pub file: String,
     pub complexity: u32,
@@ -80,6 +85,7 @@ pub struct ComplexityHotspot {
 /// A symbol in changed files with zero callers.
 #[derive(Debug, Clone, Serialize)]
 pub struct DeadCodeSymbol {
+    pub id: String,
     pub name: String,
     pub kind: String,
     pub file: String,
@@ -88,8 +94,10 @@ pub struct DeadCodeSymbol {
 /// A pair of near-duplicate functions in changed files.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClonePair {
+    pub id_a: String,
     pub symbol_a: String,
     pub file_a: String,
+    pub id_b: String,
     pub symbol_b: String,
     pub file_b: String,
     pub similarity: f32,
@@ -204,6 +212,7 @@ pub fn review(
         .changes
         .iter()
         .map(|c| ChangedSymbol {
+            id: c.id.clone(),
             name: c.name.clone(),
             kind: c.kind.clone(),
             file: c.file.clone(),
@@ -226,15 +235,16 @@ pub fn review(
         let query = format!(
             "MATCH (s:Symbol)<-[:CALLS*]-(a:Symbol) \
              WHERE s.id = '{escaped}' \
-             RETURN DISTINCT a.name, a.kind, a.file \
+             RETURN DISTINCT a.name, a.kind, a.file, a.id \
              LIMIT {limit}",
         );
         if let Ok(rows) = backend.raw_query(&query) {
             for row in rows {
-                if row.len() >= 3 {
+                if row.len() >= 4 {
                     let key = format!("{}::{}", row[2], row[0]);
                     if blast_set.insert(key) {
                         blast_radius.push(AffectedSymbol {
+                            id: row[3].clone(),
                             name: row[0].clone(),
                             kind: row[1].clone(),
                             file: row[2].clone(),
@@ -320,17 +330,18 @@ pub fn review_with_group(
         let query = format!(
             "MATCH (s:Symbol)-[:CALLS]->(t:Symbol) \
              WHERE t.name = '{escaped_name}' \
-             RETURN s.name, s.kind, s.file \
+             RETURN s.name, s.kind, s.file, s.id \
              LIMIT 50"
         );
 
         if let Ok(results) = group_registry.group_query(group_name, &query, &build_registry) {
             for (repo_name, rows) in results {
                 for row in rows {
-                    if row.len() >= 3 {
+                    if row.len() >= 4 {
                         let key = format!("{}::{}::{}", repo_name, row[2], row[0]);
                         if seen.insert(key) {
                             cross_repo_blast.push(AffectedSymbol {
+                                id: format!("[{}] {}", repo_name, row[3]),
                                 name: row[0].clone(),
                                 kind: row[1].clone(),
                                 file: format!("[{}] {}", repo_name, row[2]),
@@ -563,7 +574,7 @@ fn find_complexity_hotspots(
     let query = format!(
         "MATCH (s:Symbol) \
          WHERE s.file IN [{files_in}] AND s.complexity >= 10 \
-         RETURN s.name, s.file, s.complexity \
+         RETURN s.name, s.file, s.complexity, s.id, s.kind \
          ORDER BY s.complexity DESC",
     );
 
@@ -575,6 +586,8 @@ fn find_complexity_hotspots(
                 let file = row.get(1)?;
                 let complexity: u32 = row.get(2)?.parse().ok()?;
                 Some(ComplexityHotspot {
+                    id: row.get(3)?.clone(),
+                    kind: row.get(4)?.clone(),
                     name: name.clone(),
                     file: file.clone(),
                     complexity,
@@ -877,7 +890,7 @@ fn find_dead_code_in_changed_files(
          AND NOT s.name STARTS WITH 'test' \
          AND NOT s.name STARTS WITH 'Test' \
          AND NOT s.name = 'main' \
-         RETURN s.name, s.kind, s.file \
+         RETURN s.name, s.kind, s.file, s.id \
          ORDER BY s.file, s.name"
     );
 
@@ -886,6 +899,7 @@ fn find_dead_code_in_changed_files(
             .iter()
             .filter_map(|row| {
                 Some(DeadCodeSymbol {
+                    id: row.get(3)?.clone(),
                     name: row.first()?.clone(),
                     kind: row.get(1)?.clone(),
                     file: row.get(2)?.clone(),
@@ -915,7 +929,7 @@ fn find_clones_in_changed_files(
         "MATCH (a:Symbol)-[r:SIMILAR_TO]->(b:Symbol) \
          WHERE a.file IN [{files_in}] \
          AND r.score >= 0.90 \
-         RETURN a.name, a.file, b.name, b.file, r.score \
+         RETURN a.name, a.file, b.name, b.file, r.score, a.id, b.id \
          ORDER BY r.score DESC \
          LIMIT 30"
     );
@@ -925,6 +939,8 @@ fn find_clones_in_changed_files(
             .iter()
             .filter_map(|row| {
                 Some(ClonePair {
+                    id_a: row.get(5)?.clone(),
+                    id_b: row.get(6)?.clone(),
                     symbol_a: row.first()?.clone(),
                     file_a: row.get(1)?.clone(),
                     symbol_b: row.get(2)?.clone(),
@@ -1061,8 +1077,9 @@ pub fn format_review(report: &ReviewReport) -> String {
     } else {
         for sym in &report.changed_symbols {
             out.push_str(&format!(
-                "  {} {} ({}) -- {}\n",
-                sym.kind, sym.name, sym.file, sym.change_kind,
+                "  {} -- {}\n",
+                symbol_text::symbol_line(&sym.kind, &sym.id, 0, 0),
+                sym.change_kind,
             ));
         }
     }
@@ -1077,7 +1094,10 @@ pub fn format_review(report: &ReviewReport) -> String {
         out.push_str("  (none)\n");
     } else {
         for sym in &report.blast_radius {
-            out.push_str(&format!("  {} {} ({})\n", sym.kind, sym.name, sym.file,));
+            out.push_str(&format!(
+                "  {}\n",
+                symbol_text::symbol_line(&sym.kind, &sym.id, 0, 0)
+            ));
         }
     }
     out.push('\n');
@@ -1091,7 +1111,10 @@ pub fn format_review(report: &ReviewReport) -> String {
         out.push_str("  (none)\n");
     } else {
         for sym in &report.affected_tests {
-            out.push_str(&format!("  {} ({})\n", sym.name, sym.file,));
+            out.push_str(&format!(
+                "  {}\n",
+                symbol_text::symbol_line(&sym.kind, &sym.id, 0, 0)
+            ));
         }
     }
     out.push('\n');
@@ -1106,8 +1129,9 @@ pub fn format_review(report: &ReviewReport) -> String {
     } else {
         for sym in &report.api_surface_changes {
             out.push_str(&format!(
-                "  {} {} ({}) -- {}\n",
-                sym.kind, sym.name, sym.file, sym.change_kind,
+                "  {} -- {}\n",
+                symbol_text::symbol_line(&sym.kind, &sym.id, 0, 0),
+                sym.change_kind,
             ));
         }
     }
@@ -1140,8 +1164,11 @@ pub fn format_review(report: &ReviewReport) -> String {
     } else {
         for h in &report.complexity_hotspots {
             out.push_str(&format!(
-                "  [{:>3}] {} ({})\n",
-                h.complexity, h.name, h.file,
+                "  {}\n",
+                symbol_text::with_extra(
+                    &symbol_text::symbol_line(&h.kind, &h.id, 0, 0),
+                    &format!("complexity {}", h.complexity)
+                )
             ));
         }
     }
@@ -1156,7 +1183,10 @@ pub fn format_review(report: &ReviewReport) -> String {
         out.push_str("  (none)\n");
     } else {
         for d in &report.dead_code {
-            out.push_str(&format!("  {} {} ({})\n", d.kind, d.name, d.file,));
+            out.push_str(&format!(
+                "  {}\n",
+                symbol_text::symbol_line(&d.kind, &d.id, 0, 0)
+            ));
         }
     }
     out.push('\n');
@@ -1168,8 +1198,8 @@ pub fn format_review(report: &ReviewReport) -> String {
     } else {
         for c in &report.code_clones {
             out.push_str(&format!(
-                "  [{:.2}] {} ({}) <-> {} ({})\n",
-                c.similarity, c.symbol_a, c.file_a, c.symbol_b, c.file_b,
+                "  {} <-> {}  (similarity {:.2})\n",
+                c.id_a, c.id_b, c.similarity,
             ));
         }
     }
@@ -1201,4 +1231,87 @@ pub fn format_review(report: &ReviewReport) -> String {
 /// Format the review report as JSON.
 pub fn format_review_json(report: &ReviewReport) -> String {
     serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string())
+}
+
+#[cfg(test)]
+mod format_review_tests {
+    use super::*;
+
+    fn changed(id: &str, kind: &str, change_kind: &str) -> ChangedSymbol {
+        ChangedSymbol {
+            id: id.into(),
+            name: id.rsplit("::").next().unwrap().into(),
+            kind: kind.into(),
+            file: id.split("::").next().unwrap().into(),
+            change_kind: change_kind.into(),
+        }
+    }
+
+    fn affected(id: &str, kind: &str) -> AffectedSymbol {
+        AffectedSymbol {
+            id: id.into(),
+            name: id.rsplit("::").next().unwrap().into(),
+            kind: kind.into(),
+            file: id.split("::").next().unwrap().into(),
+        }
+    }
+
+    /// Every section that names a symbol names it by id: two `new` in one
+    /// file read as two symbols.
+    #[test]
+    fn every_symbol_in_a_review_is_named_by_its_id() {
+        let report = ReviewReport {
+            base_ref: "main".into(),
+            context: ReviewContext {
+                pr_type: PrType::Refactor,
+                scope: PrScope::Standalone,
+                inferred_intent: "refactor".into(),
+                changed_file_count: 1,
+                changed_symbol_count: 2,
+            },
+            changed_symbols: vec![
+                changed("src/a.rs::Walk::new", "Method", "BODY_CHANGED"),
+                changed("src/a.rs::Impact::new", "Method", "ADDED"),
+            ],
+            blast_radius: vec![affected("src/b.rs::run", "Function")],
+            affected_tests: vec![affected("src/b.rs::tests::runs", "Test")],
+            api_surface_changes: vec![changed("src/a.rs::Walk::new", "Method", "BODY_CHANGED")],
+            security_findings: vec![],
+            complexity_hotspots: vec![ComplexityHotspot {
+                id: "src/a.rs::Walk::step".into(),
+                kind: "Method".into(),
+                name: "step".into(),
+                file: "src/a.rs".into(),
+                complexity: 14,
+            }],
+            dead_code: vec![DeadCodeSymbol {
+                id: "src/a.rs::unused".into(),
+                name: "unused".into(),
+                kind: "Function".into(),
+                file: "src/a.rs".into(),
+            }],
+            code_clones: vec![ClonePair {
+                id_a: "src/a.rs::load".into(),
+                symbol_a: "load".into(),
+                file_a: "src/a.rs".into(),
+                id_b: "src/c.rs::Store::load".into(),
+                symbol_b: "load".into(),
+                file_b: "src/c.rs".into(),
+                similarity: 0.951,
+            }],
+            consistency_issues: vec![],
+        };
+        let out = format_review(&report);
+        for line in [
+            "### Changed Symbols (2)\n  Method src/a.rs::Walk::new -- BODY_CHANGED\n  Method src/a.rs::Impact::new -- ADDED\n",
+            "### Blast Radius (1 affected)\n  Function src/b.rs::run\n",
+            "### Affected Tests (1)\n  Test src/b.rs::tests::runs\n",
+            "### API Surface Changes (1)\n  Method src/a.rs::Walk::new -- BODY_CHANGED\n",
+            "### Complexity Hotspots (1)\n  Method src/a.rs::Walk::step  (complexity 14)\n",
+            "### Dead Code in Changed Files (1)\n  Function src/a.rs::unused\n",
+            "### Code Clones (1)\n  src/a.rs::load <-> src/c.rs::Store::load  (similarity 0.95)\n",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+    }
 }

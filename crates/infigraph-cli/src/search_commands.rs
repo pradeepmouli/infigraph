@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use infigraph_core::graph::symbol_text;
 use infigraph_core::CodeIndex;
 use infigraph_languages::bundled_registry;
 use std::path::Path;
@@ -11,8 +12,10 @@ pub(crate) fn cmd_search(root: &Path, query: &str, limit: usize, alpha: f32) -> 
     prism.init_read_only()?;
 
     let backend = prism.backend().context("graph not initialized")?;
-    let rows =
-        backend.raw_query("MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring")?;
+    let rows = backend.raw_query(
+        "MATCH (s:Symbol) \
+             RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line",
+    )?;
 
     if rows.is_empty() {
         println!("No symbols found. Run 'infigraph index' first.");
@@ -96,8 +99,10 @@ pub(crate) fn cmd_search(root: &Path, query: &str, limit: usize, alpha: f32) -> 
     for r in &results {
         if let Some(row) = rows.iter().find(|row| row[0] == r.symbol_id) {
             println!(
-                "  {:.3} (bm25:{:.2} vec:{:.2})  {:>8} {:30} {}  id={}",
-                r.score, r.bm25_score, r.vector_score, row[2], row[1], row[3], r.symbol_id
+                "  {}  (bm25 {:.2}, vec {:.2})",
+                infigraph_core::search::service::hit_line(row, r.score),
+                r.bm25_score,
+                r.vector_score
             );
             let doc = row.get(4).map(|s| s.as_str()).unwrap_or("");
             if !doc.is_empty() {
@@ -150,10 +155,7 @@ pub(crate) fn cmd_snippet(root: &Path, symbol_id: &str) -> Result<()> {
         detail.end_line,
     )?;
 
-    println!(
-        "// {} {} ({}:L{}-{})",
-        detail.kind, detail.name, detail.file, detail.start_line, detail.end_line
-    );
+    println!("{}", symbol_text::snippet_header(&detail));
     println!("{}", snippet);
 
     Ok(())
@@ -169,10 +171,7 @@ pub(crate) fn cmd_find_refs(root: &Path, symbol: &str) -> Result<()> {
         println!("No references found for '{}'", symbol);
         return Ok(());
     }
-    println!("References to '{}' ({} total):\n", symbol, refs.len());
-    for r in &refs {
-        println!("  {}:{:<6} in {}", r.file, r.line, r.caller_name);
-    }
+    print!("{}", symbol_text::references(symbol, &refs));
     Ok(())
 }
 

@@ -25,12 +25,10 @@ fn pairs(report: &str) -> Vec<(String, String)> {
         .lines()
         .filter(|line| line.contains(" <-> "))
         .map(|line| {
-            let ids: Vec<&str> = line
-                .split('(')
-                .skip(1)
-                .filter_map(|part| part.split(')').next())
-                .collect();
-            let mut pair = [ids[0].to_string(), ids[1].to_string()];
+            // `id <-> id  (score 0.953, signal)`
+            let (left, rest) = line.split_once(" <-> ").expect("a pair line");
+            let right = rest.split("  (").next().unwrap_or(rest);
+            let mut pair = [left.trim().to_string(), right.trim().to_string()];
             pair.sort();
             let [a, b] = pair;
             (a, b)

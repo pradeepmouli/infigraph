@@ -491,15 +491,14 @@ fn extract_symbols(output: &str) -> HashSet<String> {
                 }
             }
         }
-        // search format: "0.850  Function authenticate (src/auth.py:L4-8)"
-        if line.len() > 6 && line.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            let after_score = line.split_whitespace().skip(1).collect::<Vec<_>>();
-            // [Kind, name, (file:L...)]
-            if after_score.len() >= 2 {
-                let name = after_score[1];
-                if !name.starts_with('(') {
-                    symbols.insert(name.to_string());
-                }
+        // search format: "Function src/auth.py::authenticate  L4-8  (score 0.850)"
+        if line.contains("  (score ") {
+            if let Some(name) = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|id| id.rsplit("::").next())
+            {
+                symbols.insert(name.to_string());
             }
         }
     }
@@ -572,22 +571,13 @@ fn ab_comparison() {
         })))
         .unwrap_or_default();
 
+        // "Function src/auth.py::authenticate  L4-8  (score 0.850)": the
+        // second word of a hit is its id.
         let top_symbol = search_result
             .lines()
-            .find(|l| l.len() > 6 && l.chars().next().is_some_and(|c| c.is_ascii_digit()))
-            .and_then(|l| {
-                // "0.850  Function authenticate (src/auth.py:L4-8)"
-                let parts: Vec<&str> = l.split_whitespace().collect();
-                // parts = ["0.850", "Function", "authenticate", "(src/auth.py:L4-8)"]
-                if parts.len() >= 4 {
-                    let name = parts[2];
-                    let file_part = parts[3].trim_start_matches('(').trim_end_matches(')');
-                    let file = file_part.split(':').next()?;
-                    Some(format!("{}::{}", file, name))
-                } else {
-                    None
-                }
-            });
+            .find(|l| l.contains("  (score "))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .map(str::to_string);
 
         let doc_context = if let Some(ref sym_id) = top_symbol {
             tool_get_doc_context(&args(json!({"symbol_id": sym_id}))).unwrap_or_default()

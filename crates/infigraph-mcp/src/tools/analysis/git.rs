@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
+use infigraph_core::graph::{symbol_text, ImpactRow, SymbolDetail};
 use infigraph_languages::bundled_registry;
 
 use super::super::helpers::open_prism;
@@ -56,23 +57,54 @@ pub fn build_detect_changes_report(
     let hunks = parse_diff_hunks(&diff_text);
 
     // 3. For each changed file+range, find overlapping symbols
-    let mut directly_changed: Vec<(String, String, String, u32, u32)> = Vec::new();
+    let mut directly_changed: Vec<SymbolDetail> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for (file, start, end) in &hunks {
-        let symbols = backend.symbols_in_range(file, *start, *end)?;
-        for s in symbols {
+        for s in backend.symbols_in_range(file, *start, *end)? {
             if seen_ids.insert(s.id.clone()) {
-                directly_changed.push((s.id, s.name, s.file, s.start_line, s.end_line));
+                directly_changed.push(s);
             }
         }
     }
 
-    let mut out = String::new();
-    out.push_str(&format!("=== Change Detection (base: {}) ===\n\n", base));
+    // 4. Compute blast radius
+    let mut indirectly_affected: Vec<ImpactRow> = Vec::new();
+    if depth > 0 {
+        let mut indirect_ids: HashSet<String> = HashSet::new();
+        for changed in &directly_changed {
+            if let Ok(impacted) = backend.transitive_impact(&changed.id, depth) {
+                for row in impacted {
+                    if !seen_ids.contains(&row.id) && indirect_ids.insert(row.id.clone()) {
+                        indirectly_affected.push(row);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(render_changes(
+        base,
+        &changed_files,
+        &directly_changed,
+        depth,
+        &indirectly_affected,
+    ))
+}
+
+/// The change report: the files, the symbols whose lines changed, and what
+/// depends on them within `depth` hops.
+fn render_changes(
+    base: &str,
+    changed_files: &[String],
+    directly_changed: &[SymbolDetail],
+    depth: u32,
+    indirectly_affected: &[ImpactRow],
+) -> String {
+    let mut out = format!("=== Change Detection (base: {base}) ===\n\n");
     out.push_str(&format!("Changed files: {}\n", changed_files.len()));
-    for f in &changed_files {
-        out.push_str(&format!("  {}\n", f));
+    for f in changed_files {
+        out.push_str(&format!("  {f}\n"));
     }
 
     out.push_str(&format!(
@@ -81,27 +113,16 @@ pub fn build_detect_changes_report(
     ));
     if directly_changed.is_empty() {
         out.push_str("  (no indexed symbols overlap with changed lines)\n");
-    } else {
-        for (_, name, file, start, end) in &directly_changed {
-            out.push_str(&format!("  {:30} {} L{}-{}\n", name, file, start, end));
-        }
+        return out;
+    }
+    for s in directly_changed {
+        out.push_str(&format!(
+            "  {}\n",
+            symbol_text::symbol_line(&s.kind, &s.id, s.start_line, s.end_line)
+        ));
     }
 
-    // 4. Compute blast radius
-    if !directly_changed.is_empty() && depth > 0 {
-        let mut indirectly_affected: Vec<(String, String, String, String)> = Vec::new();
-        let mut indirect_ids: HashSet<String> = HashSet::new();
-
-        for (id, _, _, _, _) in &directly_changed {
-            if let Ok(impacted) = backend.transitive_impact(id, depth) {
-                for row in impacted {
-                    if !seen_ids.contains(&row.id) && indirect_ids.insert(row.id.clone()) {
-                        indirectly_affected.push((row.id, row.name, row.file, row.kind));
-                    }
-                }
-            }
-        }
-
+    if depth > 0 {
         out.push_str(&format!(
             "\n=== Blast Radius (depth={}, {} indirectly affected) ===\n",
             depth,
@@ -109,14 +130,15 @@ pub fn build_detect_changes_report(
         ));
         if indirectly_affected.is_empty() {
             out.push_str("  (no additional symbols affected)\n");
-        } else {
-            for (_, name, file, kind) in &indirectly_affected {
-                out.push_str(&format!("  {:>8} {:30} {}\n", kind, name, file));
-            }
+        }
+        for row in indirectly_affected {
+            out.push_str(&format!(
+                "  {}\n",
+                symbol_text::symbol_line(&row.kind, &row.id, 0, 0)
+            ));
         }
     }
-
-    Ok(out)
+    out
 }
 
 /// The new-side (file, start, end) of every hunk of a `--unified=0` diff; a
@@ -243,9 +265,11 @@ pub fn tool_git_summary(args: &Value) -> Result<String> {
         for (file, start, end) in &hunks {
             if let Ok(syms) = backend.symbols_in_range(file, *start, *end) {
                 for s in syms {
-                    touched.insert(format!(
-                        "{} {} ({}:{})",
-                        s.kind, s.name, s.file, s.start_line
+                    touched.insert(symbol_text::symbol_line(
+                        &s.kind,
+                        &s.id,
+                        s.start_line,
+                        s.end_line,
                     ));
                 }
             }
@@ -299,6 +323,64 @@ mod tests {
 
     /// The tuples the pre-`git_blame::parse_hunks` parser gave for this diff
     /// (a count-less header, a pure deletion, a deleted file, a new file).
+    fn detail(id: &str, kind: &str, lines: (u32, u32)) -> SymbolDetail {
+        SymbolDetail {
+            id: id.into(),
+            name: id.rsplit("::").next().unwrap().into(),
+            kind: kind.into(),
+            file: id.split("::").next().unwrap().into(),
+            start_line: lines.0,
+            end_line: lines.1,
+        }
+    }
+
+    fn impact(id: &str, kind: &str) -> ImpactRow {
+        ImpactRow {
+            id: id.into(),
+            name: id.rsplit("::").next().unwrap().into(),
+            file: id.split("::").next().unwrap().into(),
+            kind: kind.into(),
+        }
+    }
+
+    /// A changed symbol and a symbol in its blast radius are both named by
+    /// id: two `add` in two classes read as two symbols.
+    #[test]
+    fn a_change_report_names_every_symbol_by_id() {
+        let out = render_changes(
+            "HEAD~1",
+            &["src/shop.py".to_string()],
+            &[detail("src/shop.py::Basket::add", "Method", (5, 7))],
+            3,
+            &[
+                impact("src/app.py::Cart::add", "Method"),
+                impact("tests/test_shop.py::test_add", "Test"),
+            ],
+        );
+        assert_eq!(
+            out,
+            "=== Change Detection (base: HEAD~1) ===\n\n\
+             Changed files: 1\n  src/shop.py\n\n\
+             === Directly Changed Symbols (1) ===\n  \
+             Method src/shop.py::Basket::add  L5-7\n\n\
+             === Blast Radius (depth=3, 2 indirectly affected) ===\n  \
+             Method src/app.py::Cart::add\n  \
+             Test tests/test_shop.py::test_add\n"
+        );
+    }
+
+    #[test]
+    fn a_change_outside_every_symbol_says_so_and_has_no_blast_radius() {
+        let out = render_changes("HEAD", &["README.md".to_string()], &[], 3, &[]);
+        assert_eq!(
+            out,
+            "=== Change Detection (base: HEAD) ===\n\n\
+             Changed files: 1\n  README.md\n\n\
+             === Directly Changed Symbols (0) ===\n  \
+             (no indexed symbols overlap with changed lines)\n"
+        );
+    }
+
     #[test]
     fn parse_diff_hunks_gives_what_it_always_gave() {
         let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -3 +3 @@ fn f\n-a\n+b\n@@ -10,2 +9,0 @@\n-x\n-y\n@@ -20,0 +20,4 @@\n+1\n+2\n+3\n+4\ndiff --git a/gone.rs b/gone.rs\n--- a/gone.rs\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-q\n-r\n-s\ndiff --git a/new.rs b/new.rs\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,2 @@\n+n\n+m\n";

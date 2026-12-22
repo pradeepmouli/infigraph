@@ -28,6 +28,7 @@ mod store_bulk;
 mod store_parquet;
 pub(crate) mod store_util;
 mod store_write;
+pub mod symbol_text;
 pub mod test_templates;
 pub mod trace;
 

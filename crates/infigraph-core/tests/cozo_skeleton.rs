@@ -103,8 +103,8 @@ fn test_cozo_skeleton_output_format() {
         "should contain file header"
     );
     assert!(
-        result.contains("calculate(x, y) -> int"),
-        "should contain function signature"
+        result.contains("Function s1  L10  (x, y) -> int\n"),
+        "the symbol, then its signature: {result}"
     );
     assert!(result.contains("complexity: 5"), "should show complexity");
 }
@@ -191,17 +191,12 @@ fn test_cozo_skeleton_class_members_indented() {
 
     let result = store.skeleton(file).unwrap();
     let lines: Vec<&str> = result.lines().collect();
-    let class_line = lines.iter().find(|l| l.contains("MyClass")).unwrap();
-    let method_line = lines.iter().find(|l| l.contains("my_method")).unwrap();
+    // A line names its symbol by id; these fixtures' ids are `c1` and `m1`.
+    let class_line = lines.iter().find(|l| l.contains("Class c1")).unwrap();
+    let method_line = lines.iter().find(|l| l.contains("Method m1")).unwrap();
 
-    fn content_after_colon(line: &str) -> &str {
-        line.split_once(": ").map(|(_, c)| c).unwrap_or(line)
-    }
-
-    let class_indent =
-        content_after_colon(class_line).len() - content_after_colon(class_line).trim_start().len();
-    let method_indent = content_after_colon(method_line).len()
-        - content_after_colon(method_line).trim_start().len();
+    let class_indent = class_line.len() - class_line.trim_start().len();
+    let method_indent = method_line.len() - method_line.trim_start().len();
     assert!(
         method_indent > class_indent,
         "method should be more indented than class"
@@ -218,7 +213,7 @@ fn test_cozo_skeleton_no_annotations_on_class() {
 
     let result = store.skeleton(file).unwrap();
     let lines: Vec<&str> = result.lines().collect();
-    let class_idx = lines.iter().position(|l| l.contains("MyClass")).unwrap();
+    let class_idx = lines.iter().position(|l| l.contains("Class c1")).unwrap();
     if let Some(next_line) = lines.get(class_idx + 1) {
         assert!(
             !next_line.contains("complexity:"),
@@ -259,7 +254,7 @@ fn test_cozo_skeleton_visibility_prefix() {
 
     let result = store.skeleton(file).unwrap();
     assert!(
-        result.contains("private _private_fn"),
-        "should show visibility prefix"
+        result.contains("Function p1  L1  private ()\n"),
+        "a visibility that is not public follows the symbol: {result}"
     );
 }
