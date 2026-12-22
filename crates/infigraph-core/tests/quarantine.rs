@@ -247,6 +247,13 @@ fn retiring_a_superseded_graph_does_not_touch_the_corruption_pool() {
         b"its wal",
     )
     .unwrap();
+    // lbug 0.23: a checkpoint that died leaves its bundle in `<db>.shadow`, and the
+    // engine refuses to open a DIFFERENT image beside it. It belongs to this graph.
+    fs::write(
+        ig.join(infigraph_core::graph::names::sibling(".shadow")),
+        b"its pending checkpoint bundle",
+    )
+    .unwrap();
 
     let retired = retire_previous_graph(&ig, infigraph_core::graph::names::STEM).unwrap();
 
@@ -265,6 +272,16 @@ fn retiring_a_superseded_graph_does_not_touch_the_corruption_pool() {
         fs::read(ig.join(format!("{stem}.wal"))).unwrap(),
         b"its wal",
         "the retired graph's WAL family must travel with it"
+    );
+    assert_eq!(
+        fs::read(ig.join(format!("{stem}.shadow"))).unwrap(),
+        b"its pending checkpoint bundle",
+        "its shadow bundle travels with it, and nothing is left to wedge the next graph"
+    );
+    assert!(
+        !ig.join(infigraph_core::graph::names::sibling(".shadow"))
+            .exists(),
+        "a shadow left at the live path makes the replacement graph unopenable"
     );
     assert!(
         ig.join(infigraph_core::graph::names::sibling(".corrupt.100"))
