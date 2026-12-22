@@ -19,6 +19,9 @@ fn a_daemon_whose_embeddings_cannot_be_saved_records_why() {
     let (root, home) = (project.path(), home.path());
     std::fs::write(root.join("hello.py"), "def hello():\n    pass\n").unwrap();
 
+    // The loop below never leaves the project quiet: update after every drain.
+    // The daemon inherits it, and this file's one test is its whole process.
+    std::env::set_var("INFIGRAPH_EMBED_SETTLE_SECS", "0");
     let _daemon = start_daemon(root, home);
     let ig = root.join(".infigraph");
     // The index above ran with --no-embed, so there is no file to replace.

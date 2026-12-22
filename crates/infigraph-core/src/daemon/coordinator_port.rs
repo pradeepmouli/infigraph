@@ -53,16 +53,48 @@ pub enum PortMsg {
 /// panic, an early return or a teardown cannot strand a client (#204 D8).
 pub struct WriteReply {
     tx: Option<mpsc::Sender<WriteResult>>,
-    gone: Arc<AtomicBool>,
+    client: Arc<Client>,
+}
+
+/// Asks a write's own connection whether its client has hung up.
+pub type LeftProbe = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// What is known of the client one write waits for.
+#[derive(Default)]
+pub struct Client {
+    gone: AtomicBool,
+    /// Asked as well as the flag. The connection thread sets the flag up to
+    /// `GONE_POLL` after the client goes, and a write the coordinator picks
+    /// up inside that gap would run for nobody.
+    left: Option<LeftProbe>,
+}
+
+impl Client {
+    /// The client disconnected, or cancelled (#204 D2).
+    pub fn set_gone(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+
+    fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst) || self.left.as_ref().is_some_and(|left| left())
+    }
 }
 
 impl WriteReply {
     pub fn channel() -> (Self, mpsc::Receiver<WriteResult>) {
+        Self::channel_watching(None)
+    }
+
+    /// `channel` for a client whose departure `left` can tell at once.
+    pub fn channel_watching(left: Option<LeftProbe>) -> (Self, mpsc::Receiver<WriteResult>) {
         let (tx, rx) = mpsc::channel();
         (
             Self {
                 tx: Some(tx),
-                gone: Arc::default(),
+                client: Arc::new(Client {
+                    left,
+                    ..Client::default()
+                }),
             },
             rx,
         )
@@ -72,7 +104,7 @@ impl WriteReply {
     pub fn internal() -> Self {
         Self {
             tx: None,
-            gone: Arc::default(),
+            client: Arc::default(),
         }
     }
 
@@ -82,13 +114,14 @@ impl WriteReply {
         }
     }
 
-    /// Set by the connection thread when its client disconnects (#204 D2).
-    pub fn gone_flag(&self) -> Arc<AtomicBool> {
-        self.gone.clone()
+    /// For the thread that waits on the client to say when it has gone.
+    pub fn client(&self) -> Arc<Client> {
+        self.client.clone()
     }
 
+    /// Whether this write's client has left, as of now.
     pub fn is_gone(&self) -> bool {
-        self.gone.load(Ordering::SeqCst)
+        self.client.is_gone()
     }
 }
 
@@ -315,9 +348,9 @@ impl WriteSubmitter {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<WriteResult> {
         let (reply, rx) = WriteReply::channel();
-        let gone = reply.gone_flag();
+        let client = reply.client();
         let cancelled = || {
-            gone.store(true, Ordering::SeqCst);
+            client.set_gone();
             anyhow::Error::new(crate::daemon_protocol::WriteRequestCancelled)
         };
         self.0
@@ -471,7 +504,7 @@ mod tests {
     #[test]
     fn gone_is_shared_with_the_flag_and_internal_is_never_gone() {
         let (reply, _rx) = WriteReply::channel();
-        reply.gone_flag().store(true, Ordering::SeqCst);
+        reply.client().set_gone();
         assert!(reply.is_gone());
         assert!(!WriteReply::internal().is_gone());
         // No receiver: sending must not panic.

@@ -17,7 +17,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
-use super::bodies::{self, BodyEntry, BODIES_FILE};
+use super::bodies::{self, BodyEntry, Stored, BODIES_FILE};
 use super::normalize::{normalize, normalized_text};
 use super::sketch::sketch;
 use crate::degraded::{live, DegradedMode, CLONE_BODIES_PARTIAL};
@@ -145,8 +145,16 @@ pub fn update_bodies(
         .partition(|w| bodies::has_body_span(&w.language, w.start_line, w.end_line));
     let recorded_hashes = backend.get_file_hashes()?;
 
-    let loaded = if sidecar.exists() {
-        bodies::load(&sidecar).unwrap_or_else(|e| {
+    // What the file holds, left in its bytes: an update keeps nearly all of
+    // it, and decoding every vector to write it back was most of its time.
+    let exists = sidecar.exists();
+    let bytes = if exists {
+        std::fs::read(&sidecar).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let stored: HashMap<&str, Stored> = if exists {
+        bodies::entries(&bytes, &sidecar).unwrap_or_else(|e| {
             crate::last_run::note(
                 "clone bodies file unreadable, rebuilt",
                 1,
@@ -156,15 +164,19 @@ pub fn update_bodies(
         })
     } else {
         Vec::new()
-    };
-    let mut entries: HashMap<String, BodyEntry> =
-        loaded.iter().map(|e| (e.id.clone(), e.clone())).collect();
+    }
+    .into_iter()
+    .map(|e| (e.id, e))
+    .collect();
+    // This update's differences from it.
+    let mut built: HashMap<String, BodyEntry> = HashMap::new();
+    let mut gone: HashSet<String> = HashSet::new();
 
     let changed: HashSet<&str> = changed_files.iter().copied().collect();
     let mut by_file: HashMap<&str, Vec<&Wanted>> = HashMap::new();
     for w in &wanted {
-        let current = entries
-            .get(&w.id)
+        let current = stored
+            .get(w.id.as_str())
             .is_some_and(|e| e.signature == w.signature);
         if changed.is_empty() || changed.contains(w.file.as_str()) || !current {
             by_file.entry(w.file.as_str()).or_default().push(w);
@@ -191,25 +203,24 @@ pub fn update_bodies(
             continue;
         };
         // A body that now has no tokens has nothing to describe.
-        let built: HashSet<&str> = prepared.iter().map(|p| p.id.as_str()).collect();
+        let described: HashSet<&str> = prepared.iter().map(|p| p.id.as_str()).collect();
         for w in symbols {
-            if !built.contains(w.id.as_str()) {
-                entries.remove(&w.id);
+            if !described.contains(w.id.as_str()) {
+                gone.insert(w.id.clone());
             }
         }
         for p in prepared {
-            match entries.get(&p.id) {
-                Some(old) if old.input_hash == p.input_hash && !old.embedding.is_empty() => {
-                    let old = &entries[&p.id];
+            match stored.get(p.id.as_str()) {
+                Some(old) if old.input_hash == p.input_hash && old.is_embedded() => {
                     let kept = BodyEntry {
                         id: p.id.clone(),
                         input_hash: p.input_hash,
                         signature: p.signature,
                         token_count: p.token_count,
                         sketch: p.sketch,
-                        embedding: old.embedding.clone(),
+                        embedding: old.embedding(),
                     };
-                    entries.insert(p.id, kept);
+                    built.insert(p.id, kept);
                 }
                 _ => to_embed.push(p),
             }
@@ -218,7 +229,7 @@ pub fn update_bodies(
 
     report.embed_requests = to_embed.len();
     if !to_embed.is_empty() {
-        embed_into(&mut entries, to_embed, make_embedder);
+        embed_into(&mut built, to_embed, make_embedder);
     }
 
     let live_ids: HashSet<&str> = wanted
@@ -226,19 +237,26 @@ pub fn update_bodies(
         .chain(&spanless)
         .map(|w| w.id.as_str())
         .collect();
-    entries.retain(|id, _| live_ids.contains(id.as_str()));
+    gone.extend(
+        stored
+            .keys()
+            .filter(|id| !live_ids.contains(*id))
+            .map(|id| id.to_string()),
+    );
 
-    let described = |w: &&Wanted| {
-        entries
-            .get(&w.id)
-            .is_some_and(|e| e.signature == w.signature)
-    };
-    report.embedded = wanted
-        .iter()
-        .filter(described)
-        .filter(|w| !entries[&w.id].embedding.is_empty())
-        .count();
-    report.sketch_only = wanted.iter().filter(described).count() - report.embedded;
+    for w in &wanted {
+        // (signature, has a vector) of the entry the file ends up with.
+        let entry = match (built.get(&w.id), stored.get(w.id.as_str())) {
+            (Some(new), _) => (new.signature, !new.embedding.is_empty()),
+            (None, Some(old)) if !gone.contains(&w.id) => (old.signature, old.is_embedded()),
+            _ => continue,
+        };
+        match entry {
+            (signature, _) if signature != w.signature => {}
+            (_, true) => report.embedded += 1,
+            (_, false) => report.sketch_only += 1,
+        }
+    }
     if report.files_changed_since_index > 0 {
         crate::last_run::note(
             "files changed since they were indexed",
@@ -247,12 +265,16 @@ pub fn update_bodies(
         );
     }
 
-    let mut after: Vec<BodyEntry> = entries.into_values().collect();
-    after.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut before = loaded;
-    before.sort_by(|a, b| a.id.cmp(&b.id));
-    if after != before || !sidecar.exists() {
-        bodies::save(&sidecar, &after)?;
+    built.retain(|id, new| !stored.get(id.as_str()).is_some_and(|old| old.is(new)));
+    gone.retain(|id| stored.contains_key(id.as_str()));
+    if !built.is_empty() || !gone.is_empty() || !exists {
+        let kept: Vec<Stored> = stored
+            .values()
+            .filter(|e| !built.contains_key(e.id) && !gone.contains(e.id))
+            .copied()
+            .collect();
+        let new: Vec<BodyEntry> = built.into_values().collect();
+        bodies::save_merged(&sidecar, &kept, &new)?;
     }
 
     let missing = report.symbols - report.embedded - report.sketch_only;

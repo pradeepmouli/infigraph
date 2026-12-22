@@ -638,14 +638,14 @@ fn serve_control(port: &CoordinatorPort, request: ControlRequest, stream: &mut R
 /// One socket write (#204): admit it, ack, wait for the coordinator's
 /// answer while watching for the client to leave, then answer.
 fn serve_socket_write(port: &CoordinatorPort, request: WriteRequest, stream: &mut ReadStream) {
-    let (reply, rx) = WriteReply::channel();
-    let gone = reply.gone_flag();
+    let (reply, rx) = WriteReply::channel_watching(stream.left_probe());
+    let client = reply.client();
     if let Err(msg) = port.admit_write(request, reply, || stream.peer_closed()) {
         let _ = write_reply::<_, ()>(stream, &OpReply::Err(msg));
         return;
     }
     if write_reply(stream, &OpReply::Ok(())).is_err() {
-        gone.store(true, Ordering::SeqCst);
+        client.set_gone();
         return;
     }
     loop {
@@ -656,7 +656,7 @@ fn serve_socket_write(port: &CoordinatorPort, request: WriteRequest, stream: &mu
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if stream.peer_closed() {
-                    gone.store(true, Ordering::SeqCst);
+                    client.set_gone();
                     return;
                 }
             }
@@ -672,6 +672,8 @@ fn serve_socket_write(port: &CoordinatorPort, request: WriteRequest, stream: &mu
 }
 
 /// How often a waiting write checks that its client is still there (#204 D2).
+/// This ends the connection thread's wait; the coordinator does not rely on
+/// it, and asks the connection itself when it picks a write up.
 pub const GONE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
