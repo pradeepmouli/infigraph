@@ -96,6 +96,9 @@ impl CacheKey {
             stem.to_owned(),
             format!("{stem}.wal"),
             "embeddings.bin".to_owned(),
+            // A small embeddings update writes here and leaves
+            // `embeddings.bin` alone (`embed::delta`).
+            "embeddings.bin.delta".to_owned(),
         ]
         .iter()
         .map(|name| {
