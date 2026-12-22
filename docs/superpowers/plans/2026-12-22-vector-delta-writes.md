@@ -26,7 +26,9 @@
 - **A corrupt or truncated delta:** ignored, readers return the base. Pinned by `a_corrupt_delta_is_ignored_not_fatal`.
 - **A cache that used `embeddings.bin`'s time as "the symbols changed":** the search result cache and the CLI's BM25 cache must see a delta write. Pinned by `the_vectors_change_time_follows_the_delta` (the helper); the two call sites are one line each.
 - **The generation marker across a delta write:** the base's bytes do not move, so the marker moves the way it does on a no-op update and the index sidecar is re-stamped; otherwise the next fold rebuilds instead of patching. Pinned by `folding_a_delta_into_the_base_patches_the_index`.
-- **A daemon and an MCP worker of different builds:** an older reader sees the base without the delta (slightly stale vectors); an older writer rewrites the base from that view, which strands the delta (ignored) and re-embeds missing ids. A symbol whose vector was replaced in the delta keeps its older vector until its file changes again or a full update runs. Not pinned by a test; stated in the PR.
+- **A daemon and an MCP worker of different builds:** an older reader sees the base without the delta (slightly stale vectors until the next fold). An older writer rewrites the base from that view, which leaves a delta no reader applies. The next update by this build finds that file, treats every symbol as in scope once (hashes are compared, only real changes are embedded), and removes it, so a vector the delta had replaced is not left stale. Pinned by `an_unusable_delta_is_dropped_and_what_it_held_is_embedded_again`.
+- **A store that grows past the index threshold inside a delta:** the index must exist once the store is large enough for it, and a delta write never builds one. A run that takes the count from below `HNSW_THRESHOLD` to at or above it writes the base whole. Not pinned by a test (the threshold is 200,000 vectors); a one-line condition, `reaches_hnsw`.
+- **A reader racing a whole write:** a reader could read the old base and then the new base's delta. The delta is checked against the checksum and length of the bytes the reader actually parsed (`for_each_base_entry` returns them), not against a second look at the file.
 
 ---
 
@@ -68,7 +70,9 @@
 - [x] Decide what to embed from `load_embedding_hashes` (ids and hashes only).
 - [x] When the store is hashed and `DeltaPolicy::allows` the delta with this run folded in: write the delta, move the generation marker with `record_unchanged_generation`, return.
 - [x] Otherwise write the base whole from base, delta and this run, and patch the index with the delta's contents plus this run's (`write_base_and_sync_index`).
-- [x] Tests: `folding_a_delta_into_the_base_patches_the_index` (unit); `tests/embed_delta.rs` through a real project and its daemon: one changed symbol, a removed and an added symbol, the fold after a fourth change.
+- [x] A delta file that `current_delta` will not return is removed, and that run compares every symbol instead of only the changed files'.
+- [x] A run that takes the store across `HNSW_THRESHOLD` writes the base whole.
+- [x] Tests: `folding_a_delta_into_the_base_patches_the_index` (unit); `tests/embed_delta.rs` through a real project and its daemon: one changed symbol, a removed and an added symbol, the fold after a fourth change, an unusable delta.
 
 ### Task 4: Index search and the caches
 
