@@ -175,7 +175,7 @@ Proposed (`.infigraph/vectors/`):
 This part pays for itself in a single checkout. Worktrees are not needed for
 it.
 
-### Part 3: a clone links what never changes
+### Part 3: a clone links what never changes (dropped)
 
 `clone_infigraph_dir` gains a second list beside `EXCLUDED_RELATIVE_PATHS`:
 files that are safe to link. Initially `vectors/base-*` only. For those it
@@ -205,7 +205,7 @@ about the graph file). Enforcement:
 - a test opens a store, clones it, runs updates and a compaction on both
   sides, and asserts the other side's results never change.
 
-### The graph: two options (open)
+### The graph: two options (the second was chosen)
 
 The first draft kept the graph per worktree and stopped there. The
 measurements above, and a look at how another tool handles it, reopen that.
@@ -228,14 +228,17 @@ architecture document, a copy dated 2026-11-23.)
    change, a membership filter in every query, one writer for all worktrees,
    and one crash stopping all of them.
 
-Which of the two to design is with the user. Until that is answered, Part 3
-is on hold, because option 2 replaces it: with one store per repo there is
-nothing to link. Part 2 holds under either.
+Option 2 was chosen on 2026-12-22. Its design is
+`2026-12-22-one-graph-per-repo-design.md`. Part 3 above is dropped: with one
+store per repository there is nothing to link. Part 2 holds, and its first
+step is built in #221 (a small update writes a delta beside `embeddings.bin`;
+the file layout under `vectors/` described above is not built).
 
 ### What stays per worktree today
 
-**The graph.** Not shared, not linked, pending the choice above. The reasons
-the first draft gave:
+**The graph.** Per worktree until the one-graph-per-repository design is
+built. The reasons the first draft gave for keeping it so, which that design
+now has to answer:
 
 - Edges are resolved against the whole tree. One changed file can change
   edges in files that did not change, so a per-file overlay on a shared graph
@@ -373,3 +376,5 @@ The measurements as first listed:
 - 2026-12-21, revised: Part 1 withdrawn (already built in cd2be79);
   measurements added; the graph reopened with two options; Part 3 on hold
   until one is chosen.
+- 2026-12-22: option 2 (one graph per repository) chosen and written up in
+  its own note; Part 3 dropped; the first step of Part 2 built in #221.
