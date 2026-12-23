@@ -177,6 +177,11 @@ impl IndexWorkQueue {
         self.paths.wants_whole()
     }
 
+    /// Whether a client is blocked on what is queued.
+    pub fn has_waiters(&self) -> bool {
+        !self.waiters.is_empty()
+    }
+
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty() && self.waiters.is_empty()
