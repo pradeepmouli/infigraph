@@ -25,7 +25,7 @@ fn finds(root: &Path, home: &Path, name: &str) -> bool {
 }
 
 #[test]
-fn an_edit_waits_for_the_machines_slot_and_a_client_does_not() {
+fn an_edit_waits_for_the_machines_slot_and_a_client_waits_less() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let root = project.path().canonicalize().unwrap();
@@ -88,7 +88,8 @@ fn an_edit_waits_for_the_machines_slot_and_a_client_does_not() {
         doctor(&root, &home)
     );
 
-    // An index a client waits for does not queue behind other projects.
+    // The drains of an index a client waits for are held too, and give up
+    // sooner: two or three of them must fit in the client's own patience.
     assert!(eventually(BUDGET, || {
         other = pool.try_claim().unwrap();
         other.is_some()
@@ -98,9 +99,8 @@ fn an_edit_waits_for_the_machines_slot_and_a_client_does_not() {
     let index = run(&root, &home, "daemon", &["index", "--no-embed"]);
     assert_ok(&index, "an index with every slot taken");
     assert!(finds(&root, &home, "third_one"));
-    assert!(
-        asked.elapsed() < Duration::from_secs(50),
-        "the client waited out the limit"
-    );
+    let took = asked.elapsed();
+    assert!(took >= Duration::from_secs(20), "it was not held: {took:?}");
+    assert!(took < Duration::from_secs(120), "held for {took:?}");
     drop(other);
 }

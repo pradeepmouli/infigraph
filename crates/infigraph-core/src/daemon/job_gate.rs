@@ -12,9 +12,16 @@
 //! As with the reindex cap, waiting holds nothing: what was waiting stays
 //! where it was and is asked about again on the next tick. A wait is bounded
 //! by [`MAX_JOB_WAIT`], after which the job starts without a slot, because an
-//! index that stays behind the files is worse than a busy machine. Work that a
-//! client is waiting for never waits here; it takes a slot when one is free,
-//! so that it counts.
+//! index that stays behind the files is worse than a busy machine.
+//!
+//! Work that a client is waiting for waits too, but only
+//! [`MAX_AWAITED_WAIT`]. It cannot be exempt: `infigraph index` parses in its
+//! own process and sends the daemon the result, so the drains that write the
+//! largest batches (a merge, a regenerated tree) are exactly the ones a client
+//! waits for. It cannot wait as long as the rest either, because the MCP server
+//! gives a whole index 180 s; and one index is several drains (each file it
+//! removes is one), so what is bounded is their waiting together, per
+//! [`AWAITED_WINDOW`], not each wait.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -25,6 +32,13 @@ use crate::slots::SlotPool;
 
 /// The longest a job waits for a slot before starting without one.
 pub(crate) const MAX_JOB_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest jobs that a client is blocked on wait, all of them within one
+/// [`AWAITED_WINDOW`] together.
+pub(crate) const MAX_AWAITED_WAIT: Duration = Duration::from_secs(20);
+
+/// How long the time that clients' jobs have waited counts against the next.
+const AWAITED_WINDOW: Duration = Duration::from_secs(60);
 
 /// How long a job waits before the wait is reported. Slots change hands every
 /// few seconds, and a notice on every answer about each such moment would say
@@ -47,6 +61,9 @@ pub(crate) struct JobGate {
     pool: Option<SlotPool>,
     /// When each job now waiting first found no slot free, by `Job`.
     waiting_since: [Option<Instant>; JOBS],
+    /// When the current window of clients' waiting began, and how much of it
+    /// was spent waiting.
+    awaited: Option<(Instant, Duration)>,
     reported: bool,
     warned_unavailable: bool,
 }
@@ -68,13 +85,14 @@ impl JobGate {
         Self {
             pool,
             waiting_since: [None; JOBS],
+            awaited: None,
             reported: false,
             warned_unavailable: false,
         }
     }
 
     /// May `job` of `root` start at `now`? `awaited` says a client is blocked
-    /// on it, so it does not wait.
+    /// on it, which shortens the wait.
     pub(crate) fn admit(
         &mut self,
         root: &Path,
@@ -87,21 +105,24 @@ impl JobGate {
         };
         match pool.try_claim_short() {
             Ok(Some(slot)) => {
+                self.count_awaited(job, awaited, now);
                 self.stopped_waiting(root, job);
                 Admission::Go(Some(slot))
-            }
-            Ok(None) if awaited => {
-                self.stopped_waiting(root, job);
-                Admission::Go(None)
             }
             Ok(None) => {
                 let since = *self.waiting_since[job as usize].get_or_insert(now);
                 let waited = now.saturating_duration_since(since);
-                if waited >= MAX_JOB_WAIT {
+                let at_most = if awaited {
+                    MAX_AWAITED_WAIT.saturating_sub(self.awaited_so_far(now))
+                } else {
+                    MAX_JOB_WAIT
+                };
+                if waited >= at_most {
                     eprintln!(
                         "[daemon] no background-job slot freed in {}s; starting without one",
-                        MAX_JOB_WAIT.as_secs()
+                        waited.as_secs()
                     );
+                    self.count_awaited(job, awaited, now);
                     self.stopped_waiting(root, job);
                     return Admission::Go(None);
                 }
@@ -124,6 +145,27 @@ impl JobGate {
                 Admission::Go(None)
             }
         }
+    }
+
+    /// How long clients' jobs have waited in the window that `now` is in.
+    fn awaited_so_far(&self, now: Instant) -> Duration {
+        match self.awaited {
+            Some((began, spent)) if now.saturating_duration_since(began) < AWAITED_WINDOW => spent,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// `job`, on which a client is blocked, starts at `now`: its wait counts.
+    fn count_awaited(&mut self, job: Job, awaited: bool, now: Instant) {
+        let Some(since) = self.waiting_since[job as usize].filter(|_| awaited) else {
+            return;
+        };
+        let spent = self.awaited_so_far(now) + now.saturating_duration_since(since);
+        let began = match self.awaited {
+            Some((began, _)) if now.saturating_duration_since(began) < AWAITED_WINDOW => began,
+            _ => since,
+        };
+        self.awaited = Some((began, spent));
     }
 
     /// `job` is not waiting any more: it started, or there is nothing left
@@ -195,22 +237,58 @@ mod tests {
         assert!(started.iter().all(|s| *s), "a daemon never got its turn");
     }
 
+    /// The drains of an `infigraph index` are the largest there are, so they
+    /// are held as well, for a time its client can afford.
     #[test]
-    fn work_a_client_waits_for_starts_with_every_slot_taken() {
+    fn work_a_client_waits_for_is_held_but_not_for_long() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = pool(tmp.path(), 1);
         let mut gate = JobGate::with(Some(pool.clone()));
-        let now = Instant::now();
+        let t0 = Instant::now();
         let busy = pool.try_claim().unwrap().unwrap();
-        assert!(matches!(
-            gate.admit(tmp.path(), Job::Drain, true, now),
-            Admission::Go(None)
-        ));
+        let mut ask = |awaited, at| gate.admit(tmp.path(), Job::Drain, awaited, t0 + at);
+        assert!(matches!(ask(true, Duration::ZERO), Admission::Wait));
+        assert!(matches!(ask(true, MAX_AWAITED_WAIT), Admission::Go(None)));
+
+        // A client that joins a drain already waiting does not add to it.
+        let later = Duration::from_secs(100);
+        assert!(matches!(ask(false, later), Admission::Wait));
+        let joined = later + MAX_AWAITED_WAIT;
+        assert!(matches!(ask(false, joined), Admission::Wait));
+        assert!(matches!(ask(true, joined), Admission::Go(None)));
+
         // With one free it counts like any other.
         drop(busy);
+        assert!(matches!(ask(true, joined), Admission::Go(Some(_))));
+    }
+
+    /// An index that removes fifty files is fifty drains, one after another:
+    /// they wait for one allowance between them, not for fifty.
+    #[test]
+    fn the_drains_of_one_client_share_one_allowance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = pool(tmp.path(), 1);
+        let _busy = pool.try_claim().unwrap().unwrap();
+        let mut gate = JobGate::with(Some(pool));
+        let t0 = Instant::now();
+        let mut second = 0;
+        for _ in 0..50 {
+            while let Admission::Wait = gate.admit(
+                tmp.path(),
+                Job::Drain,
+                true,
+                t0 + Duration::from_secs(second),
+            ) {
+                second += 1;
+            }
+        }
+        assert_eq!(second, MAX_AWAITED_WAIT.as_secs());
+
+        // A minute on, the next client's drain is held again.
+        let later = t0 + AWAITED_WINDOW + MAX_AWAITED_WAIT;
         assert!(matches!(
-            gate.admit(tmp.path(), Job::Drain, true, now),
-            Admission::Go(Some(_))
+            gate.admit(tmp.path(), Job::Drain, true, later),
+            Admission::Wait
         ));
     }
 
