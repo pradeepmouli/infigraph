@@ -1302,6 +1302,7 @@ where
     let root_identity = path_identity(root);
     let mut self_watch = crate::watchdog::SelfWatch::new("watch");
     let cache_idle = crate::idle_cache::idle_timeout();
+    let mut quiet_release = crate::heap::QuietRelease::default();
     let mut last_cache_check = std::time::Instant::now();
     let mut reindex_gate = reindex_gate::ReindexGate::machine();
     let mut restart_for: Option<String> = None;
@@ -1487,10 +1488,24 @@ where
         // lease book. Only a daemon can apply the last-client rule; the MCP
         // host maintains its own caches between tool calls.
         if serve_requests && last_cache_check.elapsed() >= Duration::from_secs(1) {
+            // A gap this long is work done on this thread: an embeddings update.
+            let held_up = last_cache_check.elapsed() >= Duration::from_secs(2);
             last_cache_check = std::time::Instant::now();
             let released = search::maintain_caches(&liveness, cache_idle);
             if released > 0 {
                 eprintln!("[cache] released {released} idle search/vector caches");
+            }
+            // A drain, a rebuild or an import that ran past this tick, or the
+            // caches just dropped, leave freed heap behind.
+            if !idle || held_up || released > 0 {
+                quiet_release.worked(liveness::now_secs());
+            }
+            if quiet_release.due(
+                liveness.last_activity(),
+                !idle || liveness.reads_in_flight(),
+                liveness::now_secs(),
+            ) {
+                crate::heap::release_freed();
             }
         }
         if idle {
@@ -1564,6 +1579,7 @@ where
                     // retry instead of being cleared alongside its batch).
                     let mut cleared: Vec<String> =
                         outcome.extractions.iter().map(|e| e.file.clone()).collect();
+                    cleared.extend(outcome.unchanged.iter().cloned());
                     cleared.extend(removed_in_drain);
                     if !cleared.is_empty() {
                         if let Err(e) = crate::dirty::clear_dirty(&infigraph_dir, &cleared) {
@@ -4337,6 +4353,8 @@ where
         }
         WriteRequest::UpsertFilesBulk {
             extractions_path,
+            only_changed,
+            resolve_too,
             // `existing_hashes_empty` is a snapshot the client captured when
             // it built this request; `execute_drain` recomputes the same
             // flag at actual drain time, from the backend's live file-hash
@@ -4351,10 +4369,18 @@ where
                     let rel_paths: Vec<String> =
                         extractions.iter().map(|e| e.file.clone()).collect();
                     for extraction in extractions {
-                        q.add_structured(extraction);
+                        if only_changed {
+                            q.add_structured_if_changed(extraction);
+                        } else {
+                            q.add_structured(extraction);
+                        }
                     }
                     q.add_waiter(Waiter {
-                        kind: WaiterKind::UpsertFilesBulk,
+                        kind: if resolve_too {
+                            WaiterKind::UpsertAndResolve
+                        } else {
+                            WaiterKind::UpsertFilesBulk
+                        },
                         use_learned: false,
                         reply,
                         paths: Some(rel_paths),

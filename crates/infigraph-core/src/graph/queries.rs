@@ -518,8 +518,16 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let rows = self.raw_query("MATCH (s:Symbol) RETURN s.name, s.id, s.file, s.kind")?;
         Ok(rows
             .into_iter()
-            .filter(|r| r.len() >= 4)
-            .map(|r| (r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone()))
+            .filter_map(|r| {
+                // Moved, not cloned: this is every symbol of the graph.
+                let mut columns = r.into_iter();
+                Some((
+                    columns.next()?,
+                    columns.next()?,
+                    columns.next()?,
+                    columns.next()?,
+                ))
+            })
             .collect())
     }
 

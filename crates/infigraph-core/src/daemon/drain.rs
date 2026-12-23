@@ -13,8 +13,15 @@ use std::path::{Path, PathBuf};
 /// already use.
 #[allow(dead_code)]
 pub(crate) struct DrainOutcome {
+    /// The files this drain wrote, reduced to what resolution reads (see
+    /// [`FileExtraction::reduce_to_resolution_inputs`]).
     pub extractions: Vec<FileExtraction>,
+    /// Files queued only in case they had changed, whose content the graph
+    /// already held: neither written nor resolved.
+    pub unchanged: Vec<String>,
     pub resolve_stats: ResolveStats,
+    /// Whether resolution failed after the write (logged and recorded).
+    pub resolve_failed: bool,
     /// Every path this drain removed, for `RemoveFiles` waiters' counts.
     pub removals: Vec<String>,
 }
@@ -258,7 +265,6 @@ fn run_drain(
 
     let mut extractions = freshly_extracted;
     extractions.extend(pre_parsed);
-    let extractions_count = extractions.len();
 
     let mut removals: Vec<String> = drained.removals.into_iter().collect();
     removals.extend(whole_project_stale);
@@ -282,9 +288,39 @@ fn run_drain(
 
     clock.lap("removals");
 
+    // Read after the removals: one that took a directory took the rows of a
+    // file queued below it.
+    let mut unchanged: Vec<String> = Vec::new();
     if !extractions.is_empty() {
-        let existing_hashes_empty = backend.get_file_hashes().unwrap_or_default().is_empty();
-        backend.upsert_files_bulk(&extractions, existing_hashes_empty)?;
+        let held = backend.get_file_hashes().unwrap_or_default();
+        // The same edit reaches the graph from two sides (the watcher, and an
+        // `infigraph index` that scanned before the watcher's drain landed),
+        // and a generator rewrites files with the text they had. Writing such
+        // a file again deletes and re-creates every row and edge it has.
+        extractions.retain(|e| {
+            let skip =
+                drained.if_changed.contains(&e.file) && held.get(&e.file) == Some(&e.content_hash);
+            if skip {
+                unchanged.push(e.file.clone());
+            }
+            !skip
+        });
+        if !unchanged.is_empty() {
+            eprintln!(
+                "[watch] {} skipped {} file(s) whose content the graph already holds",
+                crate::watch::log_stamp(),
+                unchanged.len()
+            );
+        }
+        if !extractions.is_empty() {
+            backend.upsert_files_bulk(&extractions, held.is_empty())?;
+        }
+    }
+    let extractions_count = extractions.len();
+    // As the full rebuild does (#150): the graph has everything now, and
+    // resolution reads a small part of it.
+    for extraction in extractions.iter_mut().chain(&mut resolve_only) {
+        extraction.reduce_to_resolution_inputs();
     }
 
     clock.lap("upsert");
@@ -301,11 +337,13 @@ fn run_drain(
     // truncating off the `resolve_only` tail, since nothing else needs
     // those elements once `resolve_calls` has run.
     extractions.extend(resolve_only);
+    let mut resolve_failed = false;
     let resolve_stats = backend
         .resolve_calls(&extractions, learned.as_ref())
         .unwrap_or_else(|e| {
             eprintln!("warning: call resolution failed: {e}");
             crate::last_run::note("call resolution failed", 1, &format!("{e:#}"));
+            resolve_failed = true;
             ResolveStats {
                 total_calls: 0,
                 resolved: 0,
@@ -329,7 +367,9 @@ fn run_drain(
 
     Ok(DrainOutcome {
         extractions,
+        unchanged,
         resolve_stats,
+        resolve_failed,
         removals,
     })
 }
@@ -343,7 +383,7 @@ fn reply_for(waiter: &crate::daemon::queue::Waiter, outcome: &DrainOutcome) -> W
     // whole-batch scoped (whole-project `Index`), for which the
     // batch-wide count below is the correct answer.
     match waiter.kind {
-        WaiterKind::Index | WaiterKind::UpsertFilesBulk => {
+        WaiterKind::Index | WaiterKind::UpsertFilesBulk | WaiterKind::UpsertAndResolve => {
             let count = match &waiter.paths {
                 Some(paths) => outcome
                     .extractions
@@ -352,6 +392,13 @@ fn reply_for(waiter: &crate::daemon::queue::Waiter, outcome: &DrainOutcome) -> W
                     .count(),
                 None => outcome.extractions.len(),
             };
+            if waiter.kind == WaiterKind::UpsertAndResolve {
+                return WriteResult::Upserted {
+                    total_files: waiter.paths.as_ref().map_or(count, Vec::len),
+                    indexed_files: count,
+                    resolve: (!outcome.resolve_failed).then(|| outcome.resolve_stats.clone()),
+                };
+            }
             WriteResult::Ok {
                 total_files: count,
                 indexed_files: count,
@@ -485,6 +532,8 @@ mod tests {
     fn no_outcome() -> DrainOutcome {
         DrainOutcome {
             extractions: Vec::new(),
+            unchanged: Vec::new(),
+            resolve_failed: false,
             resolve_stats: ResolveStats {
                 total_calls: 0,
                 resolved: 0,
@@ -663,6 +712,166 @@ mod tests {
             "a redundant upsert would not change the hash count here, but IS a real wasted write -- \
              this assertion documents the guarantee this test exists to protect"
         );
+    }
+
+    /// `(source, target)` of every CALLS edge, sorted.
+    fn calls(prism: &CodeIndex) -> Vec<Vec<String>> {
+        let mut rows = prism
+            .backend()
+            .unwrap()
+            .raw_query("MATCH (a:Symbol)-[:CALLS]->(b:Symbol) RETURN a.id, b.id")
+            .unwrap();
+        rows.sort();
+        rows
+    }
+
+    fn generation(prism: &CodeIndex) -> i64 {
+        prism.backend().unwrap().current_ast_generation().unwrap()
+    }
+
+    /// `main.py` calling `helper` in `lib.py`, indexed.
+    fn two_file_project(root: &std::path::Path) -> CodeIndex {
+        fs::write(root.join("lib.py"), "def helper():\n    pass\n").unwrap();
+        fs::write(root.join("main.py"), "def run():\n    helper()\n").unwrap();
+        let prism = open_project(root);
+        prism.index().unwrap();
+        assert_eq!(
+            calls(&prism),
+            [["main.py::run".to_string(), "lib.py::helper".to_string()]]
+        );
+        prism
+    }
+
+    /// Queues what a client's `UpsertFilesBulk` with `resolve_too` does.
+    fn drain_sent(
+        prism: &CodeIndex,
+        files: &[&str],
+        only_changed: bool,
+    ) -> (DrainOutcome, WriteResult) {
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        let mut queue = IndexWorkQueue::new();
+        for extraction in prism.extract_paths(&files) {
+            if only_changed {
+                queue.add_structured_if_changed(extraction);
+            } else {
+                queue.add_structured(extraction);
+            }
+        }
+        let (reply, reply_rx) = WriteReply::channel();
+        queue.add_waiter(Waiter {
+            kind: WaiterKind::UpsertAndResolve,
+            use_learned: false,
+            reply,
+            paths: Some(files),
+        });
+        let outcome = execute_drain(prism, queue.drain()).unwrap();
+        (outcome, reply_rx.recv().unwrap())
+    }
+
+    /// `infigraph index` scans while the watcher's own drain of the same edit
+    /// is running, then sends what it parsed: on a 547,200-symbol graph those
+    /// 600 files were deleted, written and resolved a second time (40 s).
+    #[test]
+    fn a_sent_file_the_graph_has_caught_up_with_is_not_written_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prism = two_file_project(tmp.path());
+        let before = generation(&prism);
+
+        let (outcome, reply) = drain_sent(&prism, &["main.py", "lib.py"], true);
+
+        assert!(outcome.extractions.is_empty());
+        let mut unchanged = outcome.unchanged;
+        unchanged.sort();
+        assert_eq!(unchanged, ["lib.py", "main.py"]);
+        assert_eq!(generation(&prism), before, "the graph must be untouched");
+        assert_eq!(
+            reply,
+            WriteResult::Upserted {
+                total_files: 2,
+                indexed_files: 0,
+                resolve: Some(ResolveStats::default()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_sent_file_that_did_change_is_written_and_its_calls_resolved_in_one_reply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prism = two_file_project(tmp.path());
+        fs::write(
+            tmp.path().join("main.py"),
+            "def go():\n    helper()\n\ndef lost():\n    nowhere()\n",
+        )
+        .unwrap();
+
+        let (outcome, reply) = drain_sent(&prism, &["main.py", "lib.py"], true);
+
+        assert_eq!(outcome.extractions.len(), 1);
+        assert_eq!(outcome.unchanged, ["lib.py"]);
+        assert_eq!(
+            calls(&prism),
+            [["main.py::go".to_string(), "lib.py::helper".to_string()]]
+        );
+        let WriteResult::Upserted {
+            total_files: 2,
+            indexed_files: 1,
+            resolve: Some(stats),
+        } = reply
+        else {
+            panic!("unexpected reply {reply:?}");
+        };
+        assert_eq!((stats.resolved, stats.unresolved), (1, 1), "{stats:?}");
+
+        // What the client used to ask for next finds nothing to add.
+        let backend = prism.backend().unwrap();
+        let again = prism.extract_paths(&["main.py".to_string()]);
+        assert_eq!(backend.resolve_calls(&again, None).unwrap(), stats);
+        assert_eq!(calls(&prism).len(), 1);
+    }
+
+    /// `index_files` names unchanged dependents to have them redone.
+    #[test]
+    fn a_sent_file_is_rewritten_unchanged_when_the_client_insists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prism = two_file_project(tmp.path());
+        let (outcome, _) = drain_sent(&prism, &["main.py"], false);
+        assert_eq!(outcome.extractions.len(), 1);
+        assert!(outcome.unchanged.is_empty());
+        assert_eq!(calls(&prism).len(), 1);
+    }
+
+    /// A watch event for a file a generator rewrote with the text it had.
+    #[test]
+    fn a_touched_file_is_read_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prism = two_file_project(tmp.path());
+        let before = generation(&prism);
+        let mut queue = IndexWorkQueue::new();
+        queue.add_raw_if_changed("lib.py".to_string());
+        let outcome = execute_drain(&prism, queue.drain()).unwrap();
+        assert!(outcome.extractions.is_empty());
+        // Named, so the coordinator clears its dirty mark.
+        assert_eq!(outcome.unchanged, ["lib.py"]);
+        assert_eq!(generation(&prism), before);
+    }
+
+    /// A checkout can replace a directory: its removal takes the rows of the
+    /// files below it, so one that is back with the same content is missing.
+    #[test]
+    fn a_file_whose_rows_the_same_drain_removed_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(root.join("pkg/a.py"), "def a():\n    pass\n").unwrap();
+        let prism = open_project(root);
+        prism.index().unwrap();
+        let mut queue = IndexWorkQueue::new();
+        queue.add_watch_removal("pkg".to_string());
+        queue.add_raw_if_changed("pkg/a.py".to_string());
+        let outcome = execute_drain(&prism, queue.drain()).unwrap();
+        assert_eq!(outcome.extractions.len(), 1);
+        let held = prism.backend().unwrap().get_file_hashes().unwrap();
+        assert!(held.contains_key("pkg/a.py"), "{held:?}");
     }
 
     /// Index `old.py`, replace it with `new.py` -- the "the codebase moved on"

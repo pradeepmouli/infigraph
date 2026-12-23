@@ -585,6 +585,8 @@ fn serve_write_handles_the_extraction_carrying_writes() {
     let request = WriteRequest::UpsertFilesBulk {
         extractions_path: extractions_path.clone(),
         existing_hashes_empty: false,
+        only_changed: false,
+        resolve_too: false,
     };
     assert!(matches!(
         serve_write(&infigraph, &request),

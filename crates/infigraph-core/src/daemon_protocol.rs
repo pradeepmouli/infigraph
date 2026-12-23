@@ -95,9 +95,22 @@ pub enum WriteRequest {
     /// silent mismatch between the two halves would corrupt the graph.
     /// (`FileExtraction` also has no `PartialEq`, which this enum derives, so
     /// it could not ride inline here regardless.)
+    ///
+    /// The drain that writes them also resolves their calls. `resolve_too`
+    /// asks for those stats in the reply (`WriteResult::Upserted`), so the
+    /// client need not send the same files again as a `ResolveCalls`; a
+    /// daemon that predates the field answers `Ok` and the client falls back
+    /// to that. `only_changed` says the client sent these files because their
+    /// content differed from the graph's when it looked: one the graph has
+    /// caught up with meanwhile (the watcher saw the same edit) is left alone.
+    /// Both default to false, which is what an older client means.
     UpsertFilesBulk {
         extractions_path: PathBuf,
         existing_hashes_empty: bool,
+        #[serde(default)]
+        only_changed: bool,
+        #[serde(default)]
+        resolve_too: bool,
     },
     /// Remove files from the graph. `Vec` rather than a single path so
     /// pruning a batch of stale files is expressible as one round-trip;
@@ -243,6 +256,14 @@ pub enum WriteResult {
     /// Real resolve stats -- `Ok`'s two usize fields can't represent
     /// ResolveStats's five counters without losing data.
     ResolveOk(crate::resolve::ResolveStats),
+    /// `UpsertFilesBulk`'s outcome when the client set `resolve_too`: never
+    /// sent to one that did not. `resolve` is `None` when resolution failed
+    /// after the write, so the client can ask for it again.
+    Upserted {
+        total_files: usize,
+        indexed_files: usize,
+        resolve: Option<crate::resolve::ResolveStats>,
+    },
     /// Real full-reindex stats -- `Ok`'s two usize fields can't represent
     /// the rebuild's detected-languages set (needed by the CLI to trigger
     /// SCIP enrichment for the right languages) without losing it.
@@ -269,6 +290,15 @@ pub enum WriteResult {
 /// observe a partially-written request or result file. Same pattern as
 /// R3.3.1's sidecar-atomicity convention (`DESIGN-hardening.md`).
 pub fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    write_atomic_with(path, |file| Ok(file.write_all(contents.as_bytes())?))
+}
+
+/// [`write_atomic`] for contents produced as they are written, so a large
+/// payload never exists as one string.
+fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("path has no parent directory: {}", path.display()))?;
@@ -284,14 +314,13 @@ pub fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
         std::process::id(),
         TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let mut file = std::fs::File::create(&tmp_path)?;
-    if let Err(e) = file.write_all(contents.as_bytes()) {
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp_path)?);
+    let written = write(&mut file)
+        .and_then(|()| Ok(file.flush()?))
+        .and_then(|()| Ok(file.get_ref().sync_all()?));
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-    if let Err(e) = file.sync_all() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
+        return Err(e);
     }
     drop(file);
     std::fs::rename(&tmp_path, path)?;
@@ -473,6 +502,21 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WriteRequest>(&json).unwrap(),
             request
+        );
+    }
+
+    /// Client and daemon can be of different builds after an install.
+    #[test]
+    fn a_bulk_write_from_an_older_client_asks_for_neither_new_behaviour() {
+        let old = r#"{"UpsertFilesBulk":{"extractions_path":"/x","existing_hashes_empty":false}}"#;
+        assert_eq!(
+            serde_json::from_str::<WriteRequest>(old).unwrap(),
+            WriteRequest::UpsertFilesBulk {
+                extractions_path: "/x".into(),
+                existing_hashes_empty: false,
+                only_changed: false,
+                resolve_too: false,
+            }
         );
     }
 
@@ -746,9 +790,12 @@ pub fn serve_write(infigraph: &CodeIndex, request: &WriteRequest) -> WriteResult
                 message: "graph not initialized".to_string(),
             },
         },
+        // The coordinator routes this through the drain, which honours the
+        // other two fields; here they may be ignored (`Ok` is a valid answer).
         WriteRequest::UpsertFilesBulk {
             extractions_path,
             existing_hashes_empty,
+            ..
         } => match read_extractions_json(extractions_path).and_then(|extractions| {
             infigraph
                 .backend()
@@ -880,12 +927,13 @@ pub fn write_ingest_data(path: &Path, data: &[serde_json::Value]) -> anyhow::Res
 /// `WriteRequest::UpsertFilesBulk`'s doc comment for why this payload takes
 /// the JSON-sibling route the Arrow write paths deliberately don't.
 pub fn write_extractions_json(path: &Path, extractions: &[FileExtraction]) -> anyhow::Result<()> {
-    write_atomic(path, &serde_json::to_string(extractions)?)
+    write_atomic_with(path, |file| Ok(serde_json::to_writer(file, extractions)?))
 }
 
 /// Reads extractions back from a file written by `write_extractions_json`.
 pub fn read_extractions_json(path: &Path) -> anyhow::Result<Vec<FileExtraction>> {
-    Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+    let file = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    Ok(serde_json::from_reader(file)?)
 }
 
 fn calls_service_edges_schema() -> Arc<Schema> {

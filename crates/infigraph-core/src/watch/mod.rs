@@ -395,7 +395,7 @@ pub(crate) fn flush_batch_into_queue(
             .strip_prefix(root)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
-        q.add_raw(rel);
+        q.add_raw_if_changed(rel);
     }
 }
 /// Returns the relative paths of files that have cross-file CALLS edges to/from the given file.
