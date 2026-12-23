@@ -190,14 +190,16 @@ fn the_daemon_runs_only_the_indexers_whose_files_changed() {
     );
     assert_eq!(counts(), (1, 1), "log:\n{}", said());
 
-    // The same bytes, written again and again: looked at, and nothing runs.
+    // The same bytes, written again: looked at, and nothing runs. Quiet follows
+    // each write, because the daemon does not look while writes keep coming:
+    // one a second left a slow machine no idle moment to look in.
     let nothing = "no indexer's files changed";
-    let mut writes = 0;
-    while !said().contains(nothing) && writes < 30 {
+    for _ in 0..6 {
         std::fs::write(root.join("hello.py"), PY).unwrap();
         std::fs::write(root.join("serve.go"), GO).unwrap();
-        std::thread::sleep(Duration::from_secs(1));
-        writes += 1;
+        if eventually(Duration::from_secs(15), || said().contains(nothing)) {
+            break;
+        }
     }
     assert!(said().contains(nothing), "never looked; log:\n{}", said());
     assert_eq!(counts(), (1, 1), "log:\n{}", said());
