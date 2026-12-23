@@ -479,6 +479,14 @@ pub async fn run_producer(
 /// them all.
 const TRUE_UP_DEBOUNCE: Duration = Duration::from_secs(30);
 
+/// The longest the window between dropped-event true-ups stretches to. A tree
+/// under a build storm reports drops without end, and a scan that finds
+/// nothing every 30 s kept one core busy for an hour (sittir's
+/// `wt-arena-crossing`, 2026-12-23: a true-up a minute, each finding 0
+/// changed files). The window doubles with each true-up the last
+/// [`RATE_WINDOW`] held and falls back once the drops stop.
+const TRUE_UP_MAX_DEBOUNCE: Duration = Duration::from_secs(300);
+
 /// Whole-project passes this process's producers have queued, for any
 /// reason: a test measures that a storm of events does not turn into a storm
 /// of scans (the log line says why each was queued).
@@ -522,6 +530,10 @@ struct DroppedEvents {
     /// When each true-up this answered was queued, newest last, for the
     /// rate in the log line.
     answered: std::collections::VecDeque<std::time::Instant>,
+    /// How many times the window has doubled: one more for each dropped-event
+    /// true-up that followed the previous within [`RATE_WINDOW`], zero again
+    /// once the drops have been quiet that long.
+    level: u32,
 }
 
 /// How far back the logged rate of dropped-event true-ups looks.
@@ -537,6 +549,11 @@ impl DroppedEvents {
     /// answers and how many such true-ups the last [`RATE_WINDOW`] held,
     /// this one included -- the number to read off a busy tree.
     fn report(&mut self, now: std::time::Instant) -> String {
+        let continues = self
+            .answered
+            .back()
+            .is_some_and(|at| now.duration_since(*at) <= RATE_WINDOW);
+        self.level = if continues { self.level + 1 } else { 0 };
         self.answered.push_back(now);
         while self
             .answered
@@ -561,11 +578,21 @@ impl DroppedEvents {
         self.last_true_up = Some(now);
     }
 
+    /// The window a report waits out before it is answered: the base
+    /// [`TRUE_UP_DEBOUNCE`] doubled `level` times, up to
+    /// [`TRUE_UP_MAX_DEBOUNCE`]. Reports are always answered; they wait
+    /// longer while the drops keep coming.
+    fn window(&self) -> Duration {
+        TRUE_UP_DEBOUNCE
+            .saturating_mul(1u32 << self.level.min(16))
+            .min(TRUE_UP_MAX_DEBOUNCE)
+    }
+
     fn due(&self, now: std::time::Instant) -> bool {
         self.pending
             && self
                 .last_true_up
-                .is_none_or(|at| now.duration_since(at) >= TRUE_UP_DEBOUNCE)
+                .is_none_or(|at| now.duration_since(at) >= self.window())
     }
 }
 
@@ -901,6 +928,37 @@ mod tests {
     }
     /// 20 directories of 50 subdirectories each, with a source file in every
     /// one: about the directory count of a large TypeScript monorepo.
+    #[test]
+    fn a_tree_that_keeps_dropping_events_is_scanned_less_often_and_recovers() {
+        let t0 = std::time::Instant::now();
+        let mut gate = DroppedEvents::default();
+        let mut now = t0;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            gate.note();
+            let mut waited = Duration::ZERO;
+            while !gate.due(now) {
+                now += Duration::from_secs(5);
+                waited += Duration::from_secs(5);
+            }
+            gate.report(now);
+            gate.queued(now);
+            waits.push(waited.as_secs());
+        }
+        // First answered at once, then the window doubles up to the cap.
+        assert_eq!(waits, [0, 30, 60, 120, 240, 300, 300, 300], "{waits:?}");
+
+        // Quiet for longer than the rate window: back to the base window.
+        let later = now + RATE_WINDOW + Duration::from_secs(1);
+        gate.note();
+        assert!(gate.due(later));
+        gate.report(later);
+        gate.queued(later);
+        gate.note();
+        assert!(!gate.due(later + TRUE_UP_DEBOUNCE - Duration::from_secs(1)));
+        assert!(gate.due(later + TRUE_UP_DEBOUNCE));
+    }
+
     #[test]
     fn the_log_line_for_a_dropped_event_true_up_carries_its_rate() {
         let t0 = std::time::Instant::now();
