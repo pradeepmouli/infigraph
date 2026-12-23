@@ -539,3 +539,149 @@ fn a_disabled_language_is_not_enriched_by_the_staleness_trigger() {
 
     assert_eq!(seen, 0, "a disabled language was handed to the indexers");
 }
+
+/// One Rust and one TypeScript file, on disk and in the graph with their real
+/// hashes, a ledger that vouches for the indexers of `recorded`, and an AST
+/// generation three past the last enrichment -- due by every count of
+/// generations.
+fn two_language_project(recorded: &[&str]) -> tempfile::TempDir {
+    let project_dir = tempfile::tempdir().unwrap();
+    let infigraph_dir = project_dir.path().join(".infigraph");
+    std::fs::create_dir_all(&infigraph_dir).unwrap();
+    let graph_path = infigraph_dir.join(infigraph_core::graph::names::STEM);
+    let files = [
+        ("src/lib.rs", "rust", "pub fn f() {}\n"),
+        ("web/app.ts", "typescript", "export function g() {}\n"),
+    ];
+    let extractions: Vec<FileExtraction> = files
+        .iter()
+        .map(|(file, language, source)| {
+            let path = project_dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, source).unwrap();
+            FileExtraction {
+                file: file.to_string(),
+                language: language.to_string(),
+                content_hash: format!("{:x}", sha2::Sha256::digest(source)),
+                symbols: vec![],
+                relations: vec![],
+                statements: vec![],
+            }
+        })
+        .collect();
+    let digests = {
+        let backend = KuzuBackend::open(&graph_path).unwrap();
+        backend.upsert_files_bulk(&extractions, true).unwrap();
+        infigraph_core::scip::freshness::input_digests(&backend.scip_inputs().unwrap())
+    };
+    for label in recorded {
+        infigraph_core::scip::record_scip_import_with_digest(
+            &infigraph_dir,
+            label,
+            42,
+            1,
+            digests.get(*label).map(String::as_str),
+        );
+    }
+    let store = GraphStore::open(&graph_path).unwrap();
+    let lock = store.write_lock().unwrap();
+    let conn = store.connection().unwrap();
+    store
+        .stamp_scip_generation_conn(&conn, &lock, None)
+        .unwrap();
+    for _ in 0..3 {
+        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+    }
+    drop(conn);
+    drop(lock);
+    project_dir
+}
+
+/// The jobs a coordinator starts on `root` in `for_secs`, with a check every
+/// second and a threshold of 2. `during` runs once the coordinator is up.
+fn jobs_started(
+    root: &std::path::Path,
+    for_secs: u64,
+    during: impl FnOnce(&std::path::Path),
+) -> Vec<infigraph_core::daemon::ScipEnrichJob> {
+    std::env::set_var("INFIGRAPH_SCIP_INDEX_STALENESS_THRESHOLD", "2");
+    std::env::set_var("INFIGRAPH_SCIP_INDEX_STALENESS_CHECK_SECS", "1");
+    std::env::set_var("INFIGRAPH_SCIP_START_GRACE_SECS", "0");
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let (stop_tx, handle) = start_coordinator(root, &calls);
+    during(root);
+    std::thread::sleep(Duration::from_secs(for_secs));
+    stop_tx.send(()).unwrap();
+    handle.join().unwrap().expect("clean shutdown");
+    std::env::remove_var("INFIGRAPH_SCIP_INDEX_STALENESS_THRESHOLD");
+    std::env::remove_var("INFIGRAPH_SCIP_INDEX_STALENESS_CHECK_SECS");
+    std::env::remove_var("INFIGRAPH_SCIP_START_GRACE_SECS");
+    let jobs = calls.lock().unwrap().clone();
+    jobs
+}
+
+const BOTH: [&str; 2] = ["rust-analyzer", "scip-tsrs"];
+
+fn languages(jobs: &[infigraph_core::daemon::ScipEnrichJob]) -> Vec<Vec<String>> {
+    jobs.iter().map(|j| j.languages.clone()).collect()
+}
+
+/// However many generations behind, a graph whose files are what each indexer
+/// last saw starts nothing -- also while those files are written again with the
+/// bytes they had. (The tests below are the control: the same project with one
+/// file changed starts one indexer.)
+#[test]
+fn no_indexer_runs_when_no_indexers_files_changed() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let project_dir = two_language_project(&BOTH);
+    let jobs = jobs_started(project_dir.path(), 8, |root| {
+        for _ in 0..4 {
+            for file in ["src/lib.rs", "web/app.ts"] {
+                let same = std::fs::read(root.join(file)).unwrap();
+                std::fs::write(root.join(file), same).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    assert!(jobs.is_empty(), "{jobs:?}");
+}
+
+#[test]
+fn a_changed_rust_file_runs_the_rust_indexer_alone() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let project_dir = two_language_project(&BOTH);
+    std::fs::write(
+        project_dir.path().join("src/lib.rs"),
+        "pub fn f() {}\npub fn new() {}\n",
+    )
+    .unwrap();
+    let jobs = jobs_started(project_dir.path(), 10, |_| {});
+    assert_eq!(languages(&jobs), [["rust"]], "{jobs:?}");
+}
+
+#[test]
+fn a_changed_typescript_file_runs_the_typescript_indexer_alone() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let project_dir = two_language_project(&BOTH);
+    std::fs::write(
+        project_dir.path().join("web/app.ts"),
+        "export function g() {}\nexport function h() {}\n",
+    )
+    .unwrap();
+    let jobs = jobs_started(project_dir.path(), 10, |_| {});
+    assert_eq!(languages(&jobs), [["typescript"]], "{jobs:?}");
+}
+
+/// An indexer that never ran, or failed, left no record: it is retried at the
+/// threshold, and the one that has a record stays out of it.
+#[test]
+fn an_indexer_with_no_record_is_still_retried_alone() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let project_dir = two_language_project(&["scip-tsrs"]);
+    let jobs = jobs_started(project_dir.path(), 10, |_| {});
+    assert_eq!(languages(&jobs), [["rust"]], "{jobs:?}");
+    assert!(
+        jobs[0].input_digests.contains_key("rust-analyzer"),
+        "the job carries what the indexer is about to read: {jobs:?}"
+    );
+}

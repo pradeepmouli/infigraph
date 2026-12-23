@@ -63,6 +63,11 @@ const ALLOWED: &[(&str, &str)] = &[
          run()",
     ),
     (
+        "crates/infigraph-cli/tests/scip_staleness_e2e.rs",
+        "asserts which indexers the daemon's staleness check runs: it counts the runs of two \
+         fake ones",
+    ),
+    (
         "crates/infigraph-cli/tests/upgrade_smoke.rs",
         "mixed: its previous-release commands (`old_command`) run an old binary, which is \
          what the test is about, and set enrichment off by hand; its new-binary runs go \

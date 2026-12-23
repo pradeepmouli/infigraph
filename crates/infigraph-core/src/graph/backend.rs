@@ -330,6 +330,13 @@ pub trait GraphBackend: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Every file as the SCIP indexers' inputs see it, for
+    /// `scip::freshness`. An error, not an empty list, where a backend keeps
+    /// no such record: "no files" would read as "nothing to enrich".
+    fn scip_inputs(&self) -> Result<Vec<crate::scip::freshness::ScipInput>> {
+        anyhow::bail!("this backend does not list its files as SCIP inputs")
+    }
+
     /// Create a Repo node and link all File nodes to it via BELONGS_TO.
     /// Sets `repo` property on File nodes for scoped queries.
     /// Default: no-op (only meaningful for Neo4j multi-repo graphs).
