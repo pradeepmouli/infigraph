@@ -8,7 +8,13 @@
 //! dozen other daemons (693% CPU on a loaded machine, 2026-10-18). A process
 //! that works in the background -- the daemon, the MCP server -- therefore
 //! takes a bounded share by default; a command a person waits on (`infigraph
-//! index`, `search`) keeps every core, as it always has.
+//! index`, `search`) keeps every core, as it always has. In between is a
+//! command an MCP server started because a client asked it to index: nobody
+//! chose to give it the whole machine, but the client is waiting and gives up
+//! after a fixed time, so it takes half ([`start_for_client`]).
+//!
+//! That bounds one process. How many background processes are busy at once is
+//! bounded by `crate::slots::SlotPool::background_jobs`.
 //!
 //! `[index] max_threads` (env `INFIGRAPH_INDEX_MAX_THREADS`, user layer only:
 //! a budget is a property of the machine) overrides the default for every
@@ -24,8 +30,31 @@ use crate::settings_file::ConfigScope;
 pub enum Role {
     /// A command a person waits on, or a test: every core, as before.
     Foreground,
+    /// A command an MCP server started for a client that is waiting for it:
+    /// half of the cores.
+    ForClient,
     /// The daemon and the MCP server: a bounded share of the machine.
     Background,
+}
+
+/// Set on a command started with [`start_for_client`].
+const FOR_CLIENT_ENV: &str = "INFIGRAPH_FOR_CLIENT";
+
+/// Marks `command`, an `infigraph` command, as started by a server for a
+/// client. A mark and not a thread count: what the command starts itself (a
+/// daemon, a detached `scip-enrich`) inherits its environment and must still
+/// take its own share.
+pub fn start_for_client(command: &mut std::process::Command) {
+    command.env(FOR_CLIENT_ENV, "1");
+}
+
+/// The role of a process running an ordinary command.
+pub fn command_role() -> Role {
+    if std::env::var_os(FOR_CLIENT_ENV).is_some() {
+        Role::ForClient
+    } else {
+        Role::Foreground
+    }
 }
 
 static ROLE: OnceLock<Role> = OnceLock::new();
@@ -34,6 +63,11 @@ static ROLE: OnceLock<Role> = OnceLock::new();
 /// anything opens a `Database` or touches rayon; a second call changes nothing.
 pub fn set_role(role: Role) {
     let _ = ROLE.set(role);
+}
+
+/// Whether this process works in the background, on nobody's request.
+pub fn is_background() -> bool {
+    role() == Role::Background
 }
 
 fn role() -> Role {
@@ -62,6 +96,7 @@ fn cores() -> usize {
 fn budget(role: Role, configured: u64, cores: usize) -> usize {
     match (configured, role) {
         (0, Role::Foreground) => 0,
+        (0, Role::ForClient) => (cores / 2).max(2),
         (0, Role::Background) => background_default(cores),
         (n, _) => n as usize,
     }
@@ -142,6 +177,10 @@ mod tests {
         // Background: the clamp.
         assert_eq!(budget(Role::Background, 0, 16), 4);
         assert_eq!(budget(Role::Background, 0, 4), 2);
+        // Started by a server for a client: half, and never less than two.
+        assert_eq!(budget(Role::ForClient, 0, 14), 7);
+        assert_eq!(budget(Role::ForClient, 0, 2), 2);
+        assert_eq!(budget(Role::ForClient, 3, 14), 3);
         // A configured count is exact for both.
         assert_eq!(budget(Role::Foreground, 6, 16), 6);
         assert_eq!(budget(Role::Background, 1, 16), 1);
