@@ -467,6 +467,7 @@ fn the_staleness_trigger_waits_out_the_start_grace() {
 /// coordinator that never got going.
 #[test]
 fn coordinator_does_not_trigger_scip_enrichment_when_scip_is_off() {
+    let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
     let project_dir = stale_project();
     infigraph_core::settings_file::set_project_setting(
         project_dir.path(),
