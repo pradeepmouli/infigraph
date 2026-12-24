@@ -1860,6 +1860,8 @@ fn indexer_command(
     // An indexer runs for minutes at several cores and nobody asked for it:
     // it yields to the person's editor and compiler.
     infigraph_core::child::run_at_background_priority(&mut command);
+    // And it keeps to this process's thread budget, which it cannot see.
+    crate::indexer_threads::limit(&mut command, cmd, infigraph_core::pools::max_threads());
     // rust-analyzer runs `cargo check` to read a workspace. In the person's
     // target directory, that holds cargo's build lock while it is starved, and
     // their next `cargo test` waits for it.

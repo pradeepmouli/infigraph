@@ -13,6 +13,7 @@ mod graph_commands;
 mod group_commands;
 mod hooks;
 mod index;
+mod indexer_threads;
 mod info_commands;
 mod install;
 mod pipeline_commands;
