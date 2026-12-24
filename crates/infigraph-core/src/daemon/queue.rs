@@ -23,6 +23,8 @@ pub(crate) enum PendingIndexItem {
 pub(crate) enum WaiterKind {
     Index,
     UpsertFilesBulk,
+    /// `UpsertFilesBulk` with `resolve_too`: answered with the stats as well.
+    UpsertAndResolve,
     RemoveFiles,
     ResolveCalls,
 }
@@ -53,6 +55,9 @@ pub(crate) struct Waiter {
 #[allow(dead_code)]
 pub(crate) struct DrainedQueue {
     pub items: HashMap<String, PendingIndexItem>,
+    /// The `items` to write only if their content differs from the graph's:
+    /// every ask for them came from a report that the file may have changed.
+    pub if_changed: HashSet<String>,
     pub removals: HashSet<String>,
     /// Paths removed via a real filesystem removal event, where the watcher
     /// can no longer tell (the path is already gone from disk) whether it
@@ -79,6 +84,8 @@ pub struct IndexWorkQueue {
     /// The coalescing rules every path queue shares; the items it keeps per
     /// path are this queue's own.
     paths: PendingPaths<PendingIndexItem>,
+    /// See [`DrainedQueue::if_changed`]. May name a path no longer queued.
+    if_changed: HashSet<String>,
     waiters: Vec<Waiter>,
 }
 
@@ -96,7 +103,31 @@ impl IndexWorkQueue {
     /// `DaemonKuzuBackend`'s read-staleness fix.
     #[allow(dead_code)]
     pub(crate) fn add_raw(&mut self, rel_path: String) {
+        self.if_changed.remove(&rel_path);
         self.paths.upsert(rel_path, PendingIndexItem::Raw);
+    }
+
+    /// [`add_raw`](Self::add_raw) for a file that something says may have
+    /// changed (a watch event): the drain reads it, and writes it only if its
+    /// content differs from what the graph holds. An ask already queued to
+    /// write it whatever it holds stays one.
+    pub(crate) fn add_raw_if_changed(&mut self, rel_path: String) {
+        self.note_if_changed(&rel_path);
+        self.paths.upsert(rel_path, PendingIndexItem::Raw);
+    }
+
+    /// [`add_structured`](Self::add_structured) for a file a client sent
+    /// because it had changed: see [`add_raw_if_changed`](Self::add_raw_if_changed).
+    pub(crate) fn add_structured_if_changed(&mut self, extraction: FileExtraction) {
+        let rel_path = extraction.file.clone();
+        self.note_if_changed(&rel_path);
+        self.put_structured(extraction);
+    }
+
+    fn note_if_changed(&mut self, rel_path: &str) {
+        if !self.paths.upserts().contains_key(rel_path) {
+            self.if_changed.insert(rel_path.to_string());
+        }
     }
 
     /// Adds a pre-parsed extraction that needs both upsert and resolve
@@ -106,6 +137,11 @@ impl IndexWorkQueue {
     /// entry, since `Structured` is the stronger requirement.
     #[allow(dead_code)]
     pub(crate) fn add_structured(&mut self, extraction: FileExtraction) {
+        self.if_changed.remove(&extraction.file);
+        self.put_structured(extraction);
+    }
+
+    fn put_structured(&mut self, extraction: FileExtraction) {
         let rel_path = extraction.file.clone();
         self.paths.cancel_removal(&rel_path);
         if matches!(
@@ -128,6 +164,8 @@ impl IndexWorkQueue {
     #[allow(dead_code)]
     pub(crate) fn add_resolve_only(&mut self, extraction: FileExtraction) {
         let rel_path = extraction.file.clone();
+        // Skipping the write would skip the resolution asked for here.
+        self.if_changed.remove(&rel_path);
         self.paths.cancel_removal(&rel_path);
         self.paths
             .upserts_mut()
@@ -177,6 +215,11 @@ impl IndexWorkQueue {
         self.paths.wants_whole()
     }
 
+    /// Whether a client is blocked on what is queued.
+    pub fn has_waiters(&self) -> bool {
+        !self.waiters.is_empty()
+    }
+
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.paths.is_empty() && self.waiters.is_empty()
@@ -198,6 +241,7 @@ impl IndexWorkQueue {
             whole,
         } = self.paths.take_in_place();
         DrainedQueue {
+            if_changed: std::mem::take(&mut self.if_changed),
             items: upserts,
             removals,
             removal_prefixes,
@@ -242,6 +286,26 @@ mod tests {
             Some(&PendingIndexItem::Raw),
             "Raw must survive a later add_structured for the same path"
         );
+    }
+
+    #[test]
+    fn an_ask_to_write_a_file_whatever_it_holds_survives_one_that_does_not_insist() {
+        let mut q = IndexWorkQueue::new();
+        q.add_raw_if_changed("event.py".to_string());
+        q.add_structured_if_changed(extraction("sent.py"));
+        // Forced, in either order and in either form.
+        q.add_raw("first.py".to_string());
+        q.add_raw_if_changed("first.py".to_string());
+        q.add_raw_if_changed("last.py".to_string());
+        q.add_structured(extraction("last.py"));
+        // A client that asked for resolution gets it.
+        q.add_raw_if_changed("resolve.py".to_string());
+        q.add_resolve_only(extraction("resolve.py"));
+        let drained = q.drain();
+        assert_eq!(drained.items.len(), 5);
+        let expected: HashSet<String> = ["event.py", "sent.py"].map(String::from).into();
+        assert_eq!(drained.if_changed, expected);
+        assert!(q.drain().if_changed.is_empty(), "a drain takes them along");
     }
 
     #[test]

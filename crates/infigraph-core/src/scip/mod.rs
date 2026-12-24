@@ -18,6 +18,7 @@ use crate::graph::store_util::{
 use crate::graph::GraphStore;
 use crate::model::{Span, SymbolKind};
 
+pub mod freshness;
 mod metadata;
 mod snapshot;
 pub use snapshot::{changed_since, remove_scratch, snapshot_path, write_snapshot};
@@ -269,7 +270,14 @@ pub fn scip_import_is_redundant(
 }
 
 /// The whole per-result decision in one place: skip only a hash we actually
-/// computed *and* found redundant.
+/// computed *and* found redundant, for an indexer whose inputs in the graph are
+/// the ones the recorded import left there.
+///
+/// `input_digest` is the indexer's digest when its run was decided
+/// (`freshness::input_digests`). Without that half, an edit that leaves the
+/// output byte for byte the same (a comment, a file put back) skipped the
+/// import although writing the file had dropped its enrichment from the graph,
+/// and nothing brought it back until the output changed.
 ///
 /// This exists so the rule that matters most -- an unreadable `.scip` must
 /// cost an import, never a silent skip -- is a tested function rather than an
@@ -280,9 +288,18 @@ pub fn scip_import_should_skip(
     label: &str,
     hash: Option<u64>,
     current_scip_generation: i64,
+    input_digest: Option<&str>,
 ) -> bool {
+    let recorded = || {
+        ledger_entries(infigraph_dir)?
+            .into_iter()
+            .find(|entry| entry.label == label)?
+            .input_digest
+    };
     hash.is_some_and(|hash| {
         scip_import_is_redundant(infigraph_dir, label, hash, current_scip_generation)
+            && input_digest.is_some()
+            && recorded().as_deref() == input_digest
     })
 }
 
@@ -293,6 +310,10 @@ pub struct LedgerEntry {
     /// The `SCIP_IMPORT_REVISION` the entry was written under; `None` for an
     /// entry that predates revisions.
     pub revision: Option<u64>,
+    /// The digest of the indexer's input files as that import left them in the
+    /// graph (`freshness`); `None` when the import could not vouch for them,
+    /// and for an entry that predates digests.
+    pub input_digest: Option<String>,
 }
 
 /// The ledger's entries. `None` when the ledger is missing, unreadable or not
@@ -310,6 +331,10 @@ pub fn ledger_entries(infigraph_dir: &Path) -> Option<Vec<LedgerEntry>> {
                 revision: entry
                     .get("importer_revision")
                     .and_then(serde_json::Value::as_u64),
+                input_digest: entry
+                    .get("input_digest")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
             })
             .collect(),
     )
@@ -321,11 +346,28 @@ pub fn ledger_entries(infigraph_dir: &Path) -> Option<Vec<LedgerEntry>> {
 /// Call this only after the import actually succeeded: a hash recorded for a
 /// failed import would suppress the retry, which is the one way this
 /// optimisation could lose data rather than just time.
+///
+/// This form records no input digest, so the staleness trigger runs `label`
+/// again at its next threshold; [`record_scip_import_with_digest`] is the one
+/// an enrichment uses.
 pub fn record_scip_import(
     infigraph_dir: &Path,
     label: &str,
     hash: u64,
     stamped_scip_generation: i64,
+) {
+    record_scip_import_with_digest(infigraph_dir, label, hash, stamped_scip_generation, None);
+}
+
+/// [`record_scip_import`], with the digest of the inputs the import enriched
+/// (`ImportStats::input_digest`): while the graph still matches it, the
+/// staleness trigger leaves this indexer alone (`freshness::behind`).
+pub fn record_scip_import_with_digest(
+    infigraph_dir: &Path,
+    label: &str,
+    hash: u64,
+    stamped_scip_generation: i64,
+    input_digest: Option<&str>,
 ) {
     let path = scip_ledger_path(infigraph_dir);
     let mut ledger = std::fs::read_to_string(&path)
@@ -337,14 +379,15 @@ pub fn record_scip_import(
     // missing key on a `Value` inserts null as a side effect, which has
     // corrupted a real settings file in this repo before.
     if let Some(map) = ledger.as_object_mut() {
-        map.insert(
-            label.to_string(),
-            serde_json::json!({
-                "hash": hash,
-                "scip_generation": stamped_scip_generation,
-                "importer_revision": SCIP_IMPORT_REVISION,
-            }),
-        );
+        let mut entry = serde_json::json!({
+            "hash": hash,
+            "scip_generation": stamped_scip_generation,
+            "importer_revision": SCIP_IMPORT_REVISION,
+        });
+        if let (Some(digest), Some(fields)) = (input_digest, entry.as_object_mut()) {
+            fields.insert("input_digest".to_string(), digest.into());
+        }
+        map.insert(label.to_string(), entry);
     }
     let _ = crate::daemon_protocol::write_atomic(
         &path,
@@ -1817,6 +1860,18 @@ fn import_scip_index_unrecorded(
     // watcher's AST-only incremental reindex silently leaves behind.
     store.stamp_scip_generation_conn(&conn, &_lock, enriched_ast_generation)?;
 
+    // Still under the write lock, so what is digested is what this import left.
+    // A failure costs the record and with it one more run, never the import.
+    if let (Some(root), Some(label)) = (project_root, scratch_indexer_label(index_path)) {
+        match crate::graph::GraphQuery::new(&conn, scope).scip_inputs() {
+            Ok(inputs) => {
+                stats.input_digest =
+                    freshness::digest_after_import(label, &inputs, root, index_path);
+            }
+            Err(e) => eprintln!("[scip-import] {label}: inputs not digested: {e:#}"),
+        }
+    }
+
     if let Some(dir) = store.db_dir() {
         crate::graph::store_util::stamp_healthy_graph_size_if_unset(
             dir,
@@ -2520,6 +2575,12 @@ pub struct ImportStats {
     /// include its own.
     #[serde(default)]
     pub overlapped: bool,
+    /// The digest of the indexer's inputs as this import left them in the
+    /// graph (`freshness`), for the ledger entry the import earns. `None` when
+    /// the import has no indexer behind it, or a file it reads changed while it
+    /// ran.
+    #[serde(default)]
+    pub input_digest: Option<String>,
 }
 
 impl ImportStats {
@@ -2990,14 +3051,14 @@ mod tests {
     fn a_scip_we_could_not_hash_is_imported_rather_than_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let ig = dir.path();
-        record_scip_import(ig, "scip-rust", 42, 7);
+        record_scip_import_with_digest(ig, "scip-rust", 42, 7, Some("inputs"));
 
         assert!(
-            scip_import_should_skip(ig, "scip-rust", Some(42), 7),
+            scip_import_should_skip(ig, "scip-rust", Some(42), 7, Some("inputs")),
             "a hash we computed, matching, with the generation intact: skip"
         );
         assert!(
-            !scip_import_should_skip(ig, "scip-rust", None, 7),
+            !scip_import_should_skip(ig, "scip-rust", None, 7, Some("inputs")),
             "an unreadable `.scip` must cost an import -- treating 'could not \
              read' as 'unchanged' would silently drop enrichment"
         );

@@ -5,6 +5,7 @@ pub(crate) mod drain;
 pub(crate) mod embed_settle;
 pub mod fault;
 pub mod idle_exit;
+pub(crate) mod job_gate;
 pub mod lease;
 pub mod lifecycle;
 pub mod liveness;
@@ -217,8 +218,9 @@ pub fn deprecated_daemon_idle_keys(layers: &[&toml_edit::Item]) -> Vec<(String, 
     found
 }
 
-/// The pure decision behind R3.3.4a's automatic SCIP re-enrichment: is the
-/// graph's SCIP data stale enough to re-run the indexers *now*?
+/// The generation half of R3.3.4a's automatic SCIP re-enrichment: has the graph
+/// moved far enough to look at its files *now*? Which indexers then run, if
+/// any, is `scip::freshness::behind`'s answer.
 ///
 /// - `threshold == 0` disables the feature.
 /// - `scip_generation <= 0` means SCIP has never run on this graph
@@ -230,8 +232,8 @@ pub fn deprecated_daemon_idle_keys(layers: &[&toml_edit::Item]) -> Vec<(String, 
 ///   indexers are missing or whose import keeps failing would re-run
 ///   minutes of external indexers on every check interval for as long as
 ///   the user keeps editing, since a failed attempt never stamps
-///   `scip_generation`. (A successful one does, so this gate only ever
-///   bites after a failure.)
+///   `scip_generation`. A look that found no indexer behind is recorded
+///   the same way: nothing was enriched, so nothing moved the stamp.
 pub(crate) fn scip_enrichment_due(
     ast_generation: i64,
     scip_generation: i64,
@@ -349,11 +351,26 @@ mod revision_replay_tests {
 /// rather than at import time on purpose: by the time minutes of indexer
 /// work finish, a rebuild may have reset it, and that reset is exactly the
 /// signal that a skip would be unsafe.
+///
+/// `input_digests` is each indexer's inputs in the graph at that same moment
+/// (`scip::freshness`): what an indexer that finds nothing to import is settled
+/// with, and what says whether an unchanged output may be skipped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScipEnrichJob {
     pub languages: Vec<String>,
     pub ast_generation: i64,
     pub scip_generation: i64,
+    pub input_digests: crate::scip::freshness::InputDigests,
+}
+
+/// `ScipEnrichJob::input_digests` for the graph `prism` holds. Empty when they
+/// cannot be read, which costs a record or a skipped import, never a run.
+fn scip_input_digests(prism: &CodeIndex) -> crate::scip::freshness::InputDigests {
+    prism
+        .backend()
+        .and_then(|b| b.scip_inputs().ok())
+        .map(|inputs| crate::scip::freshness::input_digests(&inputs))
+        .unwrap_or_default()
 }
 
 /// Starts SCIP enrichment as its own background task on `drain_rt`. The
@@ -1302,8 +1319,10 @@ where
     let root_identity = path_identity(root);
     let mut self_watch = crate::watchdog::SelfWatch::new("watch");
     let cache_idle = crate::idle_cache::idle_timeout();
+    let mut quiet_release = crate::heap::QuietRelease::default();
     let mut last_cache_check = std::time::Instant::now();
     let mut reindex_gate = reindex_gate::ReindexGate::machine();
+    let mut job_gate = job_gate::JobGate::machine();
     let mut restart_for: Option<String> = None;
 
     let idle_grace = Duration::from_secs(idle.grace_secs);
@@ -1327,6 +1346,7 @@ where
                 || docs_write_in_flight.is_some()
                 || docs_control.as_ref().is_some_and(|d| d.is_busy())
                 || !deferred.is_empty()
+                || job_gate.is_waiting()
                 || port.in_flight() > 0
         };
     }
@@ -1487,10 +1507,24 @@ where
         // lease book. Only a daemon can apply the last-client rule; the MCP
         // host maintains its own caches between tool calls.
         if serve_requests && last_cache_check.elapsed() >= Duration::from_secs(1) {
+            // A gap this long is work done on this thread: an embeddings update.
+            let held_up = last_cache_check.elapsed() >= Duration::from_secs(2);
             last_cache_check = std::time::Instant::now();
             let released = search::maintain_caches(&liveness, cache_idle);
             if released > 0 {
                 eprintln!("[cache] released {released} idle search/vector caches");
+            }
+            // A drain, a rebuild or an import that ran past this tick, or the
+            // caches just dropped, leave freed heap behind.
+            if !idle || held_up || released > 0 {
+                quiet_release.worked(liveness::now_secs());
+            }
+            if quiet_release.due(
+                liveness.last_activity(),
+                !idle || liveness.reads_in_flight(),
+                liveness::now_secs(),
+            ) {
+                crate::heap::release_freed();
             }
         }
         if idle {
@@ -1528,6 +1562,7 @@ where
                 handle,
                 prism,
                 removed_in_drain,
+                _slot: job_slot,
             } = drain_in_flight.take().expect("checked is_some just above");
             let (guard, finish) = finish_drain(&infigraph_dir, drain_rt.block_on(handle));
             match finish {
@@ -1564,6 +1599,7 @@ where
                     // retry instead of being cleared alongside its batch).
                     let mut cleared: Vec<String> =
                         outcome.extractions.iter().map(|e| e.file.clone()).collect();
+                    cleared.extend(outcome.unchanged.iter().cloned());
                     cleared.extend(removed_in_drain);
                     if !cleared.is_empty() {
                         if let Err(e) = crate::dirty::clear_dirty(&infigraph_dir, &cleared) {
@@ -1618,6 +1654,7 @@ where
                 DrainFinish::Failed => poison_watch_db(&mut held_prism),
             }
             drop(guard);
+            drop(job_slot);
         }
 
         // The embeddings of what drains wrote, once they have settled. This
@@ -1632,13 +1669,20 @@ where
             && full_reindex_in_flight.is_none()
             && pending_embeddings.due(embed_settle, std::time::Instant::now())
         {
-            update_settled_embeddings(
+            if let reindex_gate::Admission::Go(_slot) = job_gate.admit(
                 root,
-                &shared_registry,
-                &mut held_prism,
-                &mut reopen_backoff,
-                &mut pending_embeddings,
-            );
+                job_gate::Job::Embeddings,
+                false,
+                std::time::Instant::now(),
+            ) {
+                update_settled_embeddings(
+                    root,
+                    &shared_registry,
+                    &mut held_prism,
+                    &mut reopen_backoff,
+                    &mut pending_embeddings,
+                );
+            }
         }
 
         // Reap a finished full-reindex build the same way the regular drain
@@ -1725,6 +1769,7 @@ where
                             languages,
                             ast_generation,
                             scip_generation,
+                            input_digests: scip_input_digests(&prism),
                         },
                         coordinator_port::WriteSubmitter::new(port.clone()),
                     ));
@@ -1791,7 +1836,28 @@ where
                                             last,
                                             scip_staleness_threshold,
                                         ) {
-                                            Some((ast, scip, false, backend.distinct_languages()))
+                                            let languages = backend.scip_inputs().map(|inputs| {
+                                                let behind =
+                                                    crate::scip::freshness::behind(root, &inputs);
+                                                if !inputs.is_empty() && behind.languages.is_empty()
+                                                {
+                                                    // Recorded like an attempt: the next look,
+                                                    // and the next such line, wait for another
+                                                    // threshold of writes.
+                                                    *last_scip_attempt_ast_generation
+                                                        .lock()
+                                                        .unwrap() = Some(ast);
+                                                    eprintln!(
+                                                        "[daemon] SCIP enrichment is {} AST \
+                                                         generations behind (threshold {}), but no \
+                                                         indexer's files changed; nothing to re-run",
+                                                        ast - scip,
+                                                        scip_staleness_threshold,
+                                                    );
+                                                }
+                                                behind.languages
+                                            });
+                                            Some((ast, scip, false, languages))
                                         } else if revision_replay_due(
                                             ast,
                                             last,
@@ -1861,13 +1927,14 @@ where
                                         languages,
                                         ast_generation: ast,
                                         scip_generation: scip,
+                                        input_digests: scip_input_digests(&prism),
                                     },
                                     coordinator_port::WriteSubmitter::new(port.clone()),
                                 ));
                             }
-                            // An empty graph has nothing to enrich; leave the
-                            // retry gate alone so a later populated graph gets
-                            // its chance.
+                            // Nothing behind (said above), or an empty graph:
+                            // that one leaves the retry gate alone, so a later
+                            // populated graph gets its chance.
                             Some((_, _, _, Ok(_))) => {}
                             Some((_, _, _, Err(e))) => {
                                 eprintln!(
@@ -1899,6 +1966,7 @@ where
                 task,
                 reply,
                 indexer_label,
+                _slot: job_slot,
             } = scip_import_in_flight
                 .take()
                 .expect("checked is_some just above");
@@ -1908,6 +1976,7 @@ where
                 drain_rt.block_on(task.join()),
             );
             drop(guard);
+            drop(job_slot);
             if !touched_files.is_empty() {
                 scip_embeddings_pending_since = Some(std::time::Instant::now());
             }
@@ -1939,14 +2008,24 @@ where
             scip_embeddings_pending_since,
             scip_import_in_flight.is_some(),
         ) {
-            scip_embeddings_pending_since = None;
-            if reconcile_embeddings_after_scip(root, &held_prism) {
-                pending_embeddings.clear();
-            } else {
-                // No store open (a failed handler's was just dropped): try again after the
-                // next settle, when the loop has reopened it.
-                scip_embeddings_pending_since = Some(std::time::Instant::now());
+            if let reindex_gate::Admission::Go(_slot) = job_gate.admit(
+                root,
+                job_gate::Job::Embeddings,
+                false,
+                std::time::Instant::now(),
+            ) {
+                scip_embeddings_pending_since = None;
+                if reconcile_embeddings_after_scip(root, &held_prism) {
+                    pending_embeddings.clear();
+                } else {
+                    // No store open (a failed handler's was just dropped): try again after
+                    // the next settle, when the loop has reopened it.
+                    scip_embeddings_pending_since = Some(std::time::Instant::now());
+                }
             }
+        }
+        if pending_embeddings.is_empty() && scip_embeddings_pending_since.is_none() {
+            job_gate.stopped_waiting(root, job_gate::Job::Embeddings);
         }
         if docs_write_in_flight
             .as_ref()
@@ -2187,6 +2266,7 @@ where
                     docs_control.as_ref(),
                     docs_write_in_flight.is_some(),
                     &mut reindex_gate,
+                    &mut job_gate,
                 ) {
                     Routed::Done => {
                         if updates_embeddings {
@@ -2212,6 +2292,12 @@ where
                 .any(|(r, _)| *r == WriteRequest::FullReindex)
             {
                 reindex_gate.stopped_waiting(root);
+            }
+            if !deferred
+                .iter()
+                .any(|(r, _)| matches!(r, WriteRequest::ScipImport { .. }))
+            {
+                job_gate.stopped_waiting(root, job_gate::Job::ScipImport);
             }
         } else if crate::recovery::pending_recovery(&infigraph_dir) {
             // A pending sentinel asks for a full reindex, and only the
@@ -2240,11 +2326,31 @@ where
         // Schedule: only when nothing's in flight, so at most one drain runs
         // at a time and this loop never waits on its own background task's
         // `index.lock`.
-        if drain_in_flight.is_none()
+        let (queued, awaited) = {
+            let q = queue.lock().unwrap();
+            (!q.is_empty(), q.has_waiters())
+        };
+        if !queued {
+            job_gate.stopped_waiting(root, job_gate::Job::Drain);
+        }
+        // The machine-wide cap is asked last, before any lock is taken: while
+        // it says wait, the queue keeps collecting and this loop keeps
+        // serving, so what waited is one drain when its turn comes.
+        let admitted = if queued
+            && drain_in_flight.is_none()
             && full_reindex_in_flight.is_none()
             && reopen_backoff.should_attempt()
-            && !queue.lock().unwrap().is_empty()
         {
+            job_gate.admit(
+                root,
+                job_gate::Job::Drain,
+                awaited,
+                std::time::Instant::now(),
+            )
+        } else {
+            reindex_gate::Admission::Wait
+        };
+        if let reindex_gate::Admission::Go(job_slot) = admitted {
             match begin_index_op(root, "infigraph daemon", Duration::from_secs(30)) {
                 Ok(IndexOpOutcome::Acquired(guard)) => {
                     match watch_db(root, &shared_registry, &mut held_prism) {
@@ -2270,6 +2376,7 @@ where
                                 handle,
                                 prism,
                                 removed_in_drain,
+                                _slot: job_slot,
                             });
                         }
                         Err(e) => log_reopen_failure(root, "watch", &mut reopen_backoff, &e),
@@ -2533,6 +2640,8 @@ struct InFlightDrain {
     /// success. See the capture site's comment for why removals get this
     /// same best-effort treatment rather than a stricter per-path check.
     removed_in_drain: Vec<String>,
+    /// This drain's machine-wide background-job slot, when it holds one.
+    _slot: Option<crate::slots::Slot>,
 }
 
 /// What the background drain task hands back. The `index.lock` guard rides
@@ -3055,6 +3164,8 @@ struct PendingScipImport {
     /// `None` for a user's own `scip-import --index <path>`, which has no
     /// indexer behind it.
     indexer_label: Option<String>,
+    /// This import's machine-wide background-job slot, when it holds one.
+    _slot: Option<crate::slots::Slot>,
 }
 
 /// A `WriteRequest::IndexDocs` or `AckDocEntries` running on the docs handle,
@@ -3378,6 +3489,7 @@ fn try_start_scip_import(
     scip_import_in_flight: bool,
     drain_rt: &tokio::runtime::Runtime,
     daemon_token: &CancellationToken,
+    job_gate: &mut job_gate::JobGate,
 ) -> std::result::Result<Option<PendingScipImport>, WriteReply> {
     // Same "never overlap" reasoning as `try_start_full_reindex`'s gate --
     // this writes the same live graph a drain or a full reindex writes.
@@ -3396,6 +3508,19 @@ fn try_start_scip_import(
     {
         return Err(reply);
     }
+
+    // The machine-wide cap, asked before the graph is opened or a lock taken.
+    // Not treated as awaited: an import is background work whoever sent it,
+    // and the wait is short against the minutes its sender allows.
+    let slot = match job_gate.admit(
+        root,
+        job_gate::Job::ScipImport,
+        false,
+        std::time::Instant::now(),
+    ) {
+        reindex_gate::Admission::Go(slot) => slot,
+        reindex_gate::Admission::Wait => return Err(reply),
+    };
 
     // Needs the daemon's own already-open connection -- `CodeIndex::
     // import_scip` must not open a second `Database` on the same live graph
@@ -3453,6 +3578,7 @@ fn try_start_scip_import(
         task,
         reply,
         indexer_label,
+        _slot: slot,
     }))
 }
 
@@ -4289,6 +4415,7 @@ fn route_write<MR>(
     docs: Option<&Arc<dyn DocsHandle>>,
     docs_write_in_flight: bool,
     reindex_gate: &mut reindex_gate::ReindexGate,
+    job_gate: &mut job_gate::JobGate,
 ) -> Routed
 where
     MR: Fn() -> Result<crate::lang::LanguageRegistry>,
@@ -4337,6 +4464,8 @@ where
         }
         WriteRequest::UpsertFilesBulk {
             extractions_path,
+            only_changed,
+            resolve_too,
             // `existing_hashes_empty` is a snapshot the client captured when
             // it built this request; `execute_drain` recomputes the same
             // flag at actual drain time, from the backend's live file-hash
@@ -4351,10 +4480,18 @@ where
                     let rel_paths: Vec<String> =
                         extractions.iter().map(|e| e.file.clone()).collect();
                     for extraction in extractions {
-                        q.add_structured(extraction);
+                        if only_changed {
+                            q.add_structured_if_changed(extraction);
+                        } else {
+                            q.add_structured(extraction);
+                        }
                     }
                     q.add_waiter(Waiter {
-                        kind: WaiterKind::UpsertFilesBulk,
+                        kind: if resolve_too {
+                            WaiterKind::UpsertAndResolve
+                        } else {
+                            WaiterKind::UpsertFilesBulk
+                        },
                         use_learned: false,
                         reply,
                         paths: Some(rel_paths),
@@ -4445,6 +4582,7 @@ where
             scip_import_in_flight,
             drain_rt,
             daemon_token,
+            job_gate,
         ) {
             Ok(Some(p)) => Routed::Started(PendingWork::ScipImport(p)),
             Ok(None) => Routed::Done,
@@ -4774,6 +4912,7 @@ mod tests {
         docs: Option<Arc<dyn DocsHandle>>,
         docs_write: Option<PendingDocsWrite>,
         gate: reindex_gate::ReindexGate,
+        jobs: job_gate::JobGate,
     }
 
     impl Router {
@@ -4793,6 +4932,7 @@ mod tests {
                 docs: None,
                 docs_write: None,
                 gate: reindex_gate::ReindexGate::with(None),
+                jobs: job_gate::JobGate::with(None),
             }
         }
 
@@ -4822,6 +4962,7 @@ mod tests {
                 self.docs.as_ref(),
                 self.docs_write.is_some(),
                 &mut self.gate,
+                &mut self.jobs,
             );
             match routed {
                 Routed::Started(PendingWork::FullReindex(p)) => {
@@ -5713,6 +5854,34 @@ mod tests {
                 .exists(),
             "no graph file may have been created by a reopen attempt"
         );
+    }
+
+    /// With every machine-wide job slot taken a SCIP import waits in the
+    /// deferred queue, with no graph opened and no lock taken for it.
+    #[test]
+    fn a_scip_import_waits_for_a_job_slot_without_opening_the_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let slots = tempfile::tempdir().unwrap();
+        let pool = crate::slots::SlotPool::new(slots.path().join("slots"), 1);
+        let _another_project = pool.try_claim().unwrap().unwrap();
+
+        let mut router = Router::new(&root);
+        router.jobs = job_gate::JobGate::with(Some(pool));
+        let (routed, _rx) = router.route_new(WriteRequest::ScipImport {
+            scip_path: root.join("index.scip"),
+            enriched_ast_generation: None,
+        });
+
+        assert!(matches!(
+            routed,
+            Routed::NotYet(WriteRequest::ScipImport { .. }, _)
+        ));
+        assert!(router.held.is_none(), "the graph was opened to wait");
+        assert!(matches!(
+            begin_index_op(&root, "test", Duration::ZERO),
+            Ok(IndexOpOutcome::Acquired(_))
+        ));
     }
 
     /// A client's `UpdateEmbeddings` is served while another process holds

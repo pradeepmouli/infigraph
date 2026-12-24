@@ -154,24 +154,14 @@ fn resolve_type_relation_kind(
         }
     }
 
-    let mut file_name_to_ids: HashMap<(String, String), Vec<String>> = HashMap::new();
-    for ext in extractions {
-        for sym in &ext.symbols {
-            file_name_to_ids
-                .entry((ext.file.clone(), sym.name.clone()))
-                .or_default()
-                .push(sym.id.clone());
-        }
-    }
-    for candidates in symbol_map.values() {
-        for (id, file, _) in candidates {
-            let name = id.rsplit("::").next().unwrap_or(id);
-            file_name_to_ids
-                .entry((file.clone(), name.to_string()))
-                .or_default()
-                .push(id.clone());
-        }
-    }
+    let file_name_to_ids = super::calls::ids_by_file_and_name(
+        resolved_pairs
+            .iter()
+            .map(|(src, _)| src.as_str())
+            .filter(|src| !known_ids.contains(src)),
+        extractions,
+        symbol_map,
+    );
 
     let fixed_pairs: Vec<(String, String)> = resolved_pairs
         .iter()
@@ -181,12 +171,10 @@ fn resolve_type_relation_kind(
             } else if let Some(sep) = src.rfind("::") {
                 let file_part = &src[..sep];
                 let name_part = &src[sep + 2..];
-                if let Some(ids) =
-                    file_name_to_ids.get(&(file_part.to_string(), name_part.to_string()))
-                {
+                if let Some(ids) = file_name_to_ids.get(&(file_part, name_part)) {
                     ids.iter()
-                        .filter(|id| known_ids.contains(id.as_str()))
-                        .map(|id| (id.clone(), tgt.clone()))
+                        .filter(|id| known_ids.contains(*id))
+                        .map(|id| (id.to_string(), tgt.clone()))
                         .collect::<Vec<_>>()
                 } else {
                     vec![(src.clone(), tgt.clone())]

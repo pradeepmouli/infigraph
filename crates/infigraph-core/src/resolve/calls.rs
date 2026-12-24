@@ -303,20 +303,14 @@ pub(crate) fn resolve_pairs(
     let mut resolved_pairs: Vec<(String, String)> = Vec::new();
     let mut learned_resolved = 0usize;
 
-    // Build class-method index: "ClassName::method" -> symbol_id
-    let mut class_method_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // Build class-method index: "ClassName::method" -> symbol_id. Borrowed
+    // from `symbol_map` throughout: it holds an entry per function in the graph.
+    let mut class_method_map: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for candidates in symbol_map.values() {
-        for (id, _file, kind) in candidates {
+        for (id, file, kind) in candidates {
             if kind == "Method" || kind == "Function" {
-                let parts: Vec<&str> = id.rsplitn(3, "::").collect();
-                if parts.len() >= 2 {
-                    let method = parts[0];
-                    let class = parts[1];
-                    let key = format!("{}::{}", class, method);
-                    class_method_map
-                        .entry(key)
-                        .or_default()
-                        .push((id.clone(), _file.clone()));
+                if let Some(key) = last_two_segments(id) {
+                    class_method_map.entry(key).or_default().push((id, file));
                 }
             }
         }
@@ -602,9 +596,9 @@ pub(crate) fn resolve_pairs(
                 // Strategy 1: Receiver-aware resolution.
                 if let Some(ref receiver) = rel.receiver {
                     let qualified = format!("{}::{}", receiver, target_name);
-                    if let Some(matches) = class_method_map.get(&qualified) {
+                    if let Some(matches) = class_method_map.get(qualified.as_str()) {
                         let best = if matches.len() == 1 {
-                            Some(matches[0].0.clone())
+                            Some(matches[0].0.to_string())
                         } else {
                             let by_import = shortest_id2(matches.iter(), |(_, f)| {
                                 let stem = std::path::Path::new(f)
@@ -620,7 +614,7 @@ pub(crate) fn resolve_pairs(
                                     .min_by(|(a, _), (b, _)| {
                                         a.len().cmp(&b.len()).then_with(|| a.cmp(b))
                                     })
-                                    .map(|(id, _)| id.clone())
+                                    .map(|(id, _)| id.to_string())
                             })
                         };
                         if let Some(target_id) = best {
@@ -754,24 +748,15 @@ pub(crate) fn resolve_pairs(
             known_ids.insert(&sym.id);
         }
     }
-    let mut file_name_to_ids: HashMap<(String, String), Vec<String>> = HashMap::new();
-    for ext in extractions {
-        for sym in &ext.symbols {
-            file_name_to_ids
-                .entry((ext.file.clone(), sym.name.clone()))
-                .or_default()
-                .push(sym.id.clone());
-        }
-    }
-    for candidates in symbol_map.values() {
-        for (id, file, _kind) in candidates {
-            let name = id.rsplit("::").next().unwrap_or(id);
-            file_name_to_ids
-                .entry((file.clone(), name.to_string()))
-                .or_default()
-                .push(id.clone());
-        }
-    }
+    let file_name_to_ids = ids_by_file_and_name(
+        resolved_pairs
+            .iter()
+            .map(|(src, _)| src.as_str())
+            .chain(external_calls.iter().map(|(caller, _, _)| caller.as_str()))
+            .filter(|src| !known_ids.contains(src)),
+        extractions,
+        symbol_map,
+    );
 
     let fix_source = |src: &String| -> Vec<String> {
         if known_ids.contains(src.as_str()) {
@@ -780,12 +765,11 @@ pub(crate) fn resolve_pairs(
         if let Some(sep) = src.rfind("::") {
             let file_part = &src[..sep];
             let name_part = &src[sep + 2..];
-            if let Some(ids) = file_name_to_ids.get(&(file_part.to_string(), name_part.to_string()))
-            {
+            if let Some(ids) = file_name_to_ids.get(&(file_part, name_part)) {
                 return ids
                     .iter()
-                    .filter(|id| known_ids.contains(id.as_str()))
-                    .cloned()
+                    .filter(|id| known_ids.contains(*id))
+                    .map(|id| id.to_string())
                     .collect();
             }
         }
@@ -843,6 +827,48 @@ pub(crate) fn resolve_pairs(
             inherits_resolved: 0,
         },
     }
+}
+
+/// `Class::method` of `file::Class::method` (`file::name` for a free
+/// function), as a slice of the id; `None` for an id with one segment.
+fn last_two_segments(id: &str) -> Option<&str> {
+    let last = id.rfind("::")?;
+    let start = id[..last].rfind("::").map_or(0, |at| at + 2);
+    Some(&id[start..])
+}
+
+/// The ids that go by (file, bare name), for the source ids in `unknown`
+/// alone: the ones extraction left unqualified. A table of every symbol in the
+/// graph would hold a copy of each file, name and id to answer for a few.
+pub(super) fn ids_by_file_and_name<'a>(
+    unknown: impl Iterator<Item = &'a str>,
+    extractions: &'a [FileExtraction],
+    symbol_map: &'a HashMap<String, Vec<(String, String, String)>>,
+) -> HashMap<(&'a str, &'a str), Vec<&'a str>> {
+    let mut ids: HashMap<(&str, &str), Vec<&str>> = unknown
+        .filter_map(|src| src.rsplit_once("::"))
+        .map(|key| (key, Vec::new()))
+        .collect();
+    if ids.is_empty() {
+        return ids;
+    }
+    for ext in extractions {
+        for sym in &ext.symbols {
+            if let Some(found) = ids.get_mut(&(ext.file.as_str(), sym.name.as_str())) {
+                found.push(&sym.id);
+            }
+        }
+    }
+    for candidates in symbol_map.values() {
+        for (id, file, _kind) in candidates {
+            let name = id.rsplit("::").next().unwrap_or(id);
+            if let Some(found) = ids.get_mut(&(file.as_str(), name)) {
+                found.push(id);
+            }
+        }
+    }
+    ids.retain(|_, found| !found.is_empty());
+    ids
 }
 
 /// Kuzu's write wrapper around [`resolve_pairs`]: runs the shared decision
@@ -988,12 +1014,52 @@ pub(crate) fn import_scope_match(
     }
 }
 
-pub(crate) fn shortest_id2<'a, I, F>(iter: I, pred: F) -> Option<String>
+fn shortest_id2<'a, 'b: 'a, I, F>(iter: I, pred: F) -> Option<String>
 where
-    I: Iterator<Item = &'a (String, String)>,
-    F: Fn(&(String, String)) -> bool,
+    I: Iterator<Item = &'a (&'b str, &'b str)>,
+    F: Fn(&(&str, &str)) -> bool,
 {
     iter.filter(|t| pred(t))
         .min_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id.to_string())
+}
+
+#[cfg(test)]
+mod id_table_tests {
+    use super::*;
+
+    #[test]
+    fn the_last_two_segments_are_the_class_and_the_method() {
+        assert_eq!(
+            last_two_segments("a/b.rs::Outer::Inner::run"),
+            Some("Inner::run")
+        );
+        assert_eq!(last_two_segments("a/b.rs::run"), Some("a/b.rs::run"));
+        assert_eq!(last_two_segments("run"), None);
+    }
+
+    #[test]
+    fn only_the_names_asked_for_are_looked_up_in_the_graphs_symbols() {
+        let symbol = |id: &str, file: &str| (id.to_string(), file.to_string(), "Method".into());
+        let symbol_map = HashMap::from([
+            (
+                "run".to_string(),
+                vec![
+                    symbol("a.rs::A::run", "a.rs"),
+                    symbol("a.rs::B::run", "a.rs"),
+                    symbol("b.rs::C::run", "b.rs"),
+                ],
+            ),
+            ("stop".to_string(), vec![symbol("a.rs::A::stop", "a.rs")]),
+        ]);
+        let ids = ids_by_file_and_name(
+            ["a.rs::run", "a.rs::absent", "bare"].into_iter(),
+            &[],
+            &symbol_map,
+        );
+        assert_eq!(
+            ids,
+            HashMap::from([(("a.rs", "run"), vec!["a.rs::A::run", "a.rs::B::run"])])
+        );
+    }
 }

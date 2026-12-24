@@ -4,7 +4,7 @@ Infigraph MCP is indexed. Use Infigraph tools FIRST for all code tasks. Read non
 
 ### Rules
 1. **`search`** for ALL code search — ranked symbols plus every line containing the text, in one call; **`regex=true`** lists every occurrence (e.g. all call sites) rather than the top `limit`. Constants: `get_symbols_in_file`.
-2. **`get_doc_context`** before editing any function; **`trace_callers`** for who calls something; **`find_all_references`** and **`transitive_impact`** before refactoring. Never grep for callers or trace call chains by hand.
+2. **`get_doc_context`** before editing any function; **`trace_callers`** for who calls something; **`find_all_references`** and **`transitive_impact`** before refactoring. Never grep for callers or trace call chains by hand. In a linked worktree pass `path` (its root) on every call, or the answer comes from the main checkout.
 3. Read files directly only for non-code files (configs, docs, manifests) or Edit tool line-number context.
 4. Which tool answers which question, every tool's parameters, subagent and verbose-tool rules: the `infigraph-tool-routing` skill (inlined below where skills aren't supported).
 

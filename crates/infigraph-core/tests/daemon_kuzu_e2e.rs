@@ -384,6 +384,79 @@ fn real_cli_index_against_a_real_daemon_completes_and_writes() {
     stop_daemon(project_dir.path(), &mut daemon);
 }
 
+/// `CALLS` edges and generation, over an independent read-only connection.
+fn calls_and_generation(project_dir: &Path) -> (Vec<Vec<String>>, i64) {
+    let conn = verify_conn(project_dir);
+    let mut calls = conn
+        .raw_query("MATCH (a:Symbol)-[:CALLS]->(b:Symbol) RETURN a.id, b.id")
+        .unwrap();
+    calls.sort();
+    (calls, conn.current_ast_generation().unwrap())
+}
+
+/// One edit, seen by both the daemon's watcher and an `infigraph index`, is
+/// one write and one resolution (each bumps the generation once), whichever
+/// side gets there first. It was two or three of each: on a large graph a
+/// minute of work, logged as a drain of 0 files.
+#[test]
+fn an_edit_seen_by_the_watcher_and_by_an_index_is_written_and_resolved_once() {
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = project_dir.path();
+    std::fs::write(root.join("lib.lua"), "function helper()\nend\n").unwrap();
+    std::fs::write(root.join("main.lua"), "function run()\nend\n").unwrap();
+    let mut daemon = start_real_daemon(root);
+    let client = open_daemon_client(root);
+    // The daemon's start-up pass finds nothing; let it.
+    std::thread::sleep(Duration::from_secs(2));
+    let (calls, before) = calls_and_generation(root);
+    assert!(calls.is_empty(), "{calls:?}");
+
+    std::fs::write(root.join("main.lua"), "function run()\n  helper()\nend\n").unwrap();
+    let result = client.index().unwrap();
+    // The watcher's window, and the drain that follows it.
+    std::thread::sleep(Duration::from_secs(4));
+
+    let (calls, after) = calls_and_generation(root);
+    stop_daemon(root, &mut daemon);
+    assert_eq!(
+        calls,
+        [["main.lua::run".to_string(), "lib.lua::helper".to_string()]]
+    );
+    assert_eq!(
+        after - before,
+        2,
+        "client saw {} file(s)",
+        result.indexed_files
+    );
+}
+
+/// The daemon resolves calls while it writes, so the files that are gone are
+/// removed first: a call that resolved to one of their symbols would lose its
+/// edge with it, and nothing would resolve it again.
+#[test]
+fn a_routed_index_resolves_against_the_tree_without_the_removed_files() {
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = project_dir.path();
+    std::fs::write(root.join("a.lua"), "function helper()\nend\n").unwrap();
+    std::fs::write(root.join("main.lua"), "function run()\nend\n").unwrap();
+    bootstrap_index(root);
+    // Both edits are on disk before the daemon starts, so its first pass and
+    // the client's see the whole change.
+    std::fs::remove_file(root.join("a.lua")).unwrap();
+    std::fs::write(root.join("moved.lua"), "function helper()\nend\n").unwrap();
+    std::fs::write(root.join("main.lua"), "function run()\n  helper()\nend\n").unwrap();
+    let mut daemon = spawn_real_daemon(root);
+    let client = open_daemon_client(root);
+    client.index().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let (calls, _) = calls_and_generation(root);
+    stop_daemon(root, &mut daemon);
+    assert_eq!(
+        calls,
+        [["main.lua::run".to_string(), "moved.lua::helper".to_string()]]
+    );
+}
+
 /// A changed managed `.claude/CLAUDE.md` block used to reach a project only
 /// when it was reindexed, so a `claude_md` `VERSION` bump left every existing
 /// project on the old text -- five on one machine after #168. The daemon now

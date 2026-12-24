@@ -2083,13 +2083,25 @@ impl IndexerVerdict {
 ///
 /// This replaces any earlier entry for the label. That is harmless, because the
 /// redundancy check only ever skipped byte-identical output.
+///
+/// `input_digest` is what the staleness trigger later compares the graph with
+/// (`infigraph_core::scip::freshness`): after an import, the one the import
+/// reports; for an empty index, the inputs the run was started for. `None`
+/// means the output cannot vouch for its inputs, so the indexer runs again.
 pub(crate) fn settle_indexer_output(
     infigraph_dir: &Path,
     label: &str,
     hash: u64,
     stamped_generation: i64,
+    input_digest: Option<&str>,
 ) {
-    infigraph_core::scip::record_scip_import(infigraph_dir, label, hash, stamped_generation);
+    infigraph_core::scip::record_scip_import_with_digest(
+        infigraph_dir,
+        label,
+        hash,
+        stamped_generation,
+        input_digest,
+    );
 }
 
 /// Imports an indexer's output into a local graph and settles it in the
@@ -2112,9 +2124,13 @@ pub(crate) fn import_and_settle(
         (Some(_), Ok(0)) => eprintln!(
             "Auto-SCIP: {label} import not recorded in the SCIP ledger: the graph reports no SCIP generation after the import"
         ),
-        (Some(hash), Ok(generation)) => {
-            settle_indexer_output(&root.join(".infigraph"), label, hash, generation)
-        }
+        (Some(hash), Ok(generation)) => settle_indexer_output(
+            &root.join(".infigraph"),
+            label,
+            hash,
+            generation,
+            stats.input_digest.as_deref(),
+        ),
         (None, _) => eprintln!(
             "Auto-SCIP: {label} import not recorded in the SCIP ledger: its output could not be read"
         ),
@@ -2135,7 +2151,19 @@ pub(crate) fn settle_empty_index(
     hash: u64,
 ) {
     match backend.current_ast_generation() {
-        Ok(generation) => settle_indexer_output(&root.join(".infigraph"), label, hash, generation),
+        Ok(generation) => {
+            let digests = backend
+                .scip_inputs()
+                .map(|inputs| infigraph_core::scip::freshness::input_digests(&inputs))
+                .unwrap_or_default();
+            settle_indexer_output(
+                &root.join(".infigraph"),
+                label,
+                hash,
+                generation,
+                digests.get(label).map(String::as_str),
+            )
+        }
         Err(e) => {
             eprintln!("Auto-SCIP: {label} empty index not recorded in the SCIP ledger: {e:#}")
         }
@@ -2316,6 +2344,50 @@ async fn claim_indexer_slot(
     }
 }
 
+/// The longest an indexer waits for a background-job slot: as long as a full
+/// reindex does, so one wedged job cannot stop enrichment for good.
+const MAX_JOB_SLOT_WAIT: std::time::Duration = infigraph_core::daemon::reindex_gate::MAX_SLOT_WAIT;
+
+/// Waits for a machine-wide background-job slot, `at_most` that long. `None`
+/// means the indexer runs without one: no cap applies, the slot files cannot
+/// be locked, or the wait ran out.
+async fn claim_job_slot(
+    pool: Option<&infigraph_core::slots::SlotPool>,
+    label: &str,
+    at_most: std::time::Duration,
+) -> Option<infigraph_core::slots::Slot> {
+    let pool = pool?;
+    let started = std::time::Instant::now();
+    let mut announced = false;
+    loop {
+        match pool.try_claim_long() {
+            Ok(Some(slot)) => return Some(slot),
+            Ok(None) if started.elapsed() >= at_most => {
+                eprintln!(
+                    "Auto-SCIP: no background-job slot freed in {}s; running {label} without one",
+                    at_most.as_secs()
+                );
+                return None;
+            }
+            Ok(None) => {
+                if !std::mem::replace(&mut announced, true) {
+                    eprintln!(
+                        "Auto-SCIP: {label} is waiting for a background-job slot ([index] \
+                         max_background_jobs)"
+                    );
+                }
+                tokio::time::sleep(SLOT_POLL).await;
+            }
+            Err(e) => {
+                eprintln!(
+                    "Auto-SCIP: background-job slots unavailable ({e:#}); running {label} uncapped"
+                );
+                return None;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_indexer(
     root: &Path,
@@ -2338,6 +2410,14 @@ async fn run_indexer(
         infigraph_core::slots::SlotPool::scip_indexers()
     };
     let _slot = claim_indexer_slot(pool.as_ref(), label).await;
+    // Enrichment nobody is waiting for also counts as one of the machine's
+    // background jobs, and leaves the last slot to other projects' edits.
+    let jobs = if cfg!(test) || !infigraph_core::pools::is_background() {
+        None
+    } else {
+        infigraph_core::slots::SlotPool::background_jobs()
+    };
+    let _job = claim_job_slot(jobs.as_ref(), label, MAX_JOB_SLOT_WAIT).await;
     let started = std::time::SystemTime::now();
     // `kill_on_drop` reaps the direct child when this future is dropped; the
     // guard below takes the rest of its group.
@@ -2762,6 +2842,29 @@ mod tests {
             .await
             .expect("a freed slot was never taken");
         assert!(slot.is_some());
+    }
+
+    /// It also counts as one of the machine's background jobs, never the last,
+    /// and a wait that runs out ends with the indexer running.
+    #[tokio::test]
+    async fn an_indexer_leaves_the_last_job_slot_and_does_not_wait_for_ever() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jobs = infigraph_core::slots::SlotPool::new(tmp.path().join("slots"), 2);
+        let long = std::time::Duration::from_secs(60);
+        let first = claim_job_slot(Some(&jobs), "test-indexer", long).await;
+        assert!(first.is_some());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                claim_job_slot(Some(&jobs), "test-indexer", long)
+            )
+            .await
+            .is_err(),
+            "a second indexer took the slot kept for edits"
+        );
+        let ran_out = claim_job_slot(Some(&jobs), "test-indexer", std::time::Duration::ZERO).await;
+        assert!(ran_out.is_none());
+        assert!(claim_job_slot(None, "test-indexer", long).await.is_none());
     }
 
     /// Regression test for review feedback on the scip-enrich fix:

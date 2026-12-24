@@ -30,6 +30,8 @@ pub const HELD_BY_WRITER_PHRASE: &str = "the graph is held by ";
 /// The graph could not be decided on just now (see `DegradedMode::OpenUndecided`).
 pub const OPEN_UNDECIDED: &str = "open-undecided";
 pub const REINDEX_WAITING_FOR_SLOT: &str = "reindex-waiting-for-slot";
+/// See [`DegradedMode::JobWaitingForSlot`].
+pub const JOB_WAITING_FOR_SLOT: &str = "job-waiting-for-slot";
 pub const CLONE_BODIES_UNAVAILABLE: &str = "clone-bodies-unavailable";
 pub const CLONE_BODIES_PARTIAL: &str = "clone-bodies-partial";
 pub const DOC_LINKS_UNSCANNED: &str = "doc-links-unscanned";
@@ -83,6 +85,10 @@ pub enum DegradedMode {
     /// already running one, so this daemon waits its turn (#150). The graph
     /// stays readable and as it was.
     ReindexWaitingForSlot { limit: usize },
+    /// Edits are ready to index (or their embeddings or a SCIP import to
+    /// land), but as many heavy background jobs as the machine allows are
+    /// already running for other projects.
+    JobWaitingForSlot { limit: usize },
     /// The project is past the HNSW threshold but the index (or its `.meta`)
     /// is absent, so vector search is a linear scan.
     HnswMissing,
@@ -192,6 +198,7 @@ impl DegradedMode {
             DegradedMode::DocReadsUnavailable { .. } => DOC_READS_UNAVAILABLE,
             DegradedMode::GraphReopenBackoff { .. } => GRAPH_REOPEN_BACKOFF,
             DegradedMode::ReindexWaitingForSlot { .. } => REINDEX_WAITING_FOR_SLOT,
+            DegradedMode::JobWaitingForSlot { .. } => JOB_WAITING_FOR_SLOT,
             DegradedMode::HnswMissing => "hnsw-missing",
             DegradedMode::StoreMigrationPending => "store-migration-pending",
             DegradedMode::WorktreeHasNoIndex => "worktree-has-no-index",
@@ -267,6 +274,10 @@ impl DegradedMode {
             DegradedMode::ReindexWaitingForSlot { limit } => format!(
                 "a full reindex is waiting for a machine-wide slot ({limit} may run at once): \
                  the graph is served as it was until the reindex runs"
+            ),
+            DegradedMode::JobWaitingForSlot { limit } => format!(
+                "recent changes are waiting for a machine-wide background-job slot ({limit} may \
+                 run at once): results do not show them yet"
             ),
             DegradedMode::StoreMigrationPending => "the code graph is stored under its old name \
                  and has not been renamed yet: reads of it wait for the first command that writes"
@@ -401,7 +412,12 @@ impl DegradedMode {
             }
             DegradedMode::ReindexWaitingForSlot { .. } => {
                 "it starts when another project's reindex ends, or after 10 minutes; \
-                 `[index] max_concurrent_reindexes` in ~/.infigraph/config.toml sets the cap"
+                 `[index] max_concurrent_reindexes` and `[index] max_background_jobs` in \
+                 ~/.infigraph/config.toml set the caps"
+            }
+            DegradedMode::JobWaitingForSlot { .. } => {
+                "they start when another project's work ends, or after a minute; `[index] \
+                 max_background_jobs` in ~/.infigraph/config.toml sets the cap"
             }
             DegradedMode::DocEmbeddingsMissing => "run `infigraph index-docs` to rebuild them",
             DegradedMode::DocEmbeddingsPartial { .. } => {
@@ -1251,6 +1267,7 @@ mod tests {
                 retry_secs: 20,
             },
             DegradedMode::ReindexWaitingForSlot { limit: 2 },
+            DegradedMode::JobWaitingForSlot { limit: 3 },
             DegradedMode::EmbeddingsMissing,
             DegradedMode::EmbeddingsStale { minutes: 90 },
             DegradedMode::HnswMissing,

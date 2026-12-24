@@ -1316,24 +1316,26 @@ fn main() -> Result<()> {
     // failed write to either must not end the process (std's `eprintln!` panics on one). A person running
     // `scip-enrich` by hand has a terminal on stderr and keeps std's behaviour. Before any thread that can
     // print, which is why the update check starts after this.
-    {
+    let background = {
         use std::io::IsTerminal as _;
         let detached_enrichment =
             matches!(cli.command, Commands::ScipEnrich { .. }) && !std::io::stderr().is_terminal();
-        if matches!(cli.command, Commands::Daemon { .. }) || detached_enrichment {
-            infigraph_core::proclog::keep_running_on_stderr_failure();
-        }
+        matches!(cli.command, Commands::Daemon { .. }) || detached_enrichment
+    };
+    if background {
+        infigraph_core::proclog::keep_running_on_stderr_failure();
     }
     let update_handle = install::check_for_update_background();
-    // The daemon works in the background of a shared machine, so it takes a
-    // bounded share of its cores; every other command is one a person waits
-    // on and keeps them all. Before any pool or `Database` exists. (Also
+    // The daemon and a detached `scip-enrich` work in the background of a
+    // shared machine, so they take a bounded share of its cores; every other
+    // command is one a person waits on and keeps them all, unless a server
+    // started it (`pools::start_for_client`). Before any pool or `Database` exists. (Also
     // sets the 32MB stacks ANTLR's deep recursion needs: rayon's default 2MB
     // overflows, Windows' 1MB main-thread stack too.)
-    infigraph_core::pools::set_role(if matches!(cli.command, Commands::Daemon { .. }) {
+    infigraph_core::pools::set_role(if background {
         infigraph_core::pools::Role::Background
     } else {
-        infigraph_core::pools::Role::Foreground
+        infigraph_core::pools::command_role()
     });
     infigraph_core::pools::init_global_rayon();
     // Resolve to the project that owns the cwd, not the cwd itself. Taking

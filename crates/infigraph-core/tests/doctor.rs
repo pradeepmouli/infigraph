@@ -1370,6 +1370,68 @@ fn check_scip_staleness_does_not_warn_when_every_language_is_disabled() {
     assert!(check.message.contains("not compared"), "{}", check.message);
 }
 
+/// A graph two generations behind with one Rust file, and the ledger
+/// `rust-analyzer` left for it (`recorded_hash` is that file's content then).
+fn scip_check_with_a_ledger_for(recorded_hash: &str) -> infigraph_core::doctor::CheckResult {
+    use infigraph_core::scip::freshness::{input_digests, ScipInput};
+    let dir = tempfile::TempDir::new().unwrap();
+    let (project, graph_path) = project_with_graph(dir.path());
+    {
+        let store = GraphStore::open(&graph_path).unwrap();
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        conn.query(
+            "CREATE (:Module {id: 'a.rs', name: 'a', file: 'a.rs', language: 'rust', content_hash: 'x'})",
+        )
+        .unwrap();
+        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .stamp_scip_generation_conn(&conn, &lock, None)
+            .unwrap();
+        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+    }
+    let digests = input_digests(&[ScipInput {
+        file: "a.rs".to_string(),
+        language: "rust".to_string(),
+        content_hash: recorded_hash.to_string(),
+        enriched: 0,
+    }]);
+    infigraph_core::scip::record_scip_import_with_digest(
+        &project.join(".infigraph"),
+        "rust-analyzer",
+        42,
+        1,
+        digests.get("rust-analyzer").map(String::as_str),
+    );
+    let ctx = ctx_for(DoctorScope::Project(project), Registry::default());
+    check_scip_staleness(&ctx)
+        .into_iter()
+        .find(|r| r.name.contains("SCIP enrichment"))
+        .expect("the check is reported")
+}
+
+/// `doctor` and the daemon's trigger ask one question (`scip::freshness`):
+/// generations alone are not staleness.
+#[test]
+fn check_scip_staleness_passes_when_no_indexers_files_changed() {
+    let check = scip_check_with_a_ledger_for("x");
+    assert_eq!(check.status, CheckStatus::Pass, "{}", check.message);
+    assert!(check.message.contains("no indexer"), "{}", check.message);
+}
+
+#[test]
+fn check_scip_staleness_names_the_language_whose_files_changed() {
+    let check = scip_check_with_a_ledger_for("older");
+    assert_eq!(check.status, CheckStatus::Warn, "{}", check.message);
+    assert!(
+        check.message.contains("2 AST generations behind"),
+        "{}",
+        check.message
+    );
+    assert!(check.message.contains("rust"), "{}", check.message);
+}
+
 #[test]
 fn check_scip_staleness_passes_when_caught_up() {
     let dir = tempfile::TempDir::new().unwrap();

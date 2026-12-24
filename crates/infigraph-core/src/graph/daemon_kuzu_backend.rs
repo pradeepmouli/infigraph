@@ -218,6 +218,9 @@ impl GraphBackend for DaemonKuzuBackend {
     fn current_scip_generation(&self) -> Result<i64> {
         self.with_reader(|q| Ok(q.generation("scip_generation")))
     }
+    fn scip_inputs(&self) -> Result<Vec<crate::scip::freshness::ScipInput>> {
+        self.with_reader(|q| q.scip_inputs())
+    }
     fn get_file_hashes(&self) -> Result<HashMap<String, String>> {
         self.with_reader(|q| q.get_file_hashes())
     }
@@ -340,8 +343,17 @@ impl GraphBackend for DaemonKuzuBackend {
         extractions: &[FileExtraction],
         existing_hashes_empty: bool,
     ) -> Result<()> {
+        self.upsert_files_bulk_resolving(extractions, existing_hashes_empty, false)
+            .map(|_| ())
+    }
+    fn upsert_files_bulk_resolving(
+        &self,
+        extractions: &[FileExtraction],
+        existing_hashes_empty: bool,
+        only_changed: bool,
+    ) -> Result<Option<ResolveStats>> {
         if extractions.is_empty() {
-            return Ok(());
+            return Ok(Some(ResolveStats::default()));
         }
         match self.write_with_sidecar(
             "extractions.json",
@@ -349,10 +361,14 @@ impl GraphBackend for DaemonKuzuBackend {
             |extractions_path| crate::daemon_protocol::WriteRequest::UpsertFilesBulk {
                 extractions_path,
                 existing_hashes_empty,
+                only_changed,
+                resolve_too: true,
             },
             Self::BULK_WRITE_TIMEOUT,
         )? {
-            crate::daemon_protocol::WriteResult::Ok { .. } => Ok(()),
+            crate::daemon_protocol::WriteResult::Upserted { resolve, .. } => Ok(resolve),
+            // A daemon of a build that predates `resolve_too`.
+            crate::daemon_protocol::WriteResult::Ok { .. } => Ok(None),
             other => Err(Self::unexpected("UpsertFilesBulk", other)),
         }
     }

@@ -307,6 +307,25 @@ pub trait GraphBackend: Send + Sync {
         existing_hashes_empty: bool,
     ) -> Result<()>;
 
+    /// [`upsert_files_bulk`](Self::upsert_files_bulk) for a caller that then
+    /// resolves the calls of the same files. A backend whose write resolves
+    /// them anyway (the daemon's drain) returns the stats, and the caller must
+    /// not call [`resolve_calls`](Self::resolve_calls) for them again; `None`
+    /// means nothing was resolved.
+    ///
+    /// `only_changed`: these files are sent because their content differed
+    /// from the graph's, so one the graph holds by now may be skipped. `false`
+    /// rewrites every one of them, changed or not.
+    fn upsert_files_bulk_resolving(
+        &self,
+        extractions: &[FileExtraction],
+        existing_hashes_empty: bool,
+        _only_changed: bool,
+    ) -> Result<Option<ResolveStats>> {
+        self.upsert_files_bulk(extractions, existing_hashes_empty)?;
+        Ok(None)
+    }
+
     /// Remove a single file and all its symbols/edges from the graph.
     fn remove_file(&self, file: &str) -> Result<()>;
 
@@ -356,6 +375,13 @@ pub trait GraphBackend: Send + Sync {
     /// the generation counters above.
     fn distinct_languages(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
+    }
+
+    /// Every file as the SCIP indexers' inputs see it, for
+    /// `scip::freshness`. An error, not an empty list, where a backend keeps
+    /// no such record: "no files" would read as "nothing to enrich".
+    fn scip_inputs(&self) -> Result<Vec<crate::scip::freshness::ScipInput>> {
+        anyhow::bail!("this backend does not list its files as SCIP inputs")
     }
 
     /// Create a Repo node and link all File nodes to it via BELONGS_TO.

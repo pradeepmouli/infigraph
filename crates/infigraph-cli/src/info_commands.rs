@@ -619,6 +619,7 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
                                 label,
                                 hash,
                                 job.ast_generation,
+                                job.input_digests.get(label).map(String::as_str),
                             );
                             continue;
                         }
@@ -636,21 +637,21 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
                         eprintln!("[daemon] SCIP {label} import skipped: daemon shutting down");
                         continue;
                     }
-                    // #184: the trigger is a pure generation-drift test, so
-                    // the indexers re-run whether or not they produce
-                    // anything new. Hashing the output here buys the skip
-                    // the trigger can't: an unchanged `.scip` costs a parse
-                    // and a full document walk to discover it changes
-                    // nothing. `None` means the file couldn't be read, which
-                    // must import rather than skip -- and the generation
-                    // half of the check means a rebuilt graph never skips,
-                    // since its enrichment is genuinely gone.
+                    // #184: an unchanged `.scip` costs a parse and a full
+                    // document walk to discover it changes nothing. `None`
+                    // means the file couldn't be read, which must import
+                    // rather than skip; the generation half of the check
+                    // means a rebuilt graph never skips, since its enrichment
+                    // is genuinely gone; and the digest half means a file
+                    // written again since, which lost its enrichment, is not
+                    // skipped because the output happens to be the same.
                     let scip_hash = infigraph_core::scip::scip_output_hash(&scip_path);
                     if infigraph_core::scip::scip_import_should_skip(
                         &infigraph_dir,
                         label,
                         scip_hash,
                         job.scip_generation,
+                        job.input_digests.get(label).map(String::as_str),
                     ) {
                         let _ = std::fs::remove_file(&scip_path);
                         eprintln!(
@@ -690,6 +691,7 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
                                     label,
                                     hash,
                                     job.ast_generation,
+                                    stats.input_digest.as_deref(),
                                 );
                             }
                         }

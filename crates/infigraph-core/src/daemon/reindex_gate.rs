@@ -40,6 +40,9 @@ pub(crate) enum Admission {
 pub(crate) struct ReindexGate {
     /// `None`: no cap applies to this process.
     pool: Option<SlotPool>,
+    /// The machine's background-job pool, which bounds a rebuild together
+    /// with every other kind of heavy work. `None`: no cap.
+    jobs: Option<SlotPool>,
     /// When the rebuild now waiting first found no slot free.
     waiting_since: Option<Instant>,
     /// A faulted graph's rebuild is pending; it does not wait.
@@ -53,16 +56,22 @@ impl ReindexGate {
     ///
     /// [`with`]: ReindexGate::with
     pub(crate) fn machine() -> Self {
-        Self::with(if cfg!(test) {
-            None
-        } else {
-            SlotPool::full_reindexes()
-        })
+        if cfg!(test) {
+            return Self::with(None);
+        }
+        Self::with(SlotPool::full_reindexes()).within(SlotPool::background_jobs())
+    }
+
+    /// This gate, also bounded by the background-job pool.
+    pub(crate) fn within(mut self, jobs: Option<SlotPool>) -> Self {
+        self.jobs = jobs;
+        self
     }
 
     pub(crate) fn with(pool: Option<SlotPool>) -> Self {
         Self {
             pool,
+            jobs: None,
             waiting_since: None,
             recovery_pending: false,
             warned_unavailable: false,
@@ -78,14 +87,15 @@ impl ReindexGate {
 
     /// May a full reindex of `root` start at `now`?
     pub(crate) fn admit(&mut self, root: &Path, now: Instant) -> Admission {
-        let Some(pool) = &self.pool else {
+        if self.pool.is_none() && self.jobs.is_none() {
             return Admission::Go(None);
-        };
+        }
         if std::mem::take(&mut self.recovery_pending) {
             self.stopped_waiting(root);
             return Admission::Go(None);
         }
-        match pool.try_claim() {
+        let (claim, limit) = self.claim();
+        match claim {
             Ok(Some(slot)) => {
                 self.stopped_waiting(root);
                 Admission::Go(Some(slot))
@@ -102,10 +112,7 @@ impl ReindexGate {
                     return Admission::Go(None);
                 }
                 // `set` logs the first report of the episode itself.
-                degraded::live::set(
-                    root,
-                    DegradedMode::ReindexWaitingForSlot { limit: pool.max() },
-                );
+                degraded::live::set(root, DegradedMode::ReindexWaitingForSlot { limit });
                 Admission::Wait
             }
             // Fail open: a cap that cannot be read must not stop a rebuild.
@@ -120,6 +127,31 @@ impl ReindexGate {
                 Admission::Go(None)
             }
         }
+    }
+
+    /// One slot of each pool, or neither, without waiting; with how many long
+    /// jobs the pool that had none free allows.
+    fn claim(&self) -> (anyhow::Result<Option<Slot>>, usize) {
+        let mut held: Option<Slot> = None;
+        let pools = [
+            self.pool.as_ref().map(|p| (p.try_claim(), p.max())),
+            self.jobs
+                .as_ref()
+                .map(|p| (p.try_claim_long(), p.max_long())),
+        ];
+        for (claimed, limit) in pools.into_iter().flatten() {
+            match claimed {
+                Ok(Some(slot)) => {
+                    held = Some(match held.take() {
+                        Some(first) => first.and(slot),
+                        None => slot,
+                    })
+                }
+                // Dropping `held` gives the other pool's slot back.
+                other => return (other, limit),
+            }
+        }
+        (Ok(held), 0)
     }
 
     /// Nothing is waiting any more: the rebuild started, or its request was
@@ -247,6 +279,40 @@ mod tests {
         // A later request starts its own wait from when it first asks.
         let later = t0 + MAX_SLOT_WAIT;
         assert!(matches!(gate.admit(tmp.path(), later), Admission::Wait));
+    }
+
+    /// A rebuild needs a slot of both pools, and holds neither while it waits
+    /// for the other.
+    #[test]
+    fn a_rebuild_is_also_bounded_by_the_background_job_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reindexes = SlotPool::new(tmp.path().join("reindexes"), 1);
+        let jobs = SlotPool::new(tmp.path().join("jobs"), 2);
+        let mut gate = ReindexGate::with(Some(reindexes.clone())).within(Some(jobs.clone()));
+        let now = Instant::now();
+
+        // The one slot a long job may take is held by another project's.
+        let other = jobs.try_claim_long().unwrap().unwrap();
+        assert!(matches!(gate.admit(tmp.path(), now), Admission::Wait));
+        assert!(waiting(tmp.path()));
+        assert!(
+            reindexes.try_claim().unwrap().is_some(),
+            "a waiting rebuild kept the reindex slot"
+        );
+
+        drop(other);
+        let Admission::Go(Some(slot)) = gate.admit(tmp.path(), now) else {
+            panic!("both pools had room");
+        };
+        assert!(reindexes.try_claim().unwrap().is_none());
+        assert!(jobs.try_claim_long().unwrap().is_none());
+        assert!(
+            jobs.try_claim_short().unwrap().is_some(),
+            "a rebuild left no slot for other projects' edits"
+        );
+        drop(slot);
+        assert!(reindexes.try_claim().unwrap().is_some());
+        assert!(jobs.try_claim_long().unwrap().is_some());
     }
 
     #[test]

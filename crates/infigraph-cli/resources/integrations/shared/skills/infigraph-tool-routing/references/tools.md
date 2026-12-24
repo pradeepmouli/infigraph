@@ -26,7 +26,7 @@ Every tool the Infigraph MCP server advertises (101 in all), grouped by task. Re
 
 ### `search`
 
-PRIMARY: Unified search — finds symbols by name, meaning, or text pattern in one call. Runs keyword-hybrid (BM25+vector) AND semantic-hybrid AND a text search together: ranked symbols, plus every line containing the query under 'Text matches', each naming its enclosing symbol (symbols holding a match rank first). To enumerate every occurrence of a string or pattern (e.g. all call sites before a rename), set regex=true: all matching lines are listed, not just `limit`. Auto-escalates internally when results are weak — no need to retry with different tools. Use this INSTEAD OF grep/ripgrep/find for ALL search. Set scope='docs' for document-only search.
+PRIMARY: Unified search — finds symbols by name, meaning, or text pattern in one call. Runs keyword-hybrid (BM25+vector) AND semantic-hybrid AND a text search together: ranked symbols, plus every line containing the query under 'Text matches', each naming its enclosing symbol (symbols holding a match rank first). To enumerate every occurrence of a string or pattern (e.g. all call sites before a rename), set regex=true: all matching lines are listed, not just `limit`. Auto-escalates internally when results are weak — no need to retry with different tools. Use this INSTEAD OF grep/ripgrep/find for ALL search. Set scope='docs' for document-only search. In a linked git worktree pass its root as `path`: with none, the answer comes from the project this server started in.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|

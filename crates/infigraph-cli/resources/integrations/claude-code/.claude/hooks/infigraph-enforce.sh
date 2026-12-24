@@ -45,6 +45,9 @@ fi
 
 tool=$(echo "$input" | jq -r '.tool_name // empty')
 cwd=$(echo "$input" | jq -r '.cwd // empty')
+# What a relative path in a Bash command is relative to: the session's cwd,
+# unless the command begins by changing directory (see `leading_cd`).
+BASE=$cwd
 
 # Guard: only enforce in projects with a .infigraph directory
 [ -d "$cwd/.infigraph" ] || exit 0
@@ -70,22 +73,47 @@ deny() {
 routing="Which tool answers which question: the infigraph-tool-routing skill. If that tool is unavailable or errors, tell the user (e.g. to reconnect the infigraph MCP server with /mcp) -- do not work around this hook."
 search_hint="Use mcp__infigraph__search: ranked symbols plus every line containing the text; regex=true lists every matching line (e.g. all call sites)."
 
+# The project that holds the absolute path $1: the nearest ancestor of it below
+# $cwd that has its own `.infigraph/`, else $cwd. A linked worktree (sittir's
+# scratchpad/wt-*) is a project of its own with its own index, yet the
+# session's cwd is usually the main checkout, which git-ignores it: judged
+# against $cwd, every file in it was "git-ignored" and so exempt from the Read,
+# test-file and search checks, which is where the work happens.
+project_root_of() {
+  d=$1
+  while :; do
+    case "$d" in "$cwd"/*) ;; *) break ;; esac
+    [ -d "$d/.infigraph" ] && { printf '%s' "$d"; return 0; }
+    parent=$(dirname -- "$d")
+    [ "$parent" = "$d" ] && break
+    d=$parent
+  done
+  printf '%s' "$cwd"
+}
+
 # Whether $1 (an absolute path) lies where infigraph indexes no code: outside
 # the project, in a directory infigraph skips, or git-ignored (approximates
 # .gitignore; .infigraphignore is not covered). The hook nudges rather than
 # gates, so anything it cannot place inside indexed code is allowed (#76).
+# "The project" is the one holding the path (`project_root_of`), so a file in
+# a worktree is judged by the worktree's own ignore rules.
 outside_indexed_code() {
   case "$1" in
     "$cwd"|"$cwd"/*) ;;
     *) return 0 ;;
   esac
-  case "${1#"$cwd"/}" in
+  root=$(project_root_of "$1")
+  case "$1" in
+    "$root"|"$root"/*) ;;
+    *) return 0 ;;
+  esac
+  case "${1#"$root"/}" in
     .infigraph|.infigraph/*|*/.infigraph/*|.claude|.claude/*|*/.claude/*|node_modules|node_modules/*|*/node_modules/*|__pycache__/*|*/__pycache__/*|.tox/*|*/.tox/*|.git|.git/*|*/.git/*)
       return 0 ;;
   esac
   command -v git >/dev/null 2>&1 &&
-    git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
-    git -C "$cwd" check-ignore -q "$1" 2>/dev/null
+    git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+    git -C "$root" check-ignore -q "$1" 2>/dev/null
 }
 
 # Whether $1 is source code infigraph extracts symbols from, judged by its
@@ -177,7 +205,7 @@ search_reaches_code() {
   fi
   for p in "${OPS[@]}"; do
     case "$p" in "~"|"~/"*) p="$HOME${p#"~"}" ;; esac
-    case "$p" in /*) abs=$p ;; .) abs=$cwd ;; *) abs="$cwd/${p#./}" ;; esac
+    case "$p" in /*) abs=$p ;; .) abs=$BASE ;; *) abs="$BASE/${p#./}" ;; esac
     abs=${abs%/}
     outside_indexed_code "$abs" && continue
     case "$p" in
@@ -202,7 +230,7 @@ names_only_files() {
   for p in "${OPS[@]}"; do
     case "$p" in *[\*\?\[]*) return 1 ;; esac
     case "$p" in "~"|"~/"*) p="$HOME${p#"~"}" ;; esac
-    case "$p" in /*) abs=$p ;; *) abs="$cwd/${p#./}" ;; esac
+    case "$p" in /*) abs=$p ;; *) abs="$BASE/${p#./}" ;; esac
     abs=${abs%/}
     [ -d "$abs" ] && return 1
     if [ ! -e "$abs" ]; then
@@ -460,6 +488,22 @@ strip_unexecuted_text() {
   '
 }
 
+# The directory a command begins by changing to, as an absolute path, or $cwd
+# when it does not, or when the directory cannot be told (a variable, a
+# command substitution, a missing directory): `cd W && grep -rn x .` searches W.
+leading_cd() {
+  dir=$(printf '%s\n' "$1" | sed -nE "s/^[[:space:]]*cd[[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];&|]+)[[:space:]]*(&&|;).*/\1/p" | head -1)
+  dir=${dir#[\"\']}; dir=${dir%[\"\']}
+  case "$dir" in
+    "") printf '%s' "$cwd"; return 0 ;;
+    *'$'*|*'`'*) printf '%s' "$cwd"; return 0 ;;
+    "~"|"~/"*) dir="$HOME${dir#"~"}" ;;
+  esac
+  case "$dir" in /*) ;; *) dir="$cwd/${dir#./}" ;; esac
+  dir=${dir%/}
+  [ -d "$dir" ] && printf '%s' "$dir" || printf '%s' "$cwd"
+}
+
 case "$tool" in
   Grep)
     # The Grep tool: path, glob and type say what it reaches (no path: the
@@ -478,6 +522,9 @@ EOF_GREP_FIELDS
     ;;
   Bash)
     cmd=$(echo "$input" | jq -r '.tool_input.command // empty')
+    # `cd <dir> && ...` / `cd <dir>; ...` first: relative paths in the rest of
+    # the command are relative to <dir> (a worktree, usually).
+    BASE=$(leading_cd "$cmd")
     # Only look at grep/rg-family tools when NOT immediately preceded by a
     # pipe -- `cmd 2>&1 | grep -iE "error"` or `cmd |& rg warn` filters another
     # command's output; a bare/leading grep call may be a code search. `|&` is
@@ -501,7 +548,7 @@ EOF_GREP_FIELDS
         awk '{for (i = 2; i <= NF; i++) { if ($i ~ /^[-(!]/) exit; print $i }}')
       [ -n "$find_paths" ] || find_paths=.
       while IFS= read -r p; do
-        case "$p" in /*) abs=$p ;; .) abs=$cwd ;; *) abs="$cwd/${p#./}" ;; esac
+        case "$p" in /*) abs=$p ;; .) abs=$BASE ;; *) abs="$BASE/${p#./}" ;; esac
         outside_indexed_code "${abs%/}" ||
           deny "BLOCKED: Use mcp__infigraph__list_files instead of find -name. $routing"
       done <<EOF_FIND_PATHS

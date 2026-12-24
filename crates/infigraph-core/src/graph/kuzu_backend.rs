@@ -1,5 +1,6 @@
 use super::gated::GatedConnection;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -13,6 +14,7 @@ use super::backend::{
     TaintFlowEdge,
 };
 use super::queries::GraphQuery;
+use super::scip_carry::ScipCarry;
 use super::scope::Scope;
 use super::store::GraphStore;
 use super::store_util::IncomingEdges;
@@ -344,6 +346,29 @@ impl GraphBackend for KuzuBackend {
             }
         }
 
+        // A file the graph already holds with this content, whole and enriched,
+        // is left as it is: writing its rows again would put back the same AST
+        // rows and drop what `ScipCarry` cannot place (a SCIP symbol with no
+        // owner in the file). The bulk write still counts as one generation
+        // below.
+        let whole = if existing_hashes_empty {
+            HashSet::new()
+        } else {
+            self.unchanged_enriched_files(extractions)
+        };
+        let to_write: Cow<'_, [FileExtraction]> = if whole.is_empty() {
+            Cow::Borrowed(extractions)
+        } else {
+            let changed = extractions.iter().filter(|e| !whole.contains(&e.file));
+            Cow::Owned(changed.cloned().collect())
+        };
+        let extractions: &[FileExtraction] = &to_write;
+        if extractions.is_empty() {
+            let conn = self.store.connection()?;
+            self.store.bump_ast_generation_conn(&conn, &write_lock)?;
+            return Ok(());
+        }
+
         let use_csv = existing_hashes_empty || extractions.len() > 100;
         let batch = extractions.len() as u64;
 
@@ -366,11 +391,17 @@ impl GraphBackend for KuzuBackend {
                 .fold_before_copy()
                 .map_err(|refusal| anyhow::anyhow!(refusal.message()))?;
         }
-        let incoming = if existing_hashes_empty {
-            IncomingEdges::default()
+        // So is what a SCIP import put on the symbols this batch leaves
+        // unchanged (see `ScipCarry`).
+        let (incoming, scip) = if existing_hashes_empty {
+            Default::default()
         } else {
             let files: Vec<&str> = extractions.iter().map(|e| e.file.as_str()).collect();
-            IncomingEdges::capture(&self.store.connection()?, &files, self.scope)?
+            let conn = self.store.connection()?;
+            (
+                IncomingEdges::capture(&conn, &files, self.scope)?,
+                ScipCarry::capture(&conn, extractions, self.scope)?,
+            )
         };
 
         if use_csv {
@@ -388,8 +419,11 @@ impl GraphBackend for KuzuBackend {
             drop(conn);
             let _phase = crate::write_phase::enter(&"bulk-index: restore incoming edges", batch);
             self.store
-                .transaction(|conn| incoming.restore(conn))
-                .context("restoring the edges into the replaced symbols")?;
+                .transaction(|conn| {
+                    scip.restore(conn)?;
+                    incoming.restore(conn)
+                })
+                .context("restoring the SCIP data of the replaced symbols")?;
         } else {
             // Per-file UNWIND path for small incremental updates. The gate
             // re-runs the growth check every few files (#132 gap 1): the
@@ -408,6 +442,7 @@ impl GraphBackend for KuzuBackend {
                             self.scope,
                         )?;
                     }
+                    scip.restore(conn)?;
                     incoming.restore(conn)
                 })
                 .context("index transaction for the incremental batch")?;
@@ -457,6 +492,11 @@ impl GraphBackend for KuzuBackend {
             .filter_map(|r| r.into_iter().next())
             .filter(|l| !l.is_empty())
             .collect())
+    }
+
+    fn scip_inputs(&self) -> Result<Vec<crate::scip::freshness::ScipInput>> {
+        let conn = self.store.connection()?;
+        GraphQuery::new(&conn, self.scope).scip_inputs()
     }
 
     fn derive_tested_by_edges(&self, _changed_files: Option<&[&str]>) -> Result<usize> {
@@ -856,6 +896,28 @@ impl GraphBackend for KuzuBackend {
 const GROWTH_CHECK_EVERY_FILES: usize = 25;
 
 impl KuzuBackend {
+    /// The files of `extractions` whose rows a write would only put back: the
+    /// graph holds the same content hash, and the file whole and with SCIP data
+    /// on it (`GraphQuery::whole_enriched_files`). A file SCIP never touched
+    /// has nothing to lose and is written as always. A failed read answers
+    /// none.
+    fn unchanged_enriched_files(&self, extractions: &[FileExtraction]) -> HashSet<String> {
+        let find = || -> Result<HashSet<String>> {
+            let stored = self.get_file_hashes()?;
+            let same: Vec<&str> = extractions
+                .iter()
+                .filter(|e| stored.get(&e.file) == Some(&e.content_hash))
+                .map(|e| e.file.as_str())
+                .collect();
+            let conn = self.store.connection()?;
+            GraphQuery::new(&conn, self.scope).whole_enriched_files(&same)
+        };
+        find().unwrap_or_else(|e| {
+            eprintln!("warning: could not look for unchanged files; writing them all: {e:#}");
+            HashSet::new()
+        })
+    }
+
     /// Delete all graph data for the given files. Caller manages the transaction.
     fn delete_files_data(
         &self,

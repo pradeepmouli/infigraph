@@ -1487,8 +1487,9 @@ const SCIP_STALENESS_CATEGORY: &str = "scip-staleness";
 
 /// R3.3.4 (docs/DESIGN-hardening.md §3.3.4): compares a project's AST vs.
 /// SCIP generation counters (see `GraphStore::current_ast_generation`/
-/// `current_scip_generation`) and warns when SCIP enrichment has fallen
-/// behind the live-watched graph -- the watcher's incremental reindex is
+/// `current_scip_generation`) and, where they differ, asks
+/// `scip::freshness::behind` which indexers' files changed; it warns when SCIP
+/// enrichment has fallen behind the live-watched graph -- the watcher's incremental reindex is
 /// AST-only, so this drift is otherwise silent.
 ///
 /// `scip_generation == 0` means SCIP enrichment has never run for this
@@ -1509,16 +1510,12 @@ fn check_one_project_scip_staleness(project_path: &Path) -> Option<CheckResult> 
         return None;
     }
     let observed = crate::graph::observe::ObservedGraph::open(project_path, &graph_path).ok()?;
-    let (ast_gen, scip_gen, languages) = observed
+    let (ast_gen, scip_gen, inputs) = observed
         .with_query(|q| {
-            let in_view = q.scope().holds("m");
             (
                 q.generation("ast_generation"),
                 q.generation("scip_generation"),
-                q.raw_query(&format!(
-                    "MATCH (m:Module) WHERE {in_view} RETURN DISTINCT m.language"
-                ))
-                .unwrap_or_default(),
+                q.scip_inputs().unwrap_or_default(),
             )
         })
         .ok()?;
@@ -1528,9 +1525,9 @@ fn check_one_project_scip_staleness(project_path: &Path) -> Option<CheckResult> 
     }
 
     let label = format!("{}: SCIP enrichment", project_path.display());
-    let detected: std::collections::HashSet<String> = languages
-        .into_iter()
-        .filter_map(|r| r.into_iter().next())
+    let detected: std::collections::HashSet<String> = inputs
+        .iter()
+        .map(|input| input.language.clone())
         .filter(|l| !l.is_empty())
         .collect();
     if !crate::scip_switch::enrichment_applies(project_path, &detected) {
@@ -1543,12 +1540,27 @@ fn check_one_project_scip_staleness(project_path: &Path) -> Option<CheckResult> 
         ));
     }
     if scip_gen < ast_gen {
+        // The generations say when to look; the files say whether anything is
+        // out of date (`scip::freshness`, the daemon's own question). A graph
+        // that lists no file has only the generations to go by.
+        let stale = crate::scip::freshness::behind(project_path, &inputs);
+        if !inputs.is_empty() && stale.indexers.is_empty() {
+            return Some(CheckResult::pass(
+                SCIP_STALENESS_CATEGORY,
+                label,
+                "up to date: no indexer's files changed since its last import",
+            ));
+        }
         let behind = ast_gen - scip_gen;
+        let languages = match stale.describe() {
+            of if of.is_empty() => of,
+            of => format!(" for {of}"),
+        };
         Some(CheckResult::warn(
             SCIP_STALENESS_CATEGORY,
             label,
             format!(
-                "SCIP enrichment is {behind} AST generation{} behind the live graph -- \
+                "SCIP enrichment is {behind} AST generation{} behind the live graph{languages} -- \
                  INHERITS edges and other compiler-verified data may be out of date",
                 if behind == 1 { "" } else { "s" }
             ),
