@@ -20,6 +20,7 @@ pub mod query_exec;
 pub mod remote_exec;
 pub mod rows;
 pub(crate) mod schema;
+mod scip_carry;
 mod session_store;
 mod shared;
 pub mod store;

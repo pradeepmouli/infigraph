@@ -218,8 +218,9 @@ pub fn deprecated_daemon_idle_keys(layers: &[&toml_edit::Item]) -> Vec<(String, 
     found
 }
 
-/// The pure decision behind R3.3.4a's automatic SCIP re-enrichment: is the
-/// graph's SCIP data stale enough to re-run the indexers *now*?
+/// The generation half of R3.3.4a's automatic SCIP re-enrichment: has the graph
+/// moved far enough to look at its files *now*? Which indexers then run, if
+/// any, is `scip::freshness::behind`'s answer.
 ///
 /// - `threshold == 0` disables the feature.
 /// - `scip_generation <= 0` means SCIP has never run on this graph
@@ -231,8 +232,8 @@ pub fn deprecated_daemon_idle_keys(layers: &[&toml_edit::Item]) -> Vec<(String, 
 ///   indexers are missing or whose import keeps failing would re-run
 ///   minutes of external indexers on every check interval for as long as
 ///   the user keeps editing, since a failed attempt never stamps
-///   `scip_generation`. (A successful one does, so this gate only ever
-///   bites after a failure.)
+///   `scip_generation`. A look that found no indexer behind is recorded
+///   the same way: nothing was enriched, so nothing moved the stamp.
 pub(crate) fn scip_enrichment_due(
     ast_generation: i64,
     scip_generation: i64,
@@ -350,11 +351,26 @@ mod revision_replay_tests {
 /// rather than at import time on purpose: by the time minutes of indexer
 /// work finish, a rebuild may have reset it, and that reset is exactly the
 /// signal that a skip would be unsafe.
+///
+/// `input_digests` is each indexer's inputs in the graph at that same moment
+/// (`scip::freshness`): what an indexer that finds nothing to import is settled
+/// with, and what says whether an unchanged output may be skipped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScipEnrichJob {
     pub languages: Vec<String>,
     pub ast_generation: i64,
     pub scip_generation: i64,
+    pub input_digests: crate::scip::freshness::InputDigests,
+}
+
+/// `ScipEnrichJob::input_digests` for the graph `prism` holds. Empty when they
+/// cannot be read, which costs a record or a skipped import, never a run.
+fn scip_input_digests(prism: &CodeIndex) -> crate::scip::freshness::InputDigests {
+    prism
+        .backend()
+        .and_then(|b| b.scip_inputs().ok())
+        .map(|inputs| crate::scip::freshness::input_digests(&inputs))
+        .unwrap_or_default()
 }
 
 /// Starts SCIP enrichment as its own background task on `drain_rt`. The
@@ -1753,6 +1769,7 @@ where
                             languages,
                             ast_generation,
                             scip_generation,
+                            input_digests: scip_input_digests(&prism),
                         },
                         coordinator_port::WriteSubmitter::new(port.clone()),
                     ));
@@ -1819,7 +1836,28 @@ where
                                             last,
                                             scip_staleness_threshold,
                                         ) {
-                                            Some((ast, scip, false, backend.distinct_languages()))
+                                            let languages = backend.scip_inputs().map(|inputs| {
+                                                let behind =
+                                                    crate::scip::freshness::behind(root, &inputs);
+                                                if !inputs.is_empty() && behind.languages.is_empty()
+                                                {
+                                                    // Recorded like an attempt: the next look,
+                                                    // and the next such line, wait for another
+                                                    // threshold of writes.
+                                                    *last_scip_attempt_ast_generation
+                                                        .lock()
+                                                        .unwrap() = Some(ast);
+                                                    eprintln!(
+                                                        "[daemon] SCIP enrichment is {} AST \
+                                                         generations behind (threshold {}), but no \
+                                                         indexer's files changed; nothing to re-run",
+                                                        ast - scip,
+                                                        scip_staleness_threshold,
+                                                    );
+                                                }
+                                                behind.languages
+                                            });
+                                            Some((ast, scip, false, languages))
                                         } else if revision_replay_due(
                                             ast,
                                             last,
@@ -1889,13 +1927,14 @@ where
                                         languages,
                                         ast_generation: ast,
                                         scip_generation: scip,
+                                        input_digests: scip_input_digests(&prism),
                                     },
                                     coordinator_port::WriteSubmitter::new(port.clone()),
                                 ));
                             }
-                            // An empty graph has nothing to enrich; leave the
-                            // retry gate alone so a later populated graph gets
-                            // its chance.
+                            // Nothing behind (said above), or an empty graph:
+                            // that one leaves the retry gate alone, so a later
+                            // populated graph gets its chance.
                             Some((_, _, _, Ok(_))) => {}
                             Some((_, _, _, Err(e))) => {
                                 eprintln!(

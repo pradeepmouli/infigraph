@@ -513,6 +513,75 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             .collect())
     }
 
+    /// Every file as the SCIP indexers' inputs see it (`scip::freshness`): its
+    /// language and content hash, and whether a symbol of it carries a SCIP
+    /// moniker. That last one tells a file SCIP enriched from one whose rows
+    /// were written again since, because a rewrite starts from the AST alone.
+    pub fn scip_inputs(&self) -> Result<Vec<crate::scip::freshness::ScipInput>> {
+        let enriched: std::collections::HashMap<String, usize> = self
+            .raw_query("MATCH (s:Symbol) WHERE s.scip_id <> '' RETURN s.file, count(s)")?
+            .into_iter()
+            .filter_map(|r| Some((r.first()?.clone(), r.get(1)?.parse().ok()?)))
+            .collect();
+        let rows = self.raw_query("MATCH (m:Module) RETURN m.file, m.language, m.content_hash")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| <[String; 3]>::try_from(r).ok())
+            .map(
+                |[file, language, content_hash]| crate::scip::freshness::ScipInput {
+                    enriched: enriched.get(&file).copied().unwrap_or(0),
+                    file,
+                    language,
+                    content_hash,
+                },
+            )
+            .collect())
+    }
+
+    /// Those of `files` that hold SCIP data on a symbol and at least as many
+    /// symbols as they were written with (`File.symbol_count`): a write that
+    /// failed half way leaves fewer.
+    pub fn whole_enriched_files(
+        &self,
+        files: &[&str],
+    ) -> Result<std::collections::HashSet<String>> {
+        if files.is_empty() {
+            return Ok(Default::default());
+        }
+        let list: Vec<String> = files
+            .iter()
+            .map(|f| format!("'{}'", crate::escape_str(f)))
+            .collect();
+        let list = list.join(", ");
+        let per_file = |query: String| -> Result<std::collections::HashMap<String, i64>> {
+            Ok(self
+                .raw_query(&query)?
+                .into_iter()
+                .filter_map(|r| Some((r.first()?.clone(), r.get(1)?.parse().ok()?)))
+                .collect())
+        };
+        let enriched = per_file(format!(
+            "MATCH (s:Symbol) WHERE s.file IN [{list}] AND s.scip_id <> '' \
+             RETURN s.file, count(s)"
+        ))?;
+        if enriched.is_empty() {
+            return Ok(Default::default());
+        }
+        let held = per_file(format!(
+            "MATCH (s:Symbol) WHERE s.file IN [{list}] RETURN s.file, count(s)"
+        ))?;
+        let written = per_file(format!(
+            "MATCH (f:File) WHERE f.id IN [{list}] RETURN f.id, f.symbol_count"
+        ))?;
+        Ok(enriched
+            .into_keys()
+            .filter(|file| match (held.get(file), written.get(file)) {
+                (Some(held), Some(written)) => held >= written,
+                _ => false,
+            })
+            .collect())
+    }
+
     /// Every symbol as `(name, id, file, kind)` -- used by resolve_calls.
     pub fn get_all_symbols(&self) -> Result<Vec<(String, String, String, String)>> {
         let rows = self.raw_query("MATCH (s:Symbol) RETURN s.name, s.id, s.file, s.kind")?;
