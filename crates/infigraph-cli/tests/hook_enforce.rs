@@ -260,6 +260,115 @@ fn a_read_is_denied_for_source_code_and_allowed_for_everything_else() {
     }
 }
 
+/// The checkout `git-ignores` `scratchpad/`, as sittir's does, and holds one
+/// linked worktree with an index of its own (`scratchpad/wt-a`) and one
+/// ignored directory with none (`scratchpad/notes`). The session's cwd is the
+/// checkout, which is where Claude Code stays however a command changes
+/// directory.
+fn with_worktree(f: &Fixture) -> PathBuf {
+    let git = |dir: &Path, args: &[&str]| {
+        let ok = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?} in {}", dir.display());
+    };
+    git(&f.root, &["init", "-q"]);
+    std::fs::write(f.root.join(".gitignore"), "scratchpad/\n").unwrap();
+    let wt = f.root.join("scratchpad/wt-a");
+    for rel in [
+        "src/lib.rs",
+        "tests/helper.rs",
+        "README.md",
+        "target/gen.rs",
+    ] {
+        let path = wt.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "fn f() {}\n").unwrap();
+    }
+    std::fs::create_dir_all(wt.join(".infigraph")).unwrap();
+    git(&wt, &["init", "-q"]);
+    std::fs::write(wt.join(".gitignore"), "target/\n").unwrap();
+    let notes = f.root.join("scratchpad/notes/scratch.rs");
+    std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    std::fs::write(notes, "fn g() {}\n").unwrap();
+    wt
+}
+
+/// A worktree the main checkout git-ignores is a project of its own: what the
+/// hook holds in the checkout it holds there too, judged by the worktree's
+/// own ignore rules, while an ignored directory with no index stays exempt.
+#[test]
+fn a_linked_worktree_with_its_own_index_is_held_like_the_project() {
+    if !have("jq") || !have("git") {
+        eprintln!("skipped: jq or git is not installed");
+        return;
+    }
+    let f = Fixture::new();
+    let wt = with_worktree(&f);
+
+    // Source in the worktree: a Read is denied, a test is held.
+    assert!(f.denies("Read", &wt.join("src/lib.rs")), "worktree code");
+    assert!(
+        f.denies("Write", &wt.join("tests/helper.rs")),
+        "worktree test"
+    );
+    // Not code, or ignored by the worktree's own rules.
+    assert!(!f.denies("Read", &wt.join("README.md")));
+    assert!(
+        !f.denies("Read", &wt.join("target/gen.rs")),
+        "ignored in wt"
+    );
+    assert!(!f.denies("Read", &wt.join(".infigraph/x.rs")));
+    // An ignored directory with no index of its own stays exempt.
+    assert!(!f.denies("Read", &f.root.join("scratchpad/notes/scratch.rs")));
+}
+
+/// A search in the worktree, named by an absolute path or reached with a
+/// leading `cd`, is answered like one in the project.
+#[test]
+fn a_search_in_a_linked_worktree_is_rewritten_like_one_in_the_project() {
+    if !have("jq") || !have("git") {
+        eprintln!("skipped: jq or git is not installed");
+        return;
+    }
+    let f = Fixture::new();
+    let wt = with_worktree(&f);
+    let wt = wt.display();
+
+    for cmd in [
+        format!("grep -rn foo {wt}/src"),
+        format!("cd {wt} && grep -rn foo ."),
+        format!("cd '{wt}'; rg foo"),
+        format!("cd {wt} && grep -rn foo src"),
+    ] {
+        match f.bash(&cmd) {
+            Answer::Rewritten(new) => {
+                assert!(new.contains("infigraph grep"), "{cmd} -> {new}");
+                assert!(!new.contains("&& grep") && !new.contains("; rg"), "{new}");
+            }
+            other => panic!("{cmd} should be rewritten, got {other:?}"),
+        }
+    }
+    // Where the ignored directory has no index, and in a directory the
+    // worktree itself ignores, a search runs as written.
+    for cmd in [
+        "grep -rn foo scratchpad/notes".to_string(),
+        format!("cd {wt} && grep -rn foo target"),
+        "cd $SOMEWHERE && grep -rn foo scratchpad/notes".to_string(),
+    ] {
+        assert_eq!(f.bash(&cmd), Answer::AsWritten, "{cmd}");
+    }
+    // `find -name` over the worktree is denied like one over the project.
+    assert!(matches!(
+        f.bash(&format!("find {wt}/src -name '*.rs'")),
+        Answer::Denied(_)
+    ));
+}
+
 /// A grep, rg or Grep-tool call is denied only where it can reach source code
 /// infigraph indexes: a source file or a directory inside the project, the
 /// project tree by default, or a target the hook cannot determine. Docs,

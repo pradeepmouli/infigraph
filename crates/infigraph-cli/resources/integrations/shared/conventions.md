@@ -3,6 +3,8 @@
 
 ### Before you change code
 - **Before editing a function:** `get_doc_context` returns its source, callers and callees in one call.
+- **In a linked worktree:** pass `path` = the worktree root on every Infigraph call; with none, the answer comes from the project the server started in, not the worktree you are editing.
+- **Editing by script** (`sed -i`, perl, python) or renaming: `find_all_references` / `trace_callers` first for what uses the symbol, not `grep -n <name>`.
 - **Before refactoring:** `find_all_references` for every place that names the symbol; before changing what it does or its signature, `transitive_impact` for everything reached through its callers. For "who calls this?" alone, `trace_callers`. Never grep for callers, and never trace call chains by hand.
 - **Git changes:** `detect_changes` maps a diff to the symbols it touches and what depends on them.
 

@@ -19,6 +19,8 @@
 
 **Text.** `search` returns ranked symbols *and* every line containing the query under "Text matches", each naming the symbol it sits in; symbols holding a match rank first. With `regex=true` the query is a regex and every matching line is listed, not just the top `limit` — that is how to enumerate. `search` does not surface constants; `get_symbols_in_file` lists them with line numbers.
 
+**Linked worktrees.** A linked git worktree (`scratchpad/wt-<name>`) is its own project with its own index, and the server cannot see which directory a session works in. Pass `path` = the worktree's root on every call made about it; a call with no `path` answers from the project the server started in (usually the main checkout), whose files differ, and says so in a footer. Before you edit code by script (`sed -i`, perl, python) or rename a symbol, ask `find_all_references` / `trace_callers` for what uses it, not `grep -n <name>`.
+
 ## Infigraph CLI — project lifecycle (run with Bash)
 
 MCP tools answer questions about code; these commands manage the index and its processes. Run them from the project root.
