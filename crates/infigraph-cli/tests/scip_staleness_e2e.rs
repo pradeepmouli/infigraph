@@ -3,8 +3,9 @@
 //! A real daemon, a Python and a Go file, and a fake `scip-python` and
 //! `scip-go` that count their runs and write an index defining their file's one
 //! function. The staleness check runs every second at a threshold of 2
-//! generations, so every write below is enough to be looked at; what each
-//! indexer has read, not how often the graph was written, decides who runs.
+//! generations, so two changes to the graph are enough to be looked at; what
+//! each indexer has read, not how often the graph was written, decides who
+//! runs.
 
 #![cfg(unix)]
 
@@ -190,18 +191,26 @@ fn the_daemon_runs_only_the_indexers_whose_files_changed() {
     );
     assert_eq!(counts(), (1, 1), "log:\n{}", said());
 
-    // The same bytes, written again: looked at, and nothing runs. Quiet follows
-    // each write, because the daemon does not look while writes keep coming:
-    // one a second left a slow machine no idle moment to look in.
+    // The same bytes, written again, never reach the graph (an unchanged file
+    // is not rewritten), so no indexer is asked to run.
+    std::fs::write(root.join("hello.py"), PY).unwrap();
+    std::fs::write(root.join("serve.go"), GO).unwrap();
+
+    // What makes the daemon look is the graph moving, and a file neither
+    // indexer reads moves it as well as any: two real changes to a YAML file
+    // (no indexer serves it) are two generations, the threshold. It looks, and
+    // finds that nothing either indexer read has changed. Each `edit` waits
+    // until the graph holds its content, which leaves the quiet the check
+    // needs: the daemon does not look while writes keep coming.
     let nothing = "no indexer's files changed";
-    for _ in 0..6 {
-        std::fs::write(root.join("hello.py"), PY).unwrap();
-        std::fs::write(root.join("serve.go"), GO).unwrap();
-        if eventually(Duration::from_secs(15), || said().contains(nothing)) {
-            break;
-        }
+    for n in 0..2 {
+        edit(root, h, "settings.yaml", &format!("key: {n}\n"));
     }
-    assert!(said().contains(nothing), "never looked; log:\n{}", said());
+    assert!(
+        eventually(Duration::from_secs(60), || said().contains(nothing)),
+        "never looked; log:\n{}",
+        said()
+    );
     assert_eq!(counts(), (1, 1), "log:\n{}", said());
 
     // A Python edit runs the Python indexer, and only that one.
