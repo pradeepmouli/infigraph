@@ -40,6 +40,9 @@ use infigraph_core::CodeIndex;
 
 /// In every id of the twin and the far view, and in every name and path of the far view.
 pub const MARKER: &str = "zz_foreign";
+/// The one symbol of view A that carries a SCIP moniker, and its file.
+pub const ENRICHED_SYMBOL: &str = "app/helpers.py::double";
+pub const ENRICHED_FILE: &str = "app/helpers.py";
 
 /// The prefix of every id in the twin view.
 pub const TWIN_ID: &str = "zz_foreign/twin/";
@@ -190,6 +193,7 @@ pub fn build_view_a() -> TwoViews {
     index.index().unwrap();
     enrich(&index, dir.path());
     drop(index);
+    mark_enriched(dir.path());
 
     TwoViews {
         dir,
@@ -238,6 +242,29 @@ fn write_project(root: &Path) {
     write(
         "package.json",
         "{\n  \"name\": \"p\",\n  \"dependencies\": {\"left-pad\": \"1.0.0\"},\n  \"devDependencies\": {\"vitest\": \"2.0.0\"}\n}\n",
+    );
+}
+
+/// A SCIP moniker on one symbol of view A, as an import leaves one, so the reads that
+/// count enriched symbols have one to count. The copies of the other views carry it too.
+fn mark_enriched(root: &Path) {
+    let graph = root.join(".infigraph").join(names::STEM);
+    let store = GraphStore::open(&graph).unwrap();
+    let conn = store.connection().unwrap();
+    let exec = LocalExec::new(&conn);
+    run(
+        &exec,
+        &format!(
+            "MATCH (s:Symbol) WHERE s.id = '{ENRICHED_SYMBOL}' AND s.views = 1 \
+             SET s.scip_id = 'scip-python python p 1.0 `app.helpers`/double().'"
+        ),
+    );
+    assert_eq!(
+        count(
+            &exec,
+            "MATCH (s:Symbol) WHERE s.scip_id <> '' AND s.views = 1 RETURN count(s)"
+        ),
+        1
     );
 }
 

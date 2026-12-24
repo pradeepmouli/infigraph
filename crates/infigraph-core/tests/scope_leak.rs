@@ -16,7 +16,9 @@ use std::fmt::Debug;
 use std::path::Path;
 
 use common::two_views::{self, TwoViews, MARKER};
-use infigraph_core::graph::{GraphBackend, KuzuBackend, Scope, SCOPED_NODE_TABLES};
+use infigraph_core::graph::{
+    GraphBackend, GraphQuery, GraphStore, KuzuBackend, Scope, SCOPED_NODE_TABLES,
+};
 use infigraph_core::CodeIndex;
 
 /// What a read is called with: view A's symbols and files, and the ids and paths their
@@ -231,6 +233,7 @@ const READS: &[(&str, Entry)] = &[
     ("upsert_similar_edge", WRITE),
     ("upsert_file", WRITE),
     ("upsert_files_bulk", WRITE),
+    ("upsert_files_bulk_resolving", WRITE),
     ("remove_file", WRITE),
     ("derive_tested_by_edges", WRITE),
     ("clear_all_data", WRITE),
@@ -246,6 +249,7 @@ const READS: &[(&str, Entry)] = &[
         "distinct_languages",
         Read(|b, _| all(b.distinct_languages())),
     ),
+    ("scip_inputs", Read(|b, _| all(b.scip_inputs()))),
     ("upsert_repo", WRITE),
     ("repo_filter", NotARead("the handle's own setting")),
     ("write_calls_service_edges", WRITE),
@@ -272,6 +276,10 @@ const QUERY_ONLY: &[(&str, &str)] = &[
     (
         "generation",
         "a counter of the store: see current_ast_generation",
+    ),
+    (
+        "whole_enriched_files",
+        "read by the bulk write alone: see the_bulk_write_finds_enriched_files_of_its_own_view_only",
     ),
 ];
 
@@ -421,6 +429,30 @@ fn each_view_reads_its_own_rows() {
         far.iter().all(|id| id.starts_with(two_views::FAR_ID)),
         "{far:?}"
     );
+}
+
+/// The bulk write leaves alone a file that is whole and carries SCIP data
+/// (`GraphQuery::whole_enriched_files`). A view with no row of the file has to write it:
+/// a look that forgets the view finds view A's rows and skips the write.
+#[test]
+fn the_bulk_write_finds_enriched_files_of_its_own_view_only() {
+    let views = two_views::build_copies_only();
+    let store = GraphStore::open_read_only(&views.graph_path()).unwrap();
+    let conn = store.connection().unwrap();
+    let files = views.files();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let found = |scope: Scope| {
+        let mut found: Vec<String> = GraphQuery::new(&conn, scope)
+            .whole_enriched_files(&files)
+            .unwrap()
+            .into_iter()
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(views.a), [two_views::ENRICHED_FILE]);
+    let empty_view = Scope::of_view(3).unwrap();
+    assert_eq!(found(empty_view), Vec::<String>::new());
 }
 
 /// A write as view A removes and replaces view A's rows only. The twin has the same
