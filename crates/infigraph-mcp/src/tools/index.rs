@@ -153,22 +153,35 @@ fn run_with_recovery(
     ))
 }
 
+/// The `infigraph index` that `index_project` runs. It parses in its own
+/// process, so it is told that a server started it: on its own it would take
+/// every core, as for a person at a terminal.
+fn index_command(
+    cli: impl AsRef<std::ffi::OsStr>,
+    path: &str,
+    full: bool,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(cli);
+    cmd.arg("index").current_dir(path);
+    infigraph_core::pools::start_for_client(&mut cmd);
+    if full {
+        cmd.arg("--full");
+    }
+    cmd
+}
+
 pub fn tool_index_project(args: &Value) -> Result<String> {
     let path = args.get("path").and_then(|p| p.as_str()).unwrap_or(".");
     let full = args.get("full").and_then(|f| f.as_bool()).unwrap_or(false);
 
     if let Some(cli) = find_infigraph_cli() {
-        let build_cmd = |attempt_full: bool| {
-            let mut cmd = std::process::Command::new(&cli);
-            cmd.arg("index").current_dir(path);
-            if attempt_full {
-                cmd.arg("--full");
-            }
-            cmd
-        };
-
         let (success, combined) = run_with_recovery(
-            |attempt_full| run_with_timeout(&mut build_cmd(attempt_full), INDEX_SUBPROCESS_TIMEOUT),
+            |attempt_full| {
+                run_with_timeout(
+                    &mut index_command(&cli, path, attempt_full),
+                    INDEX_SUBPROCESS_TIMEOUT,
+                )
+            },
             full,
             INDEX_SUBPROCESS_TIMEOUT,
             infigraph_core::daemon_backend_selected(),
@@ -379,6 +392,20 @@ pub fn tool_scip_import(args: &Value) -> Result<String> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The index this server starts parses in its own process, and must not
+    /// take every core as it would for a person at a terminal.
+    #[test]
+    fn the_index_it_starts_is_marked_as_a_servers() {
+        let mut plain = std::process::Command::new("infigraph");
+        infigraph_core::pools::start_for_client(&mut plain);
+        let mark: Vec<_> = plain.get_envs().collect();
+        assert_eq!(mark.len(), 1);
+
+        let cmd = index_command("infigraph", "/some/project", true);
+        assert_eq!(cmd.get_envs().collect::<Vec<_>>(), mark);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["index", "--full"]);
+    }
 
     #[cfg(unix)]
     #[test]

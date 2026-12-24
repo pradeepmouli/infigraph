@@ -170,23 +170,36 @@ fn record_drain_run(root: &Path, run: crate::last_run::Run<'_>, result: &Result<
     );
 }
 
+/// Files a client had already parsed when it sent them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Received {
+    to_write: usize,
+    /// Written by an earlier drain; only their calls are resolved.
+    to_resolve: usize,
+}
+
 /// The breakdown logged beside a slow drain's `drain took` line (same 5 s
 /// threshold, `phase_clock::is_slow`): which phase held `index.lock`, and
 /// whether the drain was a whole-project pass over many files or a few. A
-/// drain under the threshold has no line.
+/// drain under the threshold has no line. `received` counts the files a client
+/// parsed and sent: without it the drains of a large `infigraph index` read as
+/// "scanned 0, extracted 0", a minute of work on nothing.
 fn phases_line(
     stamp: &str,
     whole_project: bool,
     scanned: usize,
     extracted: usize,
+    received: Received,
     took: std::time::Duration,
     report: &str,
 ) -> Option<String> {
     crate::phase_clock::is_slow(took).then(|| {
         format!(
             "[daemon] {stamp} drain phases: whole-project {}, scanned {scanned} file(s), \
-             extracted {extracted} file(s): {}",
+             extracted {extracted} file(s), received {} to write and {} to resolve: {}",
             if whole_project { "yes" } else { "no" },
+            received.to_write,
+            received.to_resolve,
             report
         )
     })
@@ -218,6 +231,10 @@ fn run_drain(
         }
     }
 
+    let received = Received {
+        to_write: pre_parsed.len(),
+        to_resolve: resolve_only.len(),
+    };
     let drained_whole_project = drained.whole_project;
     let mut whole_project_stale: Vec<String> = Vec::new();
     if drained.whole_project {
@@ -321,6 +338,7 @@ fn run_drain(
         drained_whole_project,
         scanned,
         extracted,
+        received,
         clock.elapsed(),
         &clock.report(),
     ) {
@@ -500,18 +518,24 @@ mod tests {
     fn the_phase_breakdown_is_logged_for_a_slow_drain_and_not_for_a_fast_one() {
         use std::time::Duration;
         let report = "scan 0.1s, total 5.0s";
+        let none = Received::default();
         assert_eq!(
-            phases_line("T", true, 9, 0, Duration::from_millis(4_999), report),
+            phases_line("T", true, 9, 0, none, Duration::from_millis(4_999), report),
             None
         );
-        let line = phases_line("T", true, 9, 2, Duration::from_secs(5), report).unwrap();
+        let line = phases_line("T", true, 9, 2, none, Duration::from_secs(5), report).unwrap();
         assert_eq!(
             line,
             "[daemon] T drain phases: whole-project yes, scanned 9 file(s), \
-             extracted 2 file(s): scan 0.1s, total 5.0s"
+             extracted 2 file(s), received 0 to write and 0 to resolve: scan 0.1s, total 5.0s"
         );
-        let one = phases_line("T", false, 0, 1, Duration::from_secs(9), report).unwrap();
-        assert!(one.contains("whole-project no, scanned 0 file(s), extracted 1 file(s)"));
+        // A client's batch: nothing read here, and not nothing to do.
+        let sent = Received {
+            to_write: 40,
+            to_resolve: 3,
+        };
+        let one = phases_line("T", false, 0, 0, sent, Duration::from_secs(9), report).unwrap();
+        assert!(one.contains("extracted 0 file(s), received 40 to write and 3 to resolve"));
     }
 
     #[test]
