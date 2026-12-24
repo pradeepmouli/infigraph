@@ -29,6 +29,7 @@ pub mod extract;
 pub mod gc;
 pub mod git_blame;
 pub mod graph;
+pub mod heap;
 pub mod idle_cache;
 pub mod ignore_rules;
 pub mod instances;
@@ -1044,16 +1045,8 @@ impl CodeIndex {
         let scan = self.scan_changed_files(backend)?;
         let indexed = scan.extractions.len();
 
-        if !scan.extractions.is_empty() {
-            eprintln!("Writing: {} files (backend bulk)", indexed);
-            let write_start = std::time::Instant::now();
-            backend.upsert_files_bulk(
-                &scan.extractions,
-                backend.get_file_hashes().unwrap_or_default().is_empty(),
-            )?;
-            eprintln!("Write complete: {}s", write_start.elapsed().as_secs());
-        }
-
+        // Before the write: the daemon resolves calls as part of it, and a
+        // call must not resolve to a symbol that is about to be removed.
         if !scan.stale_files.is_empty() {
             eprintln!(
                 "[index] pruning {} stale file(s) from graph",
@@ -1062,6 +1055,18 @@ impl CodeIndex {
             for f in &scan.stale_files {
                 let _ = backend.remove_file(f);
             }
+        }
+
+        let mut resolved_with_write = None;
+        if !scan.extractions.is_empty() {
+            eprintln!("Writing: {} files (backend bulk)", indexed);
+            let write_start = std::time::Instant::now();
+            resolved_with_write = backend.upsert_files_bulk_resolving(
+                &scan.extractions,
+                backend.get_file_hashes().unwrap_or_default().is_empty(),
+                true,
+            )?;
+            eprintln!("Write complete: {}s", write_start.elapsed().as_secs());
         }
 
         // R4.3.1 (#77): failures are reported, never silently dropped --
@@ -1102,8 +1107,8 @@ impl CodeIndex {
         if !scan.extractions.is_empty() {
             eprintln!("Resolving: calls + inheritance for {} files", indexed);
         }
-        let resolve_stats = backend
-            .resolve_calls(&scan.extractions, None)
+        let resolve_stats = resolved_with_write
+            .map_or_else(|| backend.resolve_calls(&scan.extractions, None), Ok)
             .unwrap_or_else(|e| {
                 eprintln!("warning: call resolution failed: {e}");
                 resolve::ResolveStats {
@@ -1293,12 +1298,19 @@ impl CodeIndex {
         let indexed = extractions.len();
 
         let backend = self.backend().context("call init() first")?;
+        let mut resolved_with_write = None;
         if !extractions.is_empty() {
             let existing_hashes = backend.get_file_hashes().unwrap_or_default();
-            backend.upsert_files_bulk(&extractions, existing_hashes.is_empty())?;
+            // Every file named is written, changed or not: a caller names an
+            // unchanged one to have its edges into a changed one redone.
+            resolved_with_write = backend.upsert_files_bulk_resolving(
+                &extractions,
+                existing_hashes.is_empty(),
+                false,
+            )?;
         }
-        let resolve_stats = backend
-            .resolve_calls(&extractions, None)
+        let resolve_stats = resolved_with_write
+            .map_or_else(|| backend.resolve_calls(&extractions, None), Ok)
             .unwrap_or_else(|e| {
                 eprintln!("warning: call resolution failed: {e}");
                 resolve::ResolveStats {

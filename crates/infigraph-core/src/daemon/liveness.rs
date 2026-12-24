@@ -82,6 +82,11 @@ impl Liveness {
         self.last_activity.store(secs, Ordering::SeqCst);
     }
 
+    /// When a client last asked for anything, in unix seconds.
+    pub fn last_activity(&self) -> u64 {
+        self.last_activity.load(Ordering::SeqCst)
+    }
+
     pub fn leases(&self) -> usize {
         self.leases.load(Ordering::SeqCst)
     }
