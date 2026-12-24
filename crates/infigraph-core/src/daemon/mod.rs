@@ -3968,7 +3968,11 @@ fn swap_in_full_reindex(
 
     // The live graph was never touched up to this point -- only now, with a
     // verified-good fresh build in hand, do we poison the daemon's own
-    // handle and swap.
+    // handle and swap. Rows from `infigraph ingest` are in no source file, so
+    // they are read out of the old graph first and put back after the reopen.
+    let old_store = held.as_ref().and_then(|p| p.graph_store());
+    crate::structured::carry::save(&infigraph_dir, &live_path, old_store.as_deref());
+    drop(old_store);
     poison_watch_db(held);
 
     // Replacing the live graph on disk is a graph-level write, so it takes
@@ -4185,6 +4189,9 @@ fn swap_in_full_reindex(
             // (see `stamp_healthy_graph_size`'s doc comment).
             crate::graph::stamp_healthy_graph_size(&infigraph_dir, &live_path);
             fault::clear(&infigraph_dir, None);
+            if let Some(store) = prism.graph_store() {
+                crate::structured::carry::restore(&infigraph_dir, &store);
+            }
             // #183: the same verified checkpoint re-stamps the compaction
             // baseline. This is what makes `MIN_REBUILD_INTERVAL` work at
             // all -- `stamped_at` is the rate limiter, so a baseline that

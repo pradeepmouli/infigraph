@@ -896,6 +896,9 @@ pub fn index_group(
             prism.set_repo_filter(&ns);
         }
         let result = prism.index()?;
+        if let Some(store) = prism.graph_store() {
+            crate::structured::carry::restore(&entry.path.join(".infigraph"), &store);
+        }
         // `group build` bypasses the CLI's single-repo `index` command (see
         // infigraph-cli/src/index.rs), which is the only other place this
         // gets called -- without this, TESTED_BY edges are never derived
