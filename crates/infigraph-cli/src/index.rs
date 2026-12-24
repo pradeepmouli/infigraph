@@ -2083,13 +2083,25 @@ impl IndexerVerdict {
 ///
 /// This replaces any earlier entry for the label. That is harmless, because the
 /// redundancy check only ever skipped byte-identical output.
+///
+/// `input_digest` is what the staleness trigger later compares the graph with
+/// (`infigraph_core::scip::freshness`): after an import, the one the import
+/// reports; for an empty index, the inputs the run was started for. `None`
+/// means the output cannot vouch for its inputs, so the indexer runs again.
 pub(crate) fn settle_indexer_output(
     infigraph_dir: &Path,
     label: &str,
     hash: u64,
     stamped_generation: i64,
+    input_digest: Option<&str>,
 ) {
-    infigraph_core::scip::record_scip_import(infigraph_dir, label, hash, stamped_generation);
+    infigraph_core::scip::record_scip_import_with_digest(
+        infigraph_dir,
+        label,
+        hash,
+        stamped_generation,
+        input_digest,
+    );
 }
 
 /// Imports an indexer's output into a local graph and settles it in the
@@ -2112,9 +2124,13 @@ pub(crate) fn import_and_settle(
         (Some(_), Ok(0)) => eprintln!(
             "Auto-SCIP: {label} import not recorded in the SCIP ledger: the graph reports no SCIP generation after the import"
         ),
-        (Some(hash), Ok(generation)) => {
-            settle_indexer_output(&root.join(".infigraph"), label, hash, generation)
-        }
+        (Some(hash), Ok(generation)) => settle_indexer_output(
+            &root.join(".infigraph"),
+            label,
+            hash,
+            generation,
+            stats.input_digest.as_deref(),
+        ),
         (None, _) => eprintln!(
             "Auto-SCIP: {label} import not recorded in the SCIP ledger: its output could not be read"
         ),
@@ -2135,7 +2151,19 @@ pub(crate) fn settle_empty_index(
     hash: u64,
 ) {
     match backend.current_ast_generation() {
-        Ok(generation) => settle_indexer_output(&root.join(".infigraph"), label, hash, generation),
+        Ok(generation) => {
+            let digests = backend
+                .scip_inputs()
+                .map(|inputs| infigraph_core::scip::freshness::input_digests(&inputs))
+                .unwrap_or_default();
+            settle_indexer_output(
+                &root.join(".infigraph"),
+                label,
+                hash,
+                generation,
+                digests.get(label).map(String::as_str),
+            )
+        }
         Err(e) => {
             eprintln!("Auto-SCIP: {label} empty index not recorded in the SCIP ledger: {e:#}")
         }

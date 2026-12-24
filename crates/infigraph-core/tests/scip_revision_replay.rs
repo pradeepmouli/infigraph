@@ -27,6 +27,7 @@ fn entry(label: &str, revision: Option<u64>) -> LedgerEntry {
     LedgerEntry {
         label: label.to_string(),
         revision,
+        input_digest: None,
     }
 }
 

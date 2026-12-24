@@ -188,6 +188,9 @@ impl GraphBackend for DaemonKuzuBackend {
     fn current_scip_generation(&self) -> Result<i64> {
         self.with_reader(|q| Ok(q.generation("scip_generation")))
     }
+    fn scip_inputs(&self) -> Result<Vec<crate::scip::freshness::ScipInput>> {
+        self.with_reader(|q| q.scip_inputs())
+    }
     fn get_file_hashes(&self) -> Result<HashMap<String, String>> {
         self.with_reader(|q| q.get_file_hashes())
     }

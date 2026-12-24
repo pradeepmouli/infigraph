@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use super::gated::GatedConnection;
+use super::scip_carry::ScipCarry;
 use anyhow::{Context, Result};
 
 use super::schema::ensure_custom_edge_table;
@@ -58,6 +59,7 @@ impl GraphStore {
         // Edges into this file's symbols from other files die with the
         // DETACH DELETE below and are not re-extracted, so read them first.
         let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()])?;
+        let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction))?;
         // Remove old symbols for this file
         let _ = conn.query(&format!(
             "MATCH (s:Symbol) WHERE s.file = '{}' DETACH DELETE s",
@@ -72,6 +74,7 @@ impl GraphStore {
             escape(&extraction.file)
         ));
         self.upsert_file_conn_no_delete(conn, extraction, witness)?;
+        scip.restore(conn)?;
         incoming.restore(conn)
     }
 
