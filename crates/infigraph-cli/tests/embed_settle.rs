@@ -74,6 +74,31 @@ fn wait_until_watched(root: &Path, home: &Path) {
     );
 }
 
+/// Returns once the daemon has logged `at_least` updates and then logged no
+/// other for three seconds, longer than the settle period these tests give it.
+/// A vector is on disk before its update's log line is printed, so a count
+/// taken the moment `has_vector` turns true can miss the update that made it
+/// (and a later count then takes it for its own, or finds none).
+fn wait_until_updates_are_quiet(home: &Path, at_least: usize) {
+    let (mut last, mut quiet) = (updates(home), 0);
+    for _ in 0..150 {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = updates(home);
+        if now == last {
+            quiet += 1;
+        } else {
+            (last, quiet) = (now, 0);
+        }
+        if now >= at_least && quiet >= 15 {
+            return;
+        }
+    }
+    panic!(
+        "the daemon's embeddings updates never went quiet:\n{}",
+        log(home)
+    );
+}
+
 #[test]
 fn a_burst_of_saves_is_one_embeddings_update_and_a_deletion_is_not_forgotten() {
     let project = tempfile::tempdir().unwrap();
@@ -83,6 +108,7 @@ fn a_burst_of_saves_is_one_embeddings_update_and_a_deletion_is_not_forgotten() {
     std::fs::write(root.join("gone.py"), "def gone():\n    pass\n").unwrap();
     let _daemon = start(root, home, 2);
     wait_until_watched(root, home);
+    wait_until_updates_are_quiet(home, 1);
 
     // Twenty saves, each a new symbol, each far enough from the last to be
     // reindexed by itself and close enough not to settle.
@@ -102,6 +128,7 @@ fn a_burst_of_saves_is_one_embeddings_update_and_a_deletion_is_not_forgotten() {
         log(home)
     );
     assert!((0..20).all(|n| has_vector(root, &format!("busy.py::save_{n}"))));
+    wait_until_updates_are_quiet(home, before + 1);
     assert_eq!(
         updates(home) - before,
         1,
