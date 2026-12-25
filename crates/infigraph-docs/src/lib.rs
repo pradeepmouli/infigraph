@@ -26,6 +26,10 @@ mod path_indexer;
 pub mod path_queue;
 pub mod pipelines;
 pub mod query;
+#[allow(dead_code)] // until the store write uses it
+mod row_diff;
+#[allow(dead_code)] // until chunks and links take their ids from it
+mod row_ids;
 pub mod search;
 pub mod stale_docs;
 pub mod store;
