@@ -1843,9 +1843,10 @@ async fn run_scip_indexer_to(
 /// The command for one indexer attempt: arguments, cwd, the extra runtime
 /// directories on PATH, and the JAVA_HOME / DOTNET_ROOT of a toolchain
 /// infigraph downloaded for itself. The one place an indexer process is
-/// built.
+/// built. `threads` is the most it may use, `0` for no limit.
 fn indexer_command(
     root: &Path,
+    threads: usize,
     cmd: &str,
     args: &[&str],
     extra_path: Option<&str>,
@@ -1860,6 +1861,8 @@ fn indexer_command(
     // An indexer runs for minutes at several cores and nobody asked for it:
     // it yields to the person's editor and compiler.
     infigraph_core::child::run_at_background_priority(&mut command);
+    // And it keeps to this process's thread budget, which it cannot see.
+    crate::indexer_threads::limit(&mut command, cmd, threads);
     // rust-analyzer runs `cargo check` to read a workspace. In the person's
     // target directory, that holds cargo's build lock while it is starved, and
     // their next `cargo test` waits for it.
@@ -2426,6 +2429,7 @@ async fn run_indexer(
     // guard below takes the rest of its group.
     let mut command = tokio::process::Command::from(indexer_command(
         root,
+        infigraph_core::pools::max_threads(),
         cmd,
         args,
         extra_path,
@@ -2616,7 +2620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out.scip");
         let target = |cmd: &str| {
-            indexer_command(dir.path(), cmd, &[], None, None, &output)
+            indexer_command(dir.path(), 0, cmd, &[], None, None, &output)
                 .get_envs()
                 .find(|(key, _)| *key == "CARGO_TARGET_DIR")
                 .and_then(|(_, value)| value.map(PathBuf::from))
@@ -2626,6 +2630,15 @@ mod tests {
         assert_eq!(target("rust-analyzer"), Some(own.clone()));
         assert_eq!(target("/opt/homebrew/bin/rust-analyzer"), Some(own));
         assert_eq!(target("scip-python"), None, "other indexers keep theirs");
+    }
+
+    #[test]
+    fn an_indexer_is_told_the_thread_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.scip");
+        let command = indexer_command(dir.path(), 3, "scip-clang", &[], None, None, &output);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["--jobs", "3"]);
     }
 
     #[test]
