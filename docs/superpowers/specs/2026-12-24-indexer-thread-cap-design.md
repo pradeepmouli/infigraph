@@ -1,6 +1,6 @@
 # SCIP indexers keep to the thread budget
 
-**Status: draft. The wiring has never been compiled with the rest of the workspace, and no real indexer has run with it.**
+**Status: draft, for review.**
 
 ## Problem
 
@@ -26,18 +26,28 @@ scip-python, scip-dart and scip-php get nothing. scip-python's indexing code sta
 
 - **`--num-threads` only after asking.** rust-analyzer got it for `scip` in March 2026, and one without it stops at an unknown flag. Its help is one text for every command and others have the flag, so only the `scip` part counts. One without the flag primes on a single thread anyway. The question costs one extra start of the binary per run.
 - **A lower limit already in the environment stands** (not for `JAVA_TOOL_OPTIONS`, where ours is appended).
-- **The 10 minute limit is unchanged.** Only parts of the two indexers sittir needs are parallel. rust-analyzer: `cargo check` and priming its caches (its authors measured about 39 s on one thread against 35 s on all, on their own repository); the walk over the files is one thread. scip-tsrs: loading and binding; the walk uses one checker. The risk is a first run, with a cold `.infigraph/ra-target`, in a workspace with many dependencies.
+- **The 10 minute limit is unchanged.** Only parts of rust-analyzer and scip-tsrs are parallel, so the cap costs little on a repeat run. What it slows is a first run, which builds every build script and proc macro into a cold `.infigraph/ra-target`.
 
-## Measured (Linux, 4 cores)
+## Measured (Linux, 4 cores, so a cap of 2; indexers started as infigraph starts them)
 
-- `indexer_threads.rs` compiled on its own: 7 tests pass, 5 of them seen failing first.
-- `cargo check` on 24 made-up crates, cold: up to 4 rustc at once in 23.5 to 25.6 s by default (2 runs), up to 2 in 43.2 s with `CARGO_BUILD_JOBS=2` (1 run). So the check itself slows about in proportion.
-- `GOMAXPROCS=2` and `ActiveProcessorCount=2` are seen by a Go and a Java program.
+rust-analyzer 0.3.3162 on infigraph itself (570 documents):
+
+| run | | time | CPU time | threads running, mean |
+|---|---|---:|---:|---:|
+| first, cold target | no cap | 204 s | 626 s | 3.4 |
+| | cap | 296 s | 556 s | 1.9 |
+| repeat | no cap | 49 s, 39 s | 81 s, 58 s | 1.8, 1.6 |
+| | cap | 40 s, 47 s | 52 s, 60 s | 1.3, 1.3 |
+
+scip-tsrs 0.2.2 on pyright's sources (466 files), three runs each: 1.0 to 1.1 s without the cap, 1.0 to 1.3 s with it. It averages about one busy thread either way.
+
+Every run of one indexer gave the same documents. (rust-analyzer writes them in a different order each time, capped or not.) `--num-threads` and `CARGO_BUILD_JOBS` do not cover the proc-macro server or rustc's own helper threads, so a capped run was still seen with up to 6 threads running for a moment.
+
+A real `infigraph scip-enrich` gave both indexers the cap; a plain `infigraph index`, which someone waits for, gave none.
 
 ## Not done
 
-- Building the workspace, clippy, and the existing suites with the wiring in.
-- A test through `indexer_command` that a configured budget reaches the indexer.
-- rust-analyzer and scip-tsrs for real: threads and time, capped against not, cold and warm, and the same `.scip` content from both.
-- macOS, and sittir's own times against the 10 minutes.
+- macOS, a machine with more cores, and sittir: its first run has other dependencies, and its times against the 10 minutes are not known.
+- The other five indexers were not run; their switches come from their source or runtime.
+- A release build and the default features.
 - A Kotlin compile daemon that scip-java's Gradle leaves behind would keep the lower processor count for whoever reuses it.

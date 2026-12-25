@@ -2631,6 +2631,18 @@ mod tests {
     }
 
     #[test]
+    fn an_indexer_is_told_the_thread_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.scip");
+        let budget = infigraph_core::pools::max_threads_env_name();
+        std::env::set_var(&budget, "3");
+        let command = indexer_command(dir.path(), "scip-clang", &[], None, None, &output);
+        std::env::remove_var(&budget);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["--jobs", "3"]);
+    }
+
+    #[test]
     fn an_indexers_repeated_stderr_lines_are_shown_a_few_times_and_then_counted() {
         let mut repeats = StderrRepeats::default();
         let shown: usize = (0..1000)
