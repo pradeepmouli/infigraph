@@ -157,7 +157,14 @@ impl GraphStore {
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            parquet_loader::write_scoped_edge_parquet(&cfile_pq, &cfile_refs, views)?;
+            // The file names a `File` by its key; the fallback below takes the ids.
+            let cfile_keys =
+                super::store_util::key_pairs(conn, scope, "Folder", "File", &cfile_pairs)?;
+            let cfile_key_refs: Vec<(&str, &str)> = cfile_keys
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            parquet_loader::write_scoped_edge_parquet(&cfile_pq, &cfile_key_refs, views)?;
             gate.tick()?;
             if let Err(e) = conn.query(&format!(
                 "COPY CONTAINS_FILE (views) FROM '{}'",
@@ -250,6 +257,10 @@ impl GraphStore {
             return Ok(());
         }
         let views = scope.bit();
+        // The rows loaded below are keyed by these versions of the files.
+        for e in extractions {
+            conn.key_map_file(scope, &e.file, &e.content_hash)?;
+        }
 
         let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for e in extractions {
@@ -469,8 +480,9 @@ impl GraphStore {
 
         // Write node parquet files
         let mod_pq = staging_parquet("infigraph_index_modules");
-        parquet_loader::write_node_parquet(
+        super::store_util::write_keyed_node_parquet(
             &mod_pq,
+            super::store_util::key_column(conn, scope, "Module", &mod_ids)?,
             &[
                 ("id", DataType::Utf8),
                 ("name", DataType::Utf8),
@@ -492,8 +504,9 @@ impl GraphStore {
         )?;
 
         let file_pq = staging_parquet("infigraph_index_files");
-        parquet_loader::write_node_parquet(
+        super::store_util::write_keyed_node_parquet(
             &file_pq,
+            super::store_util::key_column(conn, scope, "File", &file_ids)?,
             &[
                 ("id", DataType::Utf8),
                 ("name", DataType::Utf8),
@@ -515,8 +528,9 @@ impl GraphStore {
         let sym_pq = staging_parquet("infigraph_index_symbols");
         let sym_views: Arc<dyn arrow::array::Array> =
             Arc::new(Int64Array::from(vec![views; sym_ids.len()]));
-        parquet_loader::write_node_parquet(
+        super::store_util::write_keyed_node_parquet(
             &sym_pq,
+            super::store_util::key_column(conn, scope, "Symbol", &sym_ids)?,
             &[
                 ("id", DataType::Utf8),
                 ("name", DataType::Utf8),
@@ -573,19 +587,22 @@ impl GraphStore {
         let mut gate = self.growth_gate(1);
         gate.tick()?;
         conn.query(&format!(
-            "COPY Module (id, name, file, language, content_hash, summary, views) FROM '{}'",
+            "COPY Module ({}id, name, file, language, content_hash, summary, views) FROM '{}'",
+            scope.key_column_for("Module"),
             fwd_slash_path(&mod_pq)
         ))
         .map_err(|e| anyhow::anyhow!("COPY Module failed: {e}"))?;
         gate.tick()?;
         conn.query(&format!(
-            "COPY File (id, name, path, language, symbol_count, views) FROM '{}'",
+            "COPY File ({}id, name, path, language, symbol_count, views) FROM '{}'",
+            scope.key_column_for("File"),
             fwd_slash_path(&file_pq)
         ))
         .map_err(|e| anyhow::anyhow!("COPY File failed: {e}"))?;
         gate.tick()?;
         conn.query(&format!(
-            "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, category, scip_id, views) FROM '{}'",
+            "COPY Symbol ({}id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, category, scip_id, views) FROM '{}'",
+            scope.key_column_for("Symbol"),
             fwd_slash_path(&sym_pq)
         )).map_err(|e| anyhow::anyhow!("COPY Symbol failed: {e}"))?;
 
@@ -593,8 +610,9 @@ impl GraphStore {
         if !stmt_ids.is_empty() {
             let stmt_views: Arc<dyn arrow::array::Array> =
                 Arc::new(Int64Array::from(vec![views; stmt_ids.len()]));
-            parquet_loader::write_node_parquet(
+            super::store_util::write_keyed_node_parquet(
                 &stmt_pq,
+                super::store_util::key_column(conn, scope, "Statement", &stmt_ids)?,
                 &[
                     ("id", DataType::Utf8),
                     ("kind", DataType::Utf8),
@@ -618,7 +636,8 @@ impl GraphStore {
             )?;
             gate.tick()?;
             conn.query(&format!(
-                "COPY Statement (id, kind, condition, start_line, end_line, depth, parent_symbol, views) FROM '{}'",
+                "COPY Statement ({}id, kind, condition, start_line, end_line, depth, parent_symbol, views) FROM '{}'",
+                scope.key_column_for("Statement"),
                 fwd_slash_path(&stmt_pq)
             ))
             .map_err(|e| anyhow::anyhow!("COPY Statement failed: {e}"))?;

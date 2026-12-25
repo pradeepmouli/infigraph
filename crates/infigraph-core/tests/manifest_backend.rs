@@ -56,7 +56,7 @@ fn upsert_dependencies_twice_keeps_one_depends_on_edge_and_updates_it() {
     let backend = infigraph.backend().unwrap();
     backend
         .raw_query(
-            "CREATE (:Module {id: 'requirements.txt', name: 'requirements.txt', \
+            "CREATE (:Module {vkey: 'v0:requirements.txt', id: 'requirements.txt', name: 'requirements.txt', \
              file: 'requirements.txt', language: 'text', content_hash: 'h', summary: ''})",
         )
         .unwrap();

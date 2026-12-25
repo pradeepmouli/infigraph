@@ -84,8 +84,8 @@ fn check_chain_sanitized(backend: &dyn GraphBackend, root: &Path, chain: &[Strin
     let in_view = backend.scope().holds("s");
     for symbol_id in chain {
         let result = backend.raw_query(&format!(
-            "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.file, s.start_line, s.end_line",
-            crate::escape_str(symbol_id)
+            "MATCH (s:Symbol) WHERE {} AND {in_view} RETURN s.file, s.start_line, s.end_line",
+            backend.scope().id_is_for("Symbol", "s", symbol_id)
         ));
 
         if let Ok(result) = result {

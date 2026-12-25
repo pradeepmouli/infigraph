@@ -31,12 +31,12 @@ fn names_after_importing_an_index_older_than_the_file() -> Vec<String> {
     let store = GraphStore::open(&dir.path().join(infigraph_core::graph::names::STEM)).unwrap();
     let conn = store.connection().unwrap();
     conn.query(&format!(
-        "CREATE (:File {{id: '{FILE}', name: '{FILE}', path: '{FILE}', \
+        "CREATE (:File {{vkey: 'v0:{FILE}', id: '{FILE}', name: '{FILE}', path: '{FILE}', \
          language: 'typescript', symbol_count: 1}})"
     ))
     .unwrap();
     conn.query(&format!(
-        "CREATE (:Symbol {{id: '{FILE}::kept', name: 'kept', kind: 'function', file: '{FILE}', \
+        "CREATE (:Symbol {{vkey: 'v0:{FILE}::kept', id: '{FILE}::kept', name: 'kept', kind: 'function', file: '{FILE}', \
          start_line: 0, end_line: 0, signature_hash: '', language: 'typescript', \
          visibility: 'public', parent: '', docstring: '', complexity: 0, parameters: '', \
          return_type: ''}})"

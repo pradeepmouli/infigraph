@@ -23,6 +23,10 @@ impl GraphStore {
             return Ok(());
         }
         let views = scope.bit();
+        // The rows written below are keyed by these versions of the files.
+        for e in extractions {
+            conn.key_map_file(scope, &e.file, &e.content_hash)?;
+        }
 
         // 1. All Module nodes
         let module_rows: Vec<String> = extractions
@@ -30,7 +34,8 @@ impl GraphStore {
             .map(|e| {
                 let name = e.file.rsplit_once('/').map(|(_, f)| f).unwrap_or(&e.file);
                 format!(
-                    "{{id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}'}}",
+                    "{{{}id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}'}}",
+                    scope.key_field_for("Module", &e.file),
                     escape(&e.file),
                     escape(name),
                     escape(&e.file),
@@ -39,7 +44,7 @@ impl GraphStore {
                 )
             })
             .collect();
-        conn.query(&format!("UNWIND [{}] AS m CREATE (:Module {{id: m.id, name: m.name, file: m.file, language: m.language, content_hash: m.content_hash, views: {views}}})", module_rows.join(", ")))
+        conn.query(&format!("UNWIND [{}] AS m CREATE (:Module {{{}id: m.id, name: m.name, file: m.file, language: m.language, content_hash: m.content_hash, views: {views}}})", module_rows.join(", "), scope.key_from("m")))
             .context("bulk module insert")?;
 
         // 2. All File nodes
@@ -48,7 +53,8 @@ impl GraphStore {
             .map(|e| {
                 let name = e.file.rsplit_once('/').map(|(_, f)| f).unwrap_or(&e.file);
                 format!(
-                    "{{id: '{}', name: '{}', path: '{}', language: '{}', symbol_count: {}}}",
+                    "{{{}id: '{}', name: '{}', path: '{}', language: '{}', symbol_count: {}}}",
+                    scope.key_field_for("File", &e.file),
                     escape(&e.file),
                     escape(name),
                     escape(&e.file),
@@ -57,7 +63,7 @@ impl GraphStore {
                 )
             })
             .collect();
-        conn.query(&format!("UNWIND [{}] AS f CREATE (:File {{id: f.id, name: f.name, path: f.path, language: f.language, symbol_count: f.symbol_count, views: {views}}})", file_rows.join(", ")))
+        conn.query(&format!("UNWIND [{}] AS f CREATE (:File {{{}id: f.id, name: f.name, path: f.path, language: f.language, symbol_count: f.symbol_count, views: {views}}})", file_rows.join(", "), scope.key_from("f")))
             .context("bulk file insert")?;
 
         // 3. All Symbol nodes in chunks (query string size limit)
@@ -65,7 +71,8 @@ impl GraphStore {
         let all_syms: Vec<String> = extractions.iter().flat_map(|e| {
             let cat = super::store_util::classify_file(&e.file);
             e.symbols.iter().map(move |sym| format!(
-                "{{id: '{}', name: '{}', kind: '{}', file: '{}', start_line: {}, end_line: {}, signature_hash: '{}', language: '{}', visibility: '{}', parent: '{}', docstring: '{}', complexity: {}, parameters: '{}', return_type: '{}', category: '{}'}}",
+                "{{{}id: '{}', name: '{}', kind: '{}', file: '{}', start_line: {}, end_line: {}, signature_hash: '{}', language: '{}', visibility: '{}', parent: '{}', docstring: '{}', complexity: {}, parameters: '{}', return_type: '{}', category: '{}'}}",
+                scope.key_field_for("Symbol", &sym.id),
                 escape(&sym.id), escape(&sym.name), sym.kind.as_str(), escape(&e.file),
                 sym.span.start_line, sym.span.end_line, escape(&sym.signature_hash),
                 escape(&sym.language), escape(sym.visibility.as_deref().unwrap_or("")),
@@ -78,8 +85,9 @@ impl GraphStore {
         }).collect();
         for chunk in all_syms.chunks(SYM_CHUNK) {
             conn.query(&format!(
-                "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category, views: {views}}})",
-                chunk.join(", ")
+                "UNWIND [{}] AS s CREATE (:Symbol {{{}id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category, views: {views}}})",
+                chunk.join(", "),
+                scope.key_from("s")
             )).context("bulk symbol insert")?;
         }
 
@@ -88,7 +96,11 @@ impl GraphStore {
             .iter()
             .flat_map(|e| {
                 e.symbols.iter().map(move |sym| {
-                    format!("{{a: '{}', b: '{}'}}", escape(&e.file), escape(&sym.id))
+                    format!(
+                        "{{a: {}, b: {}}}",
+                        scope.key_lit_for("Module", &e.file),
+                        scope.key_lit_for("Symbol", &sym.id)
+                    )
                 })
             })
             .collect();
@@ -107,7 +119,11 @@ impl GraphStore {
             .iter()
             .flat_map(|e| {
                 e.symbols.iter().map(move |sym| {
-                    format!("{{a: '{}', b: '{}'}}", escape(&e.file), escape(&sym.id))
+                    format!(
+                        "{{a: {}, b: {}}}",
+                        scope.key_lit_for("File", &e.file),
+                        scope.key_lit_for("Symbol", &sym.id)
+                    )
                 })
             })
             .collect();
@@ -219,15 +235,17 @@ impl GraphStore {
         // Statement nodes + HAS_STATEMENT edges
         let all_stmts: Vec<String> = extractions.iter().flat_map(|e| {
             e.statements.iter().map(|s| format!(
-                "{{id: '{}', kind: '{}', condition: '{}', start_line: {}, end_line: {}, depth: {}, parent_symbol: '{}'}}",
+                "{{{}id: '{}', kind: '{}', condition: '{}', start_line: {}, end_line: {}, depth: {}, parent_symbol: '{}'}}",
+                scope.key_field_for("Statement", &s.id),
                 escape(&s.id), s.kind.as_str(), escape(&s.condition),
                 s.start_line, s.end_line, s.depth, escape(&s.parent_symbol)
             ))
         }).collect();
         for chunk in all_stmts.chunks(SYM_CHUNK) {
             let _ = conn.query(&format!(
-                "UNWIND [{}] AS s CREATE (:Statement {{id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol, views: {views}}})",
-                chunk.join(", ")
+                "UNWIND [{}] AS s CREATE (:Statement {{{}id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol, views: {views}}})",
+                chunk.join(", "),
+                scope.key_from("s")
             ));
         }
         let stmt_edges: Vec<String> = extractions
@@ -235,9 +253,9 @@ impl GraphStore {
             .flat_map(|e| {
                 e.statements.iter().map(|s| {
                     format!(
-                        "{{a: '{}', b: '{}'}}",
-                        escape(&s.parent_symbol),
-                        escape(&s.id)
+                        "{{a: {}, b: {}}}",
+                        scope.key_lit_for("Symbol", &s.parent_symbol),
+                        scope.key_lit_for("Statement", &s.id)
                     )
                 })
             })

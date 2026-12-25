@@ -129,14 +129,14 @@ pub fn link_cross_repo_namespace_calls(
             // at cross_service.rs:689 — same idea, different namespace tag
             // since this is a static-lib link, not an HTTP one.
             let proxy_id = format!("xlib::{}::{}", target_repo, target_id);
-            let target_id_esc = proxy_id.replace('\'', "\\'");
-            let caller_id_esc = caller_id.replace('\'', "\\'");
+            let caller_is = caller_scope.id_is_for("Symbol", "a", caller_id);
+            let target_is = caller_scope.id_is_for("Symbol", "b", &proxy_id);
             let qualifier_esc = qualifier.replace('\'', "\\'");
 
             // Skip if already linked (idempotent — safe to re-run on an
             // already-processed group, same as link_cross_service_calls).
             let check_edge = format!(
-                "MATCH (a:Symbol {{id: '{caller_id_esc}'}})-[r:CALLS_SERVICE]->(b:Symbol {{id: '{target_id_esc}'}}) WHERE {in_view_edge} RETURN a.id"
+                "MATCH (a:Symbol)-[r:CALLS_SERVICE]->(b:Symbol) WHERE {caller_is} AND {target_is} AND {in_view_edge} RETURN a.id"
             );
             let existing = caller_backend.raw_query(&check_edge).unwrap_or_default();
             if !existing.is_empty() {
@@ -152,11 +152,17 @@ pub fn link_cross_repo_namespace_calls(
                 target_id, target_repo
             );
             let create_target = format!(
-                "MERGE (t:Symbol {{id: '{target_id_esc}'}}) \
-                 ON CREATE SET t.name = '{qualified_suffix_name}', t.kind = 'ExternalService', \
+                "MERGE (t:Symbol {{{target_prop}}}) \
+                 ON CREATE SET {target_id_set}t.name = '{qualified_suffix_name}', t.kind = 'ExternalService', \
                  t.file = '(external)', t.start_line = 0, t.end_line = 0, \
                  t.signature_hash = '', t.language = 'external', t.visibility = 'public', \
                  t.parent = '', t.docstring = '{docstring_esc}', t.complexity = 0, t.views = {views}",
+                target_prop = caller_scope.id_prop_for("Symbol", &proxy_id),
+                target_id_set = caller_scope.id_set_for(
+                    "Symbol",
+                    "t",
+                    &format!("'{}'", crate::escape_str(&proxy_id))
+                ),
                 qualified_suffix_name = method.replace('\'', "\\'"),
                 docstring_esc = docstring.replace('\'', "\\'"),
             );
@@ -165,8 +171,8 @@ pub fn link_cross_repo_namespace_calls(
             }
 
             let insert = format!(
-                "MATCH (a:Symbol {{id: '{caller_id_esc}'}}), (b:Symbol {{id: '{target_id_esc}'}}) \
-                 WHERE {in_view_ends} \
+                "MATCH (a:Symbol), (b:Symbol) \
+                 WHERE {caller_is} AND {target_is} AND {in_view_ends} \
                  CREATE (a)-[:CALLS_SERVICE {{protocol: 'static_lib', qualifier: '{qualifier_esc}', views: {views}}}]->(b)"
             );
             if caller_backend.raw_query(&insert).is_ok() {

@@ -635,6 +635,15 @@ fn write_scope_metadata(
         ))
     };
     let path = crate::graph::store_util::staging_parquet("infigraph_scip_scope");
+    // On a graph with keys the `id` column holds each symbol's key: the file is data, where
+    // no marker can stand.
+    let key = scope.key_col_for("Symbol");
+    let ids: Vec<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
+    let keys = crate::graph::store_util::key_column(conn, scope, "Symbol", &ids)?;
+    let names: Arc<dyn arrow::array::Array> = match keys {
+        Some(keys) => Arc::new(StringArray::from(keys)),
+        None => Arc::new(StringArray::from(ids)),
+    };
     let written = parquet_loader::write_node_parquet(
         &path,
         &[
@@ -643,7 +652,7 @@ fn write_scope_metadata(
             ("visibility", DataType::Utf8),
         ],
         vec![
-            column(&|(id, _, _)| id.as_str()),
+            names,
             column(&|(_, parent, _)| parent.as_str()),
             column(&|(_, _, private)| if *private { "private" } else { "public" }),
         ],
@@ -654,7 +663,7 @@ fn write_scope_metadata(
     // holds one, so the graph did not move.
     let result = written.and_then(|()| {
         conn.query(&format!(
-            "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.id = id AND {in_view} \
+            "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.{key} = id AND {in_view} \
              SET s.parent = parent, s.visibility = visibility",
             crate::graph::store_util::fwd_slash_path(&path)
         ))
@@ -1408,6 +1417,8 @@ fn import_scip_index_unrecorded(
             let conn = store.connection()?;
 
             let ids: Vec<&str> = remaining.iter().map(|(id, ..)| id.as_str()).collect();
+            // What the engine names a rejected row by: its key, on a graph that has them.
+            let keys = crate::graph::store_util::key_column(&conn, scope, "Symbol", &ids)?;
             let names: Vec<&str> = remaining
                 .iter()
                 .map(|(_, name, ..)| name.as_str())
@@ -1445,8 +1456,9 @@ fn import_scip_index_unrecorded(
             let zeros: Vec<i64> = vec![0; n];
             let empty_str2: Vec<&str> = vec![""; n];
 
-            let pq_ok = parquet_loader::write_node_parquet(
+            let pq_ok = crate::graph::store_util::write_keyed_node_parquet(
                 &sym_pq,
+                keys.clone(),
                 &[
                     ("id", DataType::Utf8),
                     ("name", DataType::Utf8),
@@ -1502,7 +1514,8 @@ fn import_scip_index_unrecorded(
             }
 
             match conn.query(&format!(
-                "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, scip_id, views) FROM '{}'",
+                "COPY Symbol ({}id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, scip_id, views) FROM '{}'",
+                scope.key_column_for("Symbol"),
                 fwd_slash_path(&sym_pq)
             )) {
                 Ok(_) => {
@@ -1517,7 +1530,13 @@ fn import_scip_index_unrecorded(
                     }
                     if let Some(bad) = extract_bad_copy_value(&msg) {
                         let before = remaining.len();
-                        remaining.retain(|(id, ..)| id != bad);
+                        match &keys {
+                            Some(keys) => {
+                                let mut keys = keys.iter();
+                                remaining.retain(|_| keys.next().is_some_and(|key| key != bad));
+                            }
+                            None => remaining.retain(|(id, ..)| id != bad),
+                        }
                         if remaining.len() < before {
                             eprintln!(
                                 "Auto-SCIP: COPY Symbol dropped bad-PK record (attempt {}/{MAX_SYMBOL_RETRIES}), retrying",
@@ -1546,7 +1565,8 @@ fn import_scip_index_unrecorded(
                     .iter()
                     .map(|(id, name, kind, file, start, end, doc, scip_id)| {
                         format!(
-                            "{{id: '{}', name: '{}', kind: '{}', file: '{}', sl: {}, el: {}, doc: '{}', scip: '{}', lang: '{}'}}",
+                            "{{{}id: '{}', name: '{}', kind: '{}', file: '{}', sl: {}, el: {}, doc: '{}', scip: '{}', lang: '{}'}}",
+                            scope.key_field_for("Symbol", id),
                             escape(id),
                             escape(name),
                             escape(kind),
@@ -1560,8 +1580,9 @@ fn import_scip_index_unrecorded(
                     })
                     .collect();
                 let _ = conn.query(&format!(
-                    "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.sl, end_line: s.el, signature_hash: '', language: s.lang, visibility: 'public', parent: '', docstring: s.doc, complexity: 0, parameters: '', return_type: '', scip_id: s.scip, views: {views}}})",
-                    rows.join(", ")
+                    "UNWIND [{}] AS s CREATE (:Symbol {{{}id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.sl, end_line: s.el, signature_hash: '', language: s.lang, visibility: 'public', parent: '', docstring: s.doc, complexity: 0, parameters: '', return_type: '', scip_id: s.scip, views: {views}}})",
+                    rows.join(", "),
+                    scope.key_from("s")
                 ));
             }
         }
@@ -1582,16 +1603,17 @@ fn import_scip_index_unrecorded(
             .iter()
             .map(|(id, doc, scip_id)| {
                 format!(
-                    "{{id: '{}', doc: '{}', scip: '{}'}}",
-                    escape(id),
+                    "{{id: {}, doc: '{}', scip: '{}'}}",
+                    scope.key_lit_for("Symbol", id),
                     escape(doc),
                     escape(scip_id)
                 )
             })
             .collect();
         let _ = conn.query(&format!(
-            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.id = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
-            rows.join(", ")
+            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
+            rows.join(", "),
+            scope.key_col_for("Symbol")
         ));
     }
 
@@ -1810,11 +1832,16 @@ fn import_scip_index_unrecorded(
             let rows: Vec<_> = chunk
                 .iter()
                 .map(|(source, target)| {
-                    format!("{{a: '{}', b: '{}'}}", escape(source), escape(target))
+                    format!(
+                        "{{a: {}, b: {}}}",
+                        scope.key_lit_for("Symbol", source),
+                        scope.key_lit_for("Symbol", target)
+                    )
                 })
                 .collect();
             let in_view_edge = scope.holds_all(&["a", "r"]);
-            conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.id = p.a AND b.id = p.b AND {in_view_edge} DELETE r", rows.join(", ")))
+            let key = scope.key_col_for("Symbol");
+            conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.{key} = p.a AND b.{key} = p.b AND {in_view_edge} DELETE r", rows.join(", ")))
                 .context("SCIP import: correcting implementation edges")?;
         }
     }
@@ -3364,7 +3391,7 @@ mod tests {
         fn add_file(&self, file: &str) {
             let conn = self.store.connection().unwrap();
             conn.query(&format!(
-                "CREATE (:File {{id: '{file}', name: '{file}', path: '{file}', \
+                "CREATE (:File {{vkey: 'v0:{file}', id: '{file}', name: '{file}', path: '{file}', \
                  language: 'typescript', symbol_count: 0}})"
             ))
             .unwrap();
@@ -3553,7 +3580,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:Symbol {id: 'test.ts::widen', name: 'widen', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:test.ts::widen', id: 'test.ts::widen', name: 'widen', kind: 'function', \
                  file: 'test.ts', start_line: 10, end_line: 50, signature_hash: '', \
                  language: 'typescript', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",
@@ -3590,7 +3617,7 @@ mod tests {
         // Simulate tree-sitter's correct full-body extraction: a function
         // spanning lines 10-50.
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::widen', name: 'widen', kind: 'function', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::widen', id: 'test.ts::widen', name: 'widen', kind: 'function', \
              file: 'test.ts', start_line: 10, end_line: 50, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: '', docstring: '', \
              complexity: 0, parameters: '', return_type: ''})",
@@ -3788,14 +3815,14 @@ mod tests {
         // spans, the normal case: SCIP enriches an already-known function,
         // it doesn't need to add it.
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::mintFn', name: 'mintFn', kind: 'function', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::mintFn', id: 'test.ts::mintFn', name: 'mintFn', kind: 'function', \
              file: 'test.ts', start_line: 1, end_line: 10, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: '', docstring: '', \
              complexity: 0, parameters: '', return_type: ''})",
         )
         .unwrap();
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::helper', name: 'helper', kind: 'function', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::helper', id: 'test.ts::helper', name: 'helper', kind: 'function', \
              file: 'test.ts', start_line: 20, end_line: 25, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: '', docstring: '', \
              complexity: 0, parameters: '', return_type: ''})",
@@ -3920,21 +3947,21 @@ mod tests {
         // Phase 2 Part A's ordinal disambiguation (or simply two distinct
         // types) produces today.
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::A::foo', name: 'foo', kind: 'method', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::A::foo', id: 'test.ts::A::foo', name: 'foo', kind: 'method', \
              file: 'test.ts', start_line: 1, end_line: 5, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: 'test.ts::A', \
              docstring: '', complexity: 0, parameters: '', return_type: ''})",
         )
         .unwrap();
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::B::foo', name: 'foo', kind: 'method', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::B::foo', id: 'test.ts::B::foo', name: 'foo', kind: 'method', \
              file: 'test.ts', start_line: 10, end_line: 15, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: 'test.ts::B', \
              docstring: '', complexity: 0, parameters: '', return_type: ''})",
         )
         .unwrap();
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::caller', name: 'caller', kind: 'function', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::caller', id: 'test.ts::caller', name: 'caller', kind: 'function', \
              file: 'test.ts', start_line: 20, end_line: 25, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: '', docstring: '', \
              complexity: 0, parameters: '', return_type: ''})",
@@ -4014,7 +4041,7 @@ mod tests {
         {
             let conn = env.store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'test.ts::hello', name: 'hello', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:test.ts::hello', id: 'test.ts::hello', name: 'hello', kind: 'function', \
                  file: 'test.ts', start_line: 1, end_line: 1, signature_hash: '', \
                  language: 'typescript', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",
@@ -4088,7 +4115,7 @@ mod tests {
         {
             let conn = env.store.connection().unwrap();
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{file}::{name}', name: '{name}', kind: 'Function', \
+                "CREATE (:Symbol {{vkey: 'v0:{file}::{name}', id: '{file}::{name}', name: '{name}', kind: 'Function', \
                  file: '{file}', start_line: {fn_line}, end_line: {end}, signature_hash: 'h', \
                  language: 'rust', visibility: 'public', parent: '', docstring: '', \
                  complexity: 1, parameters: '', return_type: ''}})",
@@ -4209,7 +4236,7 @@ mod tests {
         {
             let conn = env.store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'a.ts::hello', name: 'hello', kind: 'Function', \
+                "CREATE (:Symbol {vkey: 'v0:a.ts::hello', id: 'a.ts::hello', name: 'hello', kind: 'Function', \
                  file: 'a.ts', start_line: 3, end_line: 5, signature_hash: 'h', \
                  language: 'typescript', visibility: 'public', parent: '', docstring: '', \
                  complexity: 1, parameters: '', return_type: ''})",
@@ -4447,7 +4474,7 @@ mod tests {
             let conn = env.store.connection().unwrap();
             let create = |id: &str, kind: &str, start: u32, end: u32| {
                 conn.query(&format!(
-                    "CREATE (:Symbol {{id: 'test.ts::{id}', name: '{id}', kind: '{kind}', \
+                    "CREATE (:Symbol {{vkey: 'v0:test.ts::{id}', id: 'test.ts::{id}', name: '{id}', kind: '{kind}', \
                      file: 'test.ts', start_line: {start}, end_line: {end}, signature_hash: '', \
                      language: 'typescript', visibility: 'public', parent: '', docstring: '', \
                      complexity: 0, parameters: '', return_type: ''}})"
@@ -4549,7 +4576,7 @@ mod tests {
         {
             let conn = env.store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'test.ts::Name', name: 'Name', kind: 'class', \
+                "CREATE (:Symbol {vkey: 'v0:test.ts::Name', id: 'test.ts::Name', name: 'Name', kind: 'class', \
                  file: 'test.ts', start_line: 1, end_line: 10, signature_hash: '', \
                  language: 'typescript', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: '', scip_id: ''})",
@@ -4627,7 +4654,7 @@ mod tests {
             let conn = env.store.connection().unwrap();
             for id in [first, second] {
                 conn.query(&format!(
-                    "CREATE (:Symbol {{id: 'test.ts::{id}::foo', name: 'foo', kind: 'method', \
+                    "CREATE (:Symbol {{vkey: 'v0:test.ts::{id}::foo', id: 'test.ts::{id}::foo', name: 'foo', kind: 'method', \
                      file: 'test.ts', start_line: 10, end_line: 15, signature_hash: '', \
                      language: 'typescript', visibility: 'public', parent: 'test.ts::{id}', \
                      docstring: '', complexity: 0, parameters: '', return_type: '', scip_id: ''}})"
@@ -4709,7 +4736,7 @@ mod tests {
         let (a, b) = (r#"test.ts::"a""#, r#"test.ts::"b""#);
         for id in [a, b] {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{}', name: 'n', kind: 'function', file: 'test.ts', \
+                "CREATE (:Symbol {{vkey: 'v0:{0}', id: '{0}', name: 'n', kind: 'function', file: 'test.ts', \
                  start_line: 1, end_line: 2, signature_hash: '', language: 'typescript', \
                  visibility: 'public', parent: '', docstring: '', complexity: 0, \
                  parameters: '', return_type: ''}})",
@@ -5018,14 +5045,14 @@ mod tests {
         env.add_file("test.ts");
         let conn = env.store.connection().unwrap();
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::C::foo#1', name: 'foo', kind: 'method', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::C::foo#1', id: 'test.ts::C::foo#1', name: 'foo', kind: 'method', \
              file: 'test.ts', start_line: 1, end_line: 5, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: '', \
              docstring: '', complexity: 0, parameters: '', return_type: ''})",
         )
         .unwrap();
         conn.query(
-            "CREATE (:Symbol {id: 'test.ts::C::foo#2', name: 'foo', kind: 'method', \
+            "CREATE (:Symbol {vkey: 'v0:test.ts::C::foo#2', id: 'test.ts::C::foo#2', name: 'foo', kind: 'method', \
              file: 'test.ts', start_line: 10, end_line: 15, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: '', \
              docstring: '', complexity: 0, parameters: '', return_type: ''})",
@@ -5100,7 +5127,7 @@ mod tests {
 
         for (id, start, end) in [("a.rs::A::foo", 10, 15), ("a.rs::B::foo", 20, 25)] {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: 'foo', kind: 'function', \
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: 'foo', kind: 'function', \
                  file: 'a.rs', start_line: {start}, end_line: {end}, signature_hash: '', \
                  language: 'rust', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''}})"
@@ -5282,7 +5309,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:Symbol {id: 'test.ts::widen', name: 'widen', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:test.ts::widen', id: 'test.ts::widen', name: 'widen', kind: 'function', \
                  file: 'test.ts', start_line: 10, end_line: 50, signature_hash: '', \
                  language: 'typescript', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",
@@ -5508,7 +5535,7 @@ mod tests {
         let conn = env.store.connection().unwrap();
         for (id, line) in [("t.ts::A::slots#1", 3), ("t.ts::A::slots#2", 4)] {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: 'slots', kind: 'method', file: 't.ts', \
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: 'slots', kind: 'method', file: 't.ts', \
                  start_line: {line}, end_line: {line}, signature_hash: '', language: 'typescript', \
                  visibility: 'public', parent: '', docstring: '', complexity: 0, parameters: '', \
                  return_type: ''}})"
@@ -5702,7 +5729,7 @@ mod tests {
         // tree-sitter's own row for A.foo, and an owner-less foo, both far from line 20
         for (id, line) in [("t.ts::A::foo", 1), ("t.ts::foo", 5)] {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: 'foo', kind: 'method', file: 't.ts', \
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: 'foo', kind: 'method', file: 't.ts', \
                  start_line: {line}, end_line: {line}, signature_hash: '', language: 'typescript', \
                  visibility: 'public', parent: '', docstring: '', complexity: 0, parameters: '', \
                  return_type: ''}})"
@@ -5780,7 +5807,7 @@ mod tests {
         {
             let _lock = env.store.write_lock().unwrap();
             let conn = env.store.connection().unwrap();
-            conn.query("CREATE (:Symbol {id: 'a.ts::Parent::run', name: 'run', kind: 'Method', file: 'a.ts', start_line: 1, end_line: 1, signature_hash: '', language: 'typescript', visibility: 'public', parent: 'a.ts::Parent', docstring: '', complexity: 0, parameters: '', return_type: '', scip_id: ''})").unwrap();
+            conn.query("CREATE (:Symbol {vkey: 'v0:a.ts::Parent::run', id: 'a.ts::Parent::run', name: 'run', kind: 'Method', file: 'a.ts', start_line: 1, end_line: 1, signature_hash: '', language: 'typescript', visibility: 'public', parent: 'a.ts::Parent', docstring: '', complexity: 0, parameters: '', return_type: '', scip_id: ''})").unwrap();
             conn.query("MATCH (f:File {id: 'a.ts'}), (s:Symbol {id: 'a.ts::Parent::run'}) CREATE (f)-[:DEFINES]->(s)").unwrap();
         }
         let global = |file: &str, descriptor: &str| {
@@ -5983,7 +6010,7 @@ mod scope_metadata_tests {
     fn seed(conn: &GatedConnection<'_>, id: &str) {
         let id = escape(id);
         conn.query(&format!(
-            "CREATE (:Symbol {{id: '{id}', name: 'n', kind: 'function', file: 'f.ts', start_line: 1, \
+            "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: 'n', kind: 'function', file: 'f.ts', start_line: 1, \
              end_line: 1, signature_hash: '', language: 'typescript', visibility: 'old', \
              parent: 'old', docstring: '', complexity: 0, parameters: '', return_type: ''}})"
         ))

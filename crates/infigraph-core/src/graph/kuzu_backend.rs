@@ -61,7 +61,7 @@ pub(crate) fn raw_query_on(store: &GraphStore, query: &str) -> Result<Vec<Vec<St
     let conn = store.connection()?;
     // The statement is the caller's own text and carries its own scope
     // (`scope::prepare_caller_cypher`); the scope of this `GraphQuery` is not used.
-    let q = GraphQuery::new(&conn, Scope::SOLE);
+    let q = GraphQuery::new(&conn, store.sole_scope());
     q.raw_query(query)
 }
 
@@ -83,10 +83,9 @@ pub struct KuzuBackend {
 
 impl KuzuBackend {
     pub fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            store: super::shared::open_writer(path)?,
-            scope: Scope::SOLE,
-        })
+        let store = super::shared::open_writer(path)?;
+        let scope = store.sole_scope();
+        Ok(Self { store, scope })
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
@@ -299,10 +298,10 @@ impl GraphBackend for KuzuBackend {
         let in_view = self.scope.holds_all(&["a", "b"]);
         let views = self.scope.bit();
         conn.query(&format!(
-            "MATCH (a:Symbol), (b:Symbol) WHERE a.id = '{}' AND b.id = '{}' AND {in_view} \
+            "MATCH (a:Symbol), (b:Symbol) WHERE {} AND {} AND {in_view} \
              MERGE (a)-[r:SIMILAR_TO {{views: {views}}}]->(b) SET r.score = {}",
-            crate::escape_str(id_a),
-            crate::escape_str(id_b),
+            self.scope.id_is_for("Symbol", "a", id_a),
+            self.scope.id_is_for("Symbol", "b", id_b),
             score
         ))
         .map_err(|e| anyhow::anyhow!("upsert_similar_edge failed: {}", e))?;
@@ -512,14 +511,14 @@ impl GraphBackend for KuzuBackend {
         let views = self.scope.bit();
         self.store.transaction(|conn| {
             for edge in edges {
-                let src_esc = crate::escape_str(&edge.symbol_id);
-                let tgt_esc = crate::escape_str(&edge.target_id);
+                let src_is = self.scope.id_is_for("Symbol", "s", &edge.symbol_id);
+                let tgt_is = self.scope.id_is_for("Symbol", "t", &edge.target_id);
                 let method_esc = crate::escape_str(&edge.method);
                 let path_esc = crate::escape_str(&edge.path);
                 // MERGE, not CREATE: a repeat of the same edge must converge,
                 // or every re-link grows the table by the whole batch (#166).
                 conn.query(&format!(
-                    "MATCH (s:Symbol), (t:Symbol) WHERE s.id = '{src_esc}' AND t.id = '{tgt_esc}' AND {in_view} \
+                    "MATCH (s:Symbol), (t:Symbol) WHERE {src_is} AND {tgt_is} AND {in_view} \
                      MERGE (s)-[:CALLS_SERVICE {{method: '{method_esc}', path: '{path_esc}', target_service: '', views: {views}}}]->(t)"
                 ))
                 .map_err(|e| anyhow::anyhow!("failed to create CALLS_SERVICE edge: {e}"))?;
@@ -539,12 +538,12 @@ impl GraphBackend for KuzuBackend {
             ))
                 .map_err(|e| anyhow::anyhow!("failed to clear existing taint flows: {e}"))?;
             for flow in flows {
-                let sym_esc = crate::escape_str(&flow.symbol_id);
+                let sym_is = self.scope.id_is_for("Symbol", "s", &flow.symbol_id);
                 let src_esc = crate::escape_str(&flow.source_kind);
                 let sink_esc = crate::escape_str(&flow.sink_kind);
                 let path_esc = crate::escape_str(&flow.path);
                 conn.query(&format!(
-                    "MATCH (s:Symbol) WHERE s.id = '{sym_esc}' AND {in_view} \
+                    "MATCH (s:Symbol) WHERE {sym_is} AND {in_view} \
                      CREATE (s)-[:TAINT_FLOW {{source_kind: '{src_esc}', sink_kind: '{sink_esc}', path: '{path_esc}', views: {views}}}]->(s)"
                 ))
                 .map_err(|e| anyhow::anyhow!("failed to create TAINT_FLOW edge: {e}"))?;
@@ -564,17 +563,19 @@ impl GraphBackend for KuzuBackend {
             ))
                 .map_err(|e| anyhow::anyhow!("failed to clear existing concerns: {e}"))?;
             for c in concerns {
-                let sym_esc = crate::escape_str(&c.symbol_id);
+                let sym_is = self.scope.id_is_for("Symbol", "s", &c.symbol_id);
                 let kind_esc = crate::escape_str(&c.kind);
                 let detail_esc = crate::escape_str(&c.detail);
                 let concern_id = format!("{}::{}", c.symbol_id, c.kind);
                 let id_esc = crate::escape_str(&concern_id);
+                let key = self.scope.key_field_for("Concern", &concern_id);
+                let concern_is = self.scope.id_is_for("Concern", "c", &concern_id);
                 conn.query(&format!(
-                    "CREATE (c:Concern {{id: '{id_esc}', kind: '{kind_esc}', detail: '{detail_esc}', views: {views}}})"
+                    "CREATE (c:Concern {{{key}id: '{id_esc}', kind: '{kind_esc}', detail: '{detail_esc}', views: {views}}})"
                 ))
                 .map_err(|e| anyhow::anyhow!("failed to create Concern node: {e}"))?;
                 conn.query(&format!(
-                    "MATCH (s:Symbol), (c:Concern) WHERE s.id = '{sym_esc}' AND c.id = '{id_esc}' AND {in_view} CREATE (s)-[:HAS_CONCERN {{views: {views}}}]->(c)"
+                    "MATCH (s:Symbol), (c:Concern) WHERE {sym_is} AND {concern_is} AND {in_view} CREATE (s)-[:HAS_CONCERN {{views: {views}}}]->(c)"
                 ))
                 .map_err(|e| anyhow::anyhow!("failed to link Concern to its symbol: {e}"))?;
             }
@@ -593,12 +594,12 @@ impl GraphBackend for KuzuBackend {
             ))
                 .map_err(|e| anyhow::anyhow!("failed to clear existing RESOLVES_TO edges: {e}"))?;
             for edge in edges {
-                let src_esc = crate::escape_str(&edge.caller_symbol);
-                let tgt_esc = crate::escape_str(&edge.target);
+                let src_is = self.scope.id_is_for("Symbol", "s", &edge.caller_symbol);
+                let tgt_is = self.scope.id_is_for("Symbol", "t", &edge.target);
                 let mech_esc = crate::escape_str(&edge.mechanism);
                 let cfg_esc = crate::escape_str(&edge.config_source);
                 conn.query(&format!(
-                    "MATCH (s:Symbol), (t:Symbol) WHERE s.id = '{src_esc}' AND t.id = '{tgt_esc}' AND {in_view} \
+                    "MATCH (s:Symbol), (t:Symbol) WHERE {src_is} AND {tgt_is} AND {in_view} \
                      CREATE (s)-[:RESOLVES_TO {{mechanism: '{mech_esc}', config_source: '{cfg_esc}', views: {views}}}]->(t)"
                 ))
                 .map_err(|e| anyhow::anyhow!("failed to create RESOLVES_TO edge: {e}"))?;
@@ -618,7 +619,12 @@ impl GraphBackend for KuzuBackend {
             let target_id = crate::escape_str(&c.target_id);
             let target_name = crate::escape_str(&c.target_name);
             let docstring = crate::escape_str(&c.docstring);
-            let caller_sym = crate::escape_str(&c.caller_symbol_id);
+            let target_is = self.scope.id_is_for("Symbol", "t", &c.target_id);
+            let target_key = self.scope.key_field_for("Symbol", &c.target_id);
+            let caller_is = self
+                .scope
+                .id_is_for("Symbol", "caller", &c.caller_symbol_id);
+            let far_is = self.scope.id_is_for("Symbol", "target", &c.target_id);
             let method = crate::escape_str(&c.method);
             let path = crate::escape_str(&c.path);
             let target_svc = crate::escape_str(&c.target_service);
@@ -627,11 +633,11 @@ impl GraphBackend for KuzuBackend {
             // Not a MERGE: a MERGE matches the row whatever view holds it, and would
             // leave this view without the target.
             let have_target = self.raw_query(&format!(
-                "MATCH (t:Symbol {{id: '{target_id}'}}) WHERE {in_view_t} RETURN t.id"
+                "MATCH (t:Symbol) WHERE {target_is} AND {in_view_t} RETURN t.id"
             ))?;
             if have_target.is_empty() {
                 let create_target = format!(
-                    "CREATE (t:Symbol {{id: '{target_id}', name: '{target_name}', \
+                    "CREATE (t:Symbol {{{target_key}id: '{target_id}', name: '{target_name}', \
                      kind: 'ExternalService', file: '(external)', start_line: 0, end_line: 0, \
                      signature_hash: '', language: 'external', visibility: 'public', \
                      parent: '', docstring: '{docstring}', complexity: 0, views: {views}}})"
@@ -640,7 +646,7 @@ impl GraphBackend for KuzuBackend {
             }
 
             let check_edge = format!(
-                "MATCH (caller:Symbol {{id: '{caller_sym}'}})-[r:CALLS_SERVICE]->(target:Symbol {{id: '{target_id}'}}) WHERE {in_view} RETURN caller.id"
+                "MATCH (caller:Symbol)-[r:CALLS_SERVICE]->(target:Symbol) WHERE {caller_is} AND {far_is} AND {in_view} RETURN caller.id"
             );
             let existing = self.raw_query(&check_edge)?;
             if !existing.is_empty() {
@@ -648,7 +654,7 @@ impl GraphBackend for KuzuBackend {
             }
 
             let create_edge = format!(
-                "MATCH (caller:Symbol {{id: '{caller_sym}'}}), (target:Symbol {{id: '{target_id}'}}) WHERE {in_view_ends} \
+                "MATCH (caller:Symbol), (target:Symbol) WHERE {caller_is} AND {far_is} AND {in_view_ends} \
                  CREATE (caller)-[:CALLS_SERVICE {{method: '{method}', path: '{path}', target_service: '{target_svc}', protocol: '{protocol}', views: {views}}}]->(target)"
             );
             self.raw_query(&create_edge)?;
@@ -663,21 +669,19 @@ impl GraphBackend for KuzuBackend {
         let in_view = self.scope.holds_all(&["m", "d"]);
         for dep in &result.deps {
             let id = format!("{}::{}", dep.ecosystem, dep.name);
-            let check = format!(
-                "MATCH (d:Dependency) WHERE d.id = '{}' AND {in_view_d} RETURN d.id",
-                crate::escape_str(&id)
-            );
+            let dep_is = self.scope.id_is_for("Dependency", "d", &id);
+            let check = format!("MATCH (d:Dependency) WHERE {dep_is} AND {in_view_d} RETURN d.id");
             let existing = self.raw_query(&check)?;
             if existing.is_empty() {
                 let insert = format!(
-                    "CREATE (d:Dependency {{id: '{}', name: '{}', version: '{}', ecosystem: '{}', is_dev: {}, views: {views}}})",
+                    "CREATE (d:Dependency {{{}id: '{}', name: '{}', version: '{}', ecosystem: '{}', is_dev: {}, views: {views}}})",
+                    self.scope.key_field_for("Dependency", &id),
                     crate::escape_str(&id), crate::escape_str(&dep.name), crate::escape_str(&dep.version), crate::escape_str(&dep.ecosystem), dep.is_dev
                 );
                 self.raw_query(&insert)?;
             } else {
                 let update = format!(
-                    "MATCH (d:Dependency) WHERE d.id = '{}' AND {in_view_d} SET d.version = '{}', d.is_dev = {}",
-                    crate::escape_str(&id),
+                    "MATCH (d:Dependency) WHERE {dep_is} AND {in_view_d} SET d.version = '{}', d.is_dev = {}",
                     crate::escape_str(&dep.version),
                     dep.is_dev
                 );
@@ -698,16 +702,14 @@ impl GraphBackend for KuzuBackend {
                 let r = crate::escape_str(repo);
                 format!(
                     "MATCH (m:Module), (d:Dependency) \
-                     WHERE m.file STARTS WITH '{r}/' AND m.file CONTAINS '{manifest_base}' AND d.id = '{}' AND {in_view} \
+                     WHERE m.file STARTS WITH '{r}/' AND m.file CONTAINS '{manifest_base}' AND {dep_is} AND {in_view} \
                      MERGE (m)-[e:DEPENDS_ON {{views: {views}}}]->(d) SET e.is_dev = {}",
-                    crate::escape_str(&id),
                     dep.is_dev
                 )
             } else {
                 format!(
-                    "MATCH (m:Module), (d:Dependency) WHERE m.file CONTAINS '{manifest_base}' AND d.id = '{}' AND {in_view} \
+                    "MATCH (m:Module), (d:Dependency) WHERE m.file CONTAINS '{manifest_base}' AND {dep_is} AND {in_view} \
                      MERGE (m)-[e:DEPENDS_ON {{views: {views}}}]->(d) SET e.is_dev = {}",
-                    crate::escape_str(&id),
                     dep.is_dev
                 )
             };
@@ -760,7 +762,8 @@ impl GraphBackend for KuzuBackend {
             );
 
             let create_cluster = format!(
-                "CREATE (c:Cluster {{id: '{}', name: '{}', description: '{}', views: {views}}})",
+                "CREATE (c:Cluster {{{}id: '{}', name: '{}', description: '{}', views: {views}}})",
+                self.scope.key_field_for("Cluster", &cluster_id),
                 crate::escape_str(&cluster_id),
                 crate::escape_str(&cluster_name),
                 crate::escape_str(&description),
@@ -770,9 +773,9 @@ impl GraphBackend for KuzuBackend {
             for &node in members {
                 let sym_id = &idx_to_id[node];
                 let create_edge = format!(
-                    "MATCH (s:Symbol), (c:Cluster) WHERE s.id = '{}' AND c.id = '{}' AND {in_view} CREATE (s)-[:MEMBER_OF {{views: {views}}}]->(c)",
-                    crate::escape_str(sym_id),
-                    crate::escape_str(&cluster_id),
+                    "MATCH (s:Symbol), (c:Cluster) WHERE {} AND {} AND {in_view} CREATE (s)-[:MEMBER_OF {{views: {views}}}]->(c)",
+                    self.scope.id_is_for("Symbol", "s", sym_id),
+                    self.scope.id_is_for("Cluster", "c", &cluster_id),
                 );
                 self.raw_query(&create_edge)?;
             }
@@ -804,13 +807,15 @@ impl GraphBackend for KuzuBackend {
             let val_esc = crate::escape_str(&b.value);
             let profile_esc = crate::escape_str(&b.profile);
             let src_esc = crate::escape_str(&b.source_file);
-            let sym_esc = crate::escape_str(&b.symbol_id);
+            let sym_is = self.scope.id_is_for("Symbol", "s", &b.symbol_id);
+            let binding_is = self.scope.id_is_for("ConfigBinding", "c", &id);
+            let key = self.scope.key_field_for("ConfigBinding", &id);
 
             self.raw_query(&format!(
-                "CREATE (c:ConfigBinding {{id: '{id_esc}', kind: '{kind_esc}', key: '{key_esc}', value: '{val_esc}', `profile`: '{profile_esc}', source_file: '{src_esc}', views: {views}}})"
+                "CREATE (c:ConfigBinding {{{key}id: '{id_esc}', kind: '{kind_esc}', key: '{key_esc}', value: '{val_esc}', `profile`: '{profile_esc}', source_file: '{src_esc}', views: {views}}})"
             ))?;
             self.raw_query(&format!(
-                "MATCH (s:Symbol), (c:ConfigBinding) WHERE s.id = '{sym_esc}' AND c.id = '{id_esc}' AND {in_view} CREATE (s)-[:HAS_CONFIG {{views: {views}}}]->(c)"
+                "MATCH (s:Symbol), (c:ConfigBinding) WHERE {sym_is} AND {binding_is} AND {in_view} CREATE (s)-[:HAS_CONFIG {{views: {views}}}]->(c)"
             ))?;
         }
 
@@ -929,25 +934,23 @@ impl KuzuBackend {
             .map(|e| format!("'{}'", crate::escape_str(&e.file)))
             .collect();
         let files_in = file_list.join(", ");
+        // Every row is found by the file's path, never by a key, so that a row the view's
+        // map has lost is still replaced (see `GraphStore::remove_file_conn`).
         let in_view_f = self.scope.holds("f");
         let in_view_s = self.scope.holds("s");
         let in_view_m = self.scope.holds("m");
 
         let _ = conn.query(&format!(
-            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.id IN [{}] AND {in_view_f} DETACH DELETE st",
-            files_in
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file IN [{files_in}] AND {in_view_s} DETACH DELETE st"
         ));
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file IN [{}] AND {in_view_s} DETACH DELETE s",
-            files_in
+            "MATCH (s:Symbol) WHERE s.file IN [{files_in}] AND {in_view_s} DETACH DELETE s"
         ));
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file IN [{}] AND {in_view_m} DETACH DELETE m",
-            files_in
+            "MATCH (f:File) WHERE f.id IN [{files_in}] AND {in_view_f} DETACH DELETE f"
         ));
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.id IN [{}] AND {in_view_f} DETACH DELETE f",
-            files_in
+            "MATCH (m:Module) WHERE m.file IN [{files_in}] AND {in_view_m} DETACH DELETE m"
         ));
 
         Ok(())
@@ -1078,7 +1081,7 @@ mod copy_refusal_tests {
             .inner()
             .connection()
             .unwrap()
-            .query("CREATE (:Symbol {id: 'x', name: 'x', kind: 'Function', file: 'x.py'})")
+            .query("CREATE (:Symbol {vkey: 'v0:x', id: 'x', name: 'x', kind: 'Function', file: 'x.py'})")
             .unwrap(); // a pending WAL, so the fold has work
 
         backend.inner().fold_before_copy().unwrap();

@@ -950,6 +950,16 @@ pub struct GraphStore {
     /// writer, which migrates on open, and for a reader only when a writer of this schema
     /// has opened the graph before. See [`GraphStore::sole_scope`].
     has_views: bool,
+    /// Whether this graph keys its file rows by `vkey` (`graph::view_map`): set like
+    /// `has_views`, from the schema the graph was stamped with.
+    has_keys: bool,
+    /// Each view's paths and the form of their hashes that their keys carry, for views
+    /// some statement has named a key in. A view is loaded from its `Module` rows the
+    /// first time, and after that changed by the writes that commit on this store.
+    key_maps: std::sync::RwLock<std::collections::HashMap<u8, super::view_map::ViewMap>>,
+    /// Counts the changes made to `key_maps`, so that a load that read the rows before a
+    /// change and would publish after it is thrown away.
+    key_epoch: std::sync::atomic::AtomicU64,
     /// When a mid-write fold was last attempted (unix ms), to rate-limit retries.
     last_mid_fold_ms: std::sync::atomic::AtomicU64,
     /// WAL size at which a long write folds mid-write; [`MID_WRITE_FOLD_WAL_BYTES`]
@@ -1085,6 +1095,28 @@ impl GraphStore {
         timeout: std::time::Duration,
         recover: &dyn Fn(&Path, &str) -> crate::quarantine::WalRecovery,
     ) -> Result<Self> {
+        Self::open_shaped(path, timeout, recover, true)
+    }
+
+    /// Open a graph whose tables, where this open creates them, are keyed by `id`: a
+    /// combined graph. Its rows are copies made in one pass from the graphs of a group,
+    /// under ids that carry the repository's name; no worktree shares it and no file
+    /// version is written into it twice, so it has nothing to key by.
+    pub fn open_keyed_by_id(path: &Path) -> Result<Self> {
+        Self::open_shaped(
+            path,
+            GRAPH_WRITE_TIMEOUT,
+            &crate::quarantine::try_recover_by_setting_wal_aside,
+            false,
+        )
+    }
+
+    fn open_shaped(
+        path: &Path,
+        timeout: std::time::Duration,
+        recover: &dyn Fn(&Path, &str) -> crate::quarantine::WalRecovery,
+        keyed_when_new: bool,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1181,12 +1213,16 @@ impl GraphStore {
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
             writer_thread: std::sync::Arc::default(),
+            has_keys: false,
+            key_maps: std::sync::RwLock::default(),
+            key_epoch: std::sync::atomic::AtomicU64::new(0),
             last_mid_fold_ms: std::sync::atomic::AtomicU64::new(0),
             mid_write_fold_bytes: std::sync::atomic::AtomicU64::new(MID_WRITE_FOLD_WAL_BYTES),
             mid_fold_attempts: std::sync::atomic::AtomicU64::new(0),
         };
+        let mut store = store;
         let lock = WriteLock::acquire_with_timeout(&store.lock_path, timeout)?;
-        store.init_schema(&lock)?;
+        store.has_keys = store.init_schema(&lock, keyed_when_new)?;
         // #146: a hard-exit marker only ever explains a dead-holder WAL, and
         // this function refuses one above -- so reaching here proves the state
         // the marker described is over. Drop it rather than let it outlive
@@ -1206,10 +1242,93 @@ impl GraphStore {
     /// handles read all of it with [`Scope::UNSCOPED`] until a writer migrates it.
     pub fn sole_scope(&self) -> Scope {
         if self.has_views {
-            Scope::SOLE
+            Scope::SOLE.with_keys(self.has_keys)
         } else {
             Scope::UNSCOPED
         }
+    }
+
+    /// Whether this graph keys its file rows by `vkey`: whether its tables were made by
+    /// a build that does. A graph an older build wrote keeps its rows keyed by `id`
+    /// until it is rebuilt, because a table's primary key cannot be changed where it
+    /// stands.
+    pub fn has_keys(&self) -> bool {
+        self.has_keys
+    }
+
+    fn reads_keys(&self) -> bool {
+        self.connection()
+            .ok()
+            .and_then(|conn| super::schema::tables_have_keys(&conn).ok().flatten())
+            .unwrap_or(false)
+    }
+
+    /// The key of the row with this id in view number `view`, when that view's map is
+    /// loaded. `GatedConnection` loads it and layers a write's own changes over it.
+    pub(super) fn loaded_key_of(&self, view: u8, id: &str) -> Option<String> {
+        let maps = self.key_maps.read().unwrap_or_else(|e| e.into_inner());
+        maps.get(&view).map(|map| map.key_of(view, id))
+    }
+
+    pub(super) fn key_map_is_loaded(&self, view: u8) -> bool {
+        let maps = self.key_maps.read().unwrap_or_else(|e| e.into_inner());
+        maps.contains_key(&view)
+    }
+
+    pub(super) fn key_epoch(&self) -> u64 {
+        self.key_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Publish a view's map as loaded from its rows, unless a write changed the maps since
+    /// `epoch` was read: the rows were then read before that write and say less than it.
+    pub(super) fn publish_key_map(
+        &self,
+        view: u8,
+        map: super::view_map::ViewMap,
+        epoch: u64,
+    ) -> bool {
+        let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
+        if maps.contains_key(&view) {
+            // Another load got here first, and every commit since has changed that map
+            // where it stands: it is the newer of the two.
+            return true;
+        }
+        if self.key_epoch() != epoch {
+            return false;
+        }
+        maps.insert(view, map);
+        true
+    }
+
+    /// Apply what a committed write changed. `None` for a hash means the view dropped the
+    /// path. A view whose map is not loaded takes no change: its rows say it all.
+    pub(super) fn apply_key_changes(
+        &self,
+        changes: &std::collections::HashMap<(u8, String), Option<String>>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
+        self.key_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for ((view, path), h) in changes {
+            if let Some(map) = maps.get_mut(view) {
+                match h {
+                    Some(h) => map.set(path, h),
+                    None => map.remove(path),
+                }
+            }
+        }
+    }
+
+    /// Drop every loaded map: after a failure that leaves the rows and the maps unsure of
+    /// each other. Each is loaded again from its rows when next asked.
+    pub(super) fn forget_key_maps(&self) {
+        let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
+        self.key_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        maps.clear();
     }
 
     /// Directory containing the graph database files. Used for disk-space
@@ -1301,7 +1420,7 @@ impl GraphStore {
         })?;
         refuse_newer_schema(&db, path)?;
         let has_views = read_stored_schema_version(&db) >= super::schema::VIEWS_SINCE_SCHEMA;
-        Ok(Self {
+        let mut store = Self {
             db,
             _rw_guard: None,
             lock_path,
@@ -1311,10 +1430,15 @@ impl GraphStore {
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
             writer_thread: std::sync::Arc::default(),
+            has_keys: false,
+            key_maps: std::sync::RwLock::default(),
+            key_epoch: std::sync::atomic::AtomicU64::new(0),
             last_mid_fold_ms: std::sync::atomic::AtomicU64::new(0),
             mid_write_fold_bytes: std::sync::atomic::AtomicU64::new(MID_WRITE_FOLD_WAL_BYTES),
             mid_fold_attempts: std::sync::atomic::AtomicU64::new(0),
-        })
+        };
+        store.has_keys = store.reads_keys();
+        Ok(store)
     }
 
     /// Like [`open_read_only`](Self::open_read_only), but on a dead-holder
@@ -1843,14 +1967,18 @@ impl GraphStore {
         }
     }
 
-    fn init_schema(&self, _witness: &WriteLock) -> Result<()> {
+    /// Create what the graph lacks and stamp it. Returns whether its tables are keyed by
+    /// `vkey`: as they stand where the graph has them, else `keyed_when_new`.
+    fn init_schema(&self, _witness: &WriteLock, keyed_when_new: bool) -> Result<bool> {
         let conn = self.connection()?;
+        let keyed = super::schema::tables_have_keys(&conn)?.unwrap_or(keyed_when_new);
         for ddl in CREATE_SCHEMA {
-            conn.query(ddl)
+            let ddl = super::schema::ddl_for(ddl, keyed);
+            conn.query(&ddl)
                 .map_err(|e| anyhow::anyhow!("schema error: {e}\n  DDL: {ddl}"))?;
         }
         for migration in MIGRATIONS {
-            let _ = conn.query(migration);
+            let _ = conn.query(&super::schema::ddl_for(migration, keyed));
         }
         // Before the stamp: a graph stamped with this version has `views` on every
         // table of the code graph, plugin edge tables included, or this open fails.
@@ -1869,8 +1997,8 @@ impl GraphStore {
         .map_err(|e| anyhow::anyhow!("failed to stamp schema version: {e}"))?;
         // Only a graph with nothing in it is stamped with the id scheme: one
         // that holds symbols keeps the scheme they were written under.
-        super::id_scheme::stamp_if_empty(&conn)?;
-        Ok(())
+        super::id_scheme::stamp_if_empty(&conn, keyed)?;
+        Ok(keyed)
     }
 
     /// Bump the graph's AST generation counter (R3.3.3/docs/DESIGN-hardening.md
@@ -2017,22 +2145,28 @@ impl GraphStore {
         let in_view_f = scope.holds("f");
         let in_view_s = scope.holds("s");
         let in_view_m = scope.holds("m");
+        // Every row is found by the file's path, never by a key: a removal that was cut
+        // off leaves rows the view's map no longer knows, and the next one must still
+        // reach them. `Module` goes last, since the map is read from it: until the last
+        // statement ran, a new handle still knows the path. `File` has a row per file.
+        let file_lit = escape(file);
         let _ = conn.query(&format!(
-            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE st",
-            escape(file)
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE st"
         ));
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view_s} DETACH DELETE s",
-            escape(file)
+            "MATCH (s:Symbol) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE s"
         ));
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file = '{}' AND {in_view_m} DETACH DELETE m",
-            escape(file)
+            "MATCH (f:File) WHERE f.id = '{file_lit}' AND {in_view_f} DETACH DELETE f"
         ));
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE f",
-            escape(file)
+            "MATCH (m:Module) WHERE m.file = '{file_lit}' AND {in_view_m} DETACH DELETE m"
         ));
+        // The view holds no version of the file from here on.
+        if scope.keyed() {
+            conn.key_map_remove(scope, file)
+                .map_err(|e| anyhow::anyhow!("reading the keys of the graph's files: {e}"))?;
+        }
         Ok(())
     }
 
@@ -2569,7 +2703,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for i in 0..200 {
                 conn.query(&format!(
-                    "CREATE (:File {{id: 'f{i}.rs', name: 'f{i}.rs', path: 'f{i}.rs', \
+                    "CREATE (:File {{vkey: 'v0:f{i}.rs', id: 'f{i}.rs', name: 'f{i}.rs', path: 'f{i}.rs', \
                      language: 'rust', symbol_count: 0}})"
                 ))
                 .unwrap();
@@ -2614,7 +2748,7 @@ mod tests {
         {
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2649,7 +2783,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2707,7 +2841,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2747,7 +2881,7 @@ mod tests {
         writer.query("BEGIN TRANSACTION").unwrap();
         writer
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2780,7 +2914,7 @@ mod tests {
         writer.query("BEGIN TRANSACTION").unwrap();
         writer
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2847,7 +2981,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -3454,7 +3588,7 @@ mod tests {
             let store = GraphStore::open(&db_path).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -3572,14 +3706,77 @@ mod tests {
         drop(GraphStore::open(&db_path).unwrap());
 
         let db = Database::new(&db_path, SystemConfig::default()).unwrap();
-        assert_eq!(read_stored_schema_version(&db), 2);
+        assert_eq!(read_stored_schema_version(&db), 3);
         let err = refuse_schema_newer_than(&db, &db_path, 1)
-            .expect_err("a binary of schema 1 must refuse a graph of schema 2");
+            .expect_err("a binary of schema 1 must refuse a graph of a later schema");
         let text = err.to_string();
         assert!(text.contains("newer infigraph"), "{text}");
-        assert!(text.contains("schema v2"), "{text}");
+        assert!(text.contains("schema v3"), "{text}");
         assert!(text.contains("up to v1"), "{text}");
-        refuse_schema_newer_than(&db, &db_path, 2).expect("this build opens it");
+        refuse_schema_newer_than(&db, &db_path, 3).expect("this build opens it");
+    }
+
+    /// Schema 3 keys the file rows by `vkey`. A binary that knows schema 2 creates those
+    /// rows without a key, which the engine refuses one statement at a time and half way
+    /// through a write, so it has to refuse the graph before it writes anything.
+    #[test]
+    fn a_binary_that_knows_schema_two_refuses_schema_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(crate::graph::names::STEM);
+        drop(GraphStore::open(&db_path).unwrap());
+
+        let db = Database::new(&db_path, SystemConfig::default()).unwrap();
+        let err = refuse_schema_newer_than(&db, &db_path, 2)
+            .expect_err("a binary of schema 2 must refuse a graph of schema 3");
+        let text = err.to_string();
+        assert!(text.contains("schema v3"), "{text}");
+        assert!(text.contains("up to v2"), "{text}");
+    }
+
+    /// The epoch check on a view's map: rows read before a commit say less than the
+    /// commit, so a map made from them is not taken; but once a view has a map, a late
+    /// load has nothing to add and is not a failure.
+    #[test]
+    fn a_map_read_before_a_commit_is_not_taken_and_a_late_one_is_not_a_failure() {
+        use crate::graph::view_map::ViewMap;
+        let dir = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(&dir.path().join(crate::graph::names::STEM)).unwrap();
+        let rows = |hash: &str| {
+            ViewMap::from_rows(vec![("src/a.rs".to_string(), format!("src/a.rs@{hash}"))])
+        };
+
+        // A load reads the rows, then a commit lands before the load publishes.
+        let before_commit = store.key_epoch();
+        let mut commit = std::collections::HashMap::new();
+        commit.insert((0u8, "src/a.rs".to_string()), Some("2222".to_string()));
+        store.apply_key_changes(&commit);
+        assert!(
+            !store.publish_key_map(0, rows("1111"), before_commit),
+            "rows read before the commit must be read again"
+        );
+        assert!(!store.key_map_is_loaded(0));
+
+        // Read again, after the commit: taken.
+        assert!(store.publish_key_map(0, rows("2222"), store.key_epoch()));
+        assert_eq!(
+            store.loaded_key_of(0, "src/a.rs::f").as_deref(),
+            Some("src/a.rs::f@2222")
+        );
+
+        // A second load that raced the first and another commit: the view has its map,
+        // which that commit changed where it stands. Nothing to read again.
+        let stale = store.key_epoch();
+        commit.insert((0u8, "src/a.rs".to_string()), Some("3333".to_string()));
+        store.apply_key_changes(&commit);
+        assert!(
+            store.publish_key_map(0, rows("2222"), stale),
+            "a view that already has its map is loaded"
+        );
+        assert_eq!(
+            store.loaded_key_of(0, "src/a.rs::f").as_deref(),
+            Some("src/a.rs::f@3333"),
+            "and the late load does not put older rows over it"
+        );
     }
 
     #[test]

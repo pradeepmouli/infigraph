@@ -624,7 +624,7 @@ mod tests {
                 .connection()
                 .unwrap()
                 .query(
-                    "CREATE (:Symbol {id: 'a.rs::f', name: 'f', kind: 'function', file: 'a.rs', \
+                    "CREATE (:Symbol {vkey: 'v0:a.rs::f', id: 'a.rs::f', name: 'f', kind: 'function', file: 'a.rs', \
                      start_line: 1, end_line: 1, signature_hash: '', language: 'rust', \
                      visibility: '', parent: '', docstring: '', complexity: 0, parameters: '', \
                      return_type: ''})",

@@ -28,7 +28,7 @@ fn shared_search_reuses_data_observes_writes_and_releases_unused_state() {
     let create = |name: &str| {
         let conn = store.connection().unwrap();
         conn.query(&format!(
-        "CREATE (:Symbol {{id: '{name}', name: '{name}', kind: 'function', file: 'app.py', docstring: '', start_line: 1, end_line: 2}})" )).unwrap();
+        "CREATE (:Symbol {{vkey: 'v0:{name}', id: '{name}', name: '{name}', kind: 'function', file: 'app.py', docstring: '', start_line: 1, end_line: 2}})" )).unwrap();
     };
     create("cache_probe");
     let liveness = Arc::new(Liveness::new());

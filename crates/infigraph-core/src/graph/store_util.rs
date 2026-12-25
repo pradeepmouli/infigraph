@@ -644,7 +644,13 @@ pub(crate) fn unwind_edges_from_pairs(
         sent += 1;
         let pair_list: Vec<String> = chunk
             .iter()
-            .map(|(a, b)| format!("{{a: '{}', b: '{}'}}", escape(a), escape(b)))
+            .map(|(a, b)| {
+                format!(
+                    "{{a: {}, b: {}}}",
+                    scope.key_lit_for(src_label, a),
+                    scope.key_lit_for(dst_label, b)
+                )
+            })
             .collect();
         // Per-chunk failures stay non-fatal: this is the terminal
         // fallback and a chunk can legitimately fail on a bad endpoint.
@@ -681,14 +687,16 @@ pub(crate) fn unwind_edges_from_pairs(
 /// pre-filter so the two can never drift apart.
 const MISSING_PK_MARKER: &str = "Unable to find primary key value ";
 
-/// Every primary key currently present in `label`'s node table.
+/// Every primary key currently present in `label`'s node table: the ids, or the keys on a
+/// graph that keys `label` by `vkey`.
 ///
-/// One scan of the id column. Only ever called after a COPY has already
+/// One scan of the key column. Only ever called after a COPY has already
 /// failed with a missing endpoint, so the happy path never pays for it.
 fn existing_ids(conn: &GatedConnection, label: &str, scope: Scope) -> Result<HashSet<String>> {
     let in_view = scope.holds("n");
+    let key = scope.key_col_for(label);
     let result = conn
-        .query(&format!("MATCH (n:{label}) WHERE {in_view} RETURN n.id"))
+        .query(&format!("MATCH (n:{label}) WHERE {in_view} RETURN n.{key}"))
         .map_err(|e| anyhow::anyhow!("failed to read {label} ids: {e}"))?;
     let mut ids = HashSet::new();
     for row in result {
@@ -726,6 +734,7 @@ fn prefilter_pairs_against_existing(
     dst_label: &str,
     scope: Scope,
 ) -> Result<()> {
+    let keys = key_pairs(&store.connection()?, scope, src_label, dst_label, pairs)?;
     // A fresh connection, not the one that just failed: a caught COPY
     // failure can leave that connection's transaction bookkeeping wedged
     // (see this function's caller).
@@ -737,8 +746,89 @@ fn prefilter_pairs_against_existing(
         Some(existing_ids(&conn, dst_label, scope)?)
     };
     let dst_ids = dst_ids.as_ref().unwrap_or(&src_ids);
-    pairs.retain(|(a, b)| src_ids.contains(a) && dst_ids.contains(b));
+    let mut keys = keys.iter();
+    pairs.retain(|_| {
+        keys.next()
+            .is_some_and(|(a, b)| src_ids.contains(a) && dst_ids.contains(b))
+    });
     Ok(())
+}
+
+/// The value of the key column for the row of `label` with this id: what a bulk load's
+/// file names an end by, where no marker can stand. The id itself where `id` is the key.
+pub(crate) fn key_value(
+    conn: &GatedConnection<'_>,
+    scope: Scope,
+    label: &str,
+    id: &str,
+) -> Result<String> {
+    use super::scope::KeyKind;
+    Ok(match (scope.keyed(), KeyKind::of(label)) {
+        (false, _) | (_, KeyKind::Id) => id.to_string(),
+        (true, KeyKind::View) => super::view_map::view_key(scope.view_number(), id),
+        (true, KeyKind::Version) => conn
+            .key_of(scope, id)
+            .map_err(|e| anyhow::anyhow!("reading the key of {id}: {e}"))?,
+    })
+}
+
+/// The key column of a node table's bulk-load file: the key of each id, in order. `None`
+/// where `id` is the label's key, and the file has no such column.
+pub(crate) fn key_column<S: AsRef<str>>(
+    conn: &GatedConnection<'_>,
+    scope: Scope,
+    label: &str,
+    ids: &[S],
+) -> Result<Option<Vec<String>>> {
+    if scope.key_column_for(label).is_empty() {
+        return Ok(None);
+    }
+    ids.iter()
+        .map(|id| key_value(conn, scope, label, id.as_ref()))
+        .collect::<Result<Vec<_>>>()
+        .map(Some)
+}
+
+/// A node table's bulk-load file with `keys` as its first column, `vkey`, when there are
+/// keys to write.
+pub(crate) fn write_keyed_node_parquet(
+    path: &Path,
+    keys: Option<Vec<String>>,
+    fields: &[(&str, arrow::datatypes::DataType)],
+    mut columns: Vec<std::sync::Arc<dyn arrow::array::Array>>,
+) -> Result<()> {
+    let Some(keys) = keys else {
+        return parquet_loader::write_node_parquet(path, fields, columns);
+    };
+    let mut keyed = vec![("vkey", arrow::datatypes::DataType::Utf8)];
+    keyed.extend(fields.iter().cloned());
+    columns.insert(
+        0,
+        std::sync::Arc::new(arrow::array::StringArray::from(keys)),
+    );
+    parquet_loader::write_node_parquet(path, &keyed, columns)
+}
+
+/// [`key_value`] for both ends of each pair.
+pub(crate) fn key_pairs(
+    conn: &GatedConnection<'_>,
+    scope: Scope,
+    src_label: &str,
+    dst_label: &str,
+    pairs: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    if !scope.keyed() {
+        return Ok(pairs.to_vec());
+    }
+    pairs
+        .iter()
+        .map(|(a, b)| {
+            Ok((
+                key_value(conn, scope, src_label, a)?,
+                key_value(conn, scope, dst_label, b)?,
+            ))
+        })
+        .collect()
 }
 
 /// Extract the offending value from a Kuzu COPY-failure error message, if it
@@ -807,10 +897,9 @@ pub(crate) fn copy_edges_with_bad_record_retry(
         }
         gate.tick()?;
         let conn = store.connection()?;
-        let refs: Vec<(&str, &str)> = pairs
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .collect();
+        // The file names each end by its key; `pairs` keeps the ids, for the fallback.
+        let keys = key_pairs(&conn, scope, src_label, dst_label, &pairs)?;
+        let refs: Vec<(&str, &str)> = keys.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         if parquet_loader::write_scoped_edge_parquet(edge_pq, &refs, scope.bit()).is_err() {
             break;
         }
@@ -867,7 +956,8 @@ pub(crate) fn copy_edges_with_bad_record_retry(
                 }
                 if let Some(bad) = extract_bad_copy_value(&msg) {
                     let before = pairs.len();
-                    pairs.retain(|(a, b)| a != bad && b != bad);
+                    let mut keys = keys.iter();
+                    pairs.retain(|_| keys.next().is_some_and(|(a, b)| a != bad && b != bad));
                     if pairs.len() < before {
                         eprintln!(
                             "warn: COPY {table} dropped {} bad-PK record(s) (attempt {}/{MAX_BAD_RECORD_RETRIES}), retrying",
@@ -935,9 +1025,10 @@ pub(crate) fn pair_edge_statement_stamped(
 ) -> String {
     let in_view_a = scope.holds("a");
     let in_view_b = scope.holds("b");
+    let (key_a, key_b) = (scope.key_col_for(src_label), scope.key_col_for(dst_label));
     format!(
-        "UNWIND [{pairs_literal}] AS p MATCH (a:{src_label}) WHERE a.id = p.a AND {in_view_a} \
-         MATCH (b:{dst_label}) WHERE b.id = p.b AND {in_view_b} \
+        "UNWIND [{pairs_literal}] AS p MATCH (a:{src_label}) WHERE a.{key_a} = p.a AND {in_view_a} \
+         MATCH (b:{dst_label}) WHERE b.{key_b} = p.b AND {in_view_b} \
          CREATE (a)-[:{rel} {{views: {views}}}]->(b)"
     )
 }
@@ -958,18 +1049,30 @@ pub(crate) fn pair_edge_merge_statement(
     let in_view_a = scope.holds("a");
     let in_view_b = scope.holds("b");
     let views = scope.bit();
+    let (key_a, key_b) = (scope.key_col_for(src_label), scope.key_col_for(dst_label));
     format!(
-        "UNWIND [{pairs_literal}] AS p MATCH (a:{src_label}) WHERE a.id = p.a AND {in_view_a} \
-         MATCH (b:{dst_label}) WHERE b.id = p.b AND {in_view_b} \
+        "UNWIND [{pairs_literal}] AS p MATCH (a:{src_label}) WHERE a.{key_a} = p.a AND {in_view_a} \
+         MATCH (b:{dst_label}) WHERE b.{key_b} = p.b AND {in_view_b} \
          MERGE (a)-[:{rel} {{views: {views}}}]->(b)"
     )
 }
 
 /// The `{a, b}` literal list [`pair_edge_statement`] takes, for pairs of ids.
-pub(crate) fn pair_literals(pairs: &[(String, String)]) -> String {
+pub(crate) fn pair_literals(
+    src_label: &str,
+    dst_label: &str,
+    pairs: &[(String, String)],
+    scope: Scope,
+) -> String {
     pairs
         .iter()
-        .map(|(src, dst)| format!("{{a: '{}', b: '{}'}}", escape(src), escape(dst)))
+        .map(|(src, dst)| {
+            format!(
+                "{{a: {}, b: {}}}",
+                scope.key_lit_for(src_label, src),
+                scope.key_lit_for(dst_label, dst)
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1015,7 +1118,7 @@ pub(crate) fn write_absent_edges_stamped<S: AsRef<str>, D: AsRef<str>>(
             src_label,
             dst_label,
             rel,
-            &pair_literals(chunk),
+            &pair_literals(src_label, dst_label, chunk, scope),
             scope,
             views,
         ))?;
@@ -1131,10 +1234,10 @@ fn existing_edges_of(
     }
 }
 
-fn id_literals(sources: &[&str]) -> String {
+fn id_literals(label: &str, sources: &[&str], scope: Scope) -> String {
     sources
         .iter()
-        .map(|s| format!("'{}'", escape(s)))
+        .map(|s| scope.key_lit_for(label, s))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1172,8 +1275,9 @@ fn existing_edges_in_list(
         conn,
         table,
         &format!(
-            "MATCH (a:{src_label})-[r:{table}]->(b:{dst_label}) WHERE a.id IN [{}] AND {in_view} RETURN a.id, b.id",
-            id_literals(sources)
+            "MATCH (a:{src_label})-[r:{table}]->(b:{dst_label}) WHERE a.{} IN [{}] AND {in_view} RETURN a.id, b.id",
+            scope.key_col_for(src_label),
+            id_literals(src_label, sources, scope)
         ),
     )
 }
@@ -1194,8 +1298,9 @@ fn existing_edges_unwind(
         conn,
         table,
         &format!(
-            "UNWIND [{}] AS x MATCH (a:{src_label} {{id: x}})-[r:{table}]->(b:{dst_label}) WHERE {in_view} RETURN a.id, b.id",
-            id_literals(sources)
+            "UNWIND [{}] AS x MATCH (a:{src_label} {{{}: x}})-[r:{table}]->(b:{dst_label}) WHERE {in_view} RETURN a.id, b.id",
+            id_literals(src_label, sources, scope),
+            scope.key_col_for(src_label)
         ),
     )
 }
@@ -1232,8 +1337,18 @@ fn existing_edges_join(
     use arrow::array::StringArray;
     use arrow::datatypes::DataType;
 
-    let sources = StringArray::from(probes.iter().map(|(s, _)| *s).collect::<Vec<_>>());
-    let targets = StringArray::from(probes.iter().map(|(_, t)| *t).collect::<Vec<_>>());
+    // The file is data, where no marker can stand: it names each end by its key.
+    let sources = probes
+        .iter()
+        .map(|(s, _)| key_value(conn, scope, src_label, s))
+        .collect::<Result<Vec<_>>>()?;
+    let targets = probes
+        .iter()
+        .map(|(_, t)| key_value(conn, scope, dst_label, t))
+        .collect::<Result<Vec<_>>>()?;
+    let (key_a, key_b) = (scope.key_col_for(src_label), scope.key_col_for(dst_label));
+    let sources = StringArray::from(sources);
+    let targets = StringArray::from(targets);
     let path = staging_parquet("infigraph_absent_edges");
     let result = parquet_loader::write_node_parquet(
         &path,
@@ -1246,7 +1361,7 @@ fn existing_edges_join(
             table,
             &format!(
                 "LOAD FROM '{}' WITH s, t MATCH (a:{src_label})-[r:{table}]->(b:{dst_label}) \
-                 WHERE a.id = s AND b.id = t AND {in_view} RETURN a.id, b.id",
+                 WHERE a.{key_a} = s AND b.{key_b} = t AND {in_view} RETURN a.id, b.id",
                 fwd_slash_path(&path)
             ),
         )
@@ -1339,20 +1454,27 @@ pub(crate) fn absent_edges(
 /// key, then each child id of `child_ids_literal` (already escaped, quoted)
 /// by primary-key lookup -- not `s.id IN [...]`, which full-scans the
 /// child table under a FILTER. See `pair_edge_statement`.
-pub(crate) fn fanout_edge_statement(
+pub(crate) fn fanout_edge_statement<S: AsRef<str>>(
     parent_label: &str,
     child_label: &str,
     rel: &str,
-    parent_id_escaped: &str,
-    child_ids_literal: &str,
+    parent_id: &str,
+    child_ids: &[S],
     scope: Scope,
 ) -> String {
     let in_view_m = scope.holds("m");
     let in_view_s = scope.holds("s");
     let views = scope.bit();
+    let parent_is = scope.id_is_for(parent_label, "m", parent_id);
+    let child_key = scope.key_col_for(child_label);
+    let child_ids_literal = child_ids
+        .iter()
+        .map(|id| scope.key_lit_for(child_label, id.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "MATCH (m:{parent_label}) WHERE m.id = '{parent_id_escaped}' AND {in_view_m} \
-         UNWIND [{child_ids_literal}] AS cid MATCH (s:{child_label}) WHERE s.id = cid AND {in_view_s} \
+        "MATCH (m:{parent_label}) WHERE {parent_is} AND {in_view_m} \
+         UNWIND [{child_ids_literal}] AS cid MATCH (s:{child_label}) WHERE s.{child_key} = cid AND {in_view_s} \
          CREATE (m)-[:{rel} {{views: {views}}}]->(s)"
     )
 }
@@ -1493,7 +1615,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for i in 0..n {
                 conn.query(&format!(
-                    "CREATE (s:Symbol {{id: 'a.py::s{i}', name: 's{i}', kind: 'Function', file: 'a.py'}})"
+                    "CREATE (s:Symbol {{vkey: 'v0:a.py::s{i}', id: 'a.py::s{i}', name: 's{i}', kind: 'Function', file: 'a.py'}})"
                 ))
                 .unwrap();
             }
@@ -1897,7 +2019,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for id in &ids {
                 conn.query(&format!(
-                    "CREATE (s:Symbol {{id: '{}', name: 'n', kind: 'Function', file: 'a.py'}})",
+                    "CREATE (s:Symbol {{vkey: 'v0:{0}', id: '{0}', name: 'n', kind: 'Function', file: 'a.py'}})",
                     super::escape(id)
                 ))
                 .unwrap();
@@ -1985,7 +2107,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for id in ["line break", "a b tab", "plain"] {
                 conn.query(&format!(
-                    "CREATE (s:Symbol {{id: '{id}', name: 'n', kind: 'Function', file: 'a.py'}})"
+                    "CREATE (s:Symbol {{vkey: 'v0:{id}', id: '{id}', name: 'n', kind: 'Function', file: 'a.py'}})"
                 ))
                 .unwrap();
             }
@@ -3086,7 +3208,7 @@ mod tests {
             "Symbol",
             "DEFINES",
             "a.py",
-            "'a.py::f', 'a.py::g'",
+            &["a.py::f", "a.py::g"],
             crate::graph::Scope::SOLE,
         );
         let p = plan(&fanout);
@@ -3161,12 +3283,12 @@ mod tests {
         std::fs::write(
             &csv,
             (0..3)
-                .map(|i| format!("a.py::s{i},s{i},Function,a.py\n"))
+                .map(|i| format!("v0:a.py::s{i},a.py::s{i},s{i},Function,a.py\n"))
                 .collect::<String>(),
         )
         .unwrap();
         conn.query(&format!(
-            "COPY Symbol (id, name, kind, file) FROM '{}'",
+            "COPY Symbol (vkey, id, name, kind, file) FROM '{}'",
             csv.to_string_lossy()
         ))
         .expect("the COPY itself succeeds -- that is what makes this silent");
@@ -3229,27 +3351,29 @@ mod tests {
             p.matches("SCAN_NODE_TABLE").count() - p.matches("PRIMARY_KEY_SCAN_NODE_TABLE").count()
         };
 
-        // Literal ids: both layouts already plan as key lookups.
+        // Literal keys: both layouts already plan as key lookups. A symbol's primary key
+        // is `vkey`; a match on `id` scans (`tests/engine_key_assumptions.rs`), which is
+        // why every statement asks its scope how to name a row.
         assert_eq!(
             full_scans(
-                "MATCH (a:Symbol), (b:Symbol) WHERE a.id = 'a.py::s1' AND b.id = 'a.py::s2' \
+                "MATCH (a:Symbol), (b:Symbol) WHERE a.vkey = 'v0:a.py::s1' AND b.vkey = 'v0:a.py::s2' \
                  CREATE (a)-[:CALLS]->(b)"
             ),
             0
         );
         assert_eq!(
             full_scans(
-                "MATCH (a:Symbol) WHERE a.id = 'a.py::s1' MATCH (b:Symbol) WHERE b.id = 'a.py::s2' \
+                "MATCH (a:Symbol) WHERE a.vkey = 'v0:a.py::s1' MATCH (b:Symbol) WHERE b.vkey = 'v0:a.py::s2' \
                  CREATE (a)-[:CALLS]->(b)"
             ),
             0
         );
 
         // Variable ids, in the one-`MATCH` form that used to scan both tables.
-        let lit = "{a: 'a.py::s1', b: 'a.py::s2'}, {a: 'a.py::s1', b: 'a.py::s3'}";
+        let lit = "{a: 'v0:a.py::s1', b: 'v0:a.py::s2'}, {a: 'v0:a.py::s1', b: 'v0:a.py::s3'}";
         let one_match = format!(
             "UNWIND [{lit}] AS p MATCH (a:Symbol), (b:Symbol) \
-             WHERE a.id = p.a AND b.id = p.b CREATE (a)-[:CALLS]->(b)"
+             WHERE a.vkey = p.a AND b.vkey = p.b CREATE (a)-[:CALLS]->(b)"
         );
         assert!(
             plan(&one_match).contains("PRIMARY_KEY_LOOKUP"),

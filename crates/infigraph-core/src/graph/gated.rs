@@ -23,6 +23,7 @@
 //! * `COPY (...) TO` reads: the database says so (`is_read_only`), not the text.
 
 use super::rows::Rows;
+use super::scope::Scope;
 use super::store::GraphStore;
 use kuzu::{Connection, Error, PreparedStatement, QueryResult};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,18 @@ pub struct GatedConnection<'a> {
     /// aborts on an execution error but not on every prepare error, so only the
     /// caller's `ROLLBACK` can clear it. A stale `true` only skips a fold.
     in_tx: AtomicBool,
+    /// What this connection's open transaction changed in the views' key maps
+    /// (`view_map`), until its `COMMIT` applies them to the store. Its own statements
+    /// resolve through them at once; a reader on another connection keeps resolving to
+    /// the rows it can still see.
+    key_changes: std::sync::Mutex<KeyChanges>,
+}
+
+#[derive(Default)]
+struct KeyChanges {
+    /// `(view, path)` to the form of the path's hash its keys now carry; `None` for a
+    /// path the view dropped.
+    set: std::collections::HashMap<(u8, String), Option<String>>,
 }
 
 #[derive(PartialEq)]
@@ -70,6 +83,7 @@ impl<'a> GatedConnection<'a> {
             conn,
             store,
             in_tx: AtomicBool::new(false),
+            key_changes: std::sync::Mutex::default(),
         }
     }
 
@@ -89,7 +103,165 @@ impl<'a> GatedConnection<'a> {
         self.statement(sql).map(Rows::from)
     }
 
+    /// The view now holds `path` at the version whose keys carry `h` (`view_map`). A
+    /// writer says so before it writes that version's rows, so that the keys it names
+    /// while writing them are the new ones.
+    pub(crate) fn key_map_set(&self, scope: Scope, path: &str, h: &str) -> Result<(), Error> {
+        let view = scope.view_number();
+        self.change_keys(view, |changes| {
+            changes
+                .set
+                .insert((view, path.to_string()), Some(h.to_string()));
+        })
+    }
+
+    /// The view is about to hold `path` at the version whose content hash is
+    /// `content_hash`: rows written for the path from here on are keyed by it. Call it
+    /// after the old version's rows are gone (they are found by the old key) and before
+    /// the new ones are written. A no-op on a graph without keys.
+    ///
+    /// A version with no content hash has nothing to be keyed by, so its rows are keyed
+    /// by the view, like any row no file version owns.
+    pub(crate) fn key_map_file(
+        &self,
+        scope: Scope,
+        path: &str,
+        content_hash: &str,
+    ) -> anyhow::Result<()> {
+        if !scope.keyed() {
+            return Ok(());
+        }
+        let h = super::view_map::short_hash(content_hash);
+        let changed = if h.is_empty() {
+            self.key_map_remove(scope, path)
+        } else {
+            self.key_map_set(scope, path, h)
+        };
+        changed.map_err(|e| anyhow::anyhow!("reading the keys of the graph's files: {e}"))
+    }
+
+    /// The view no longer holds `path`.
+    pub(crate) fn key_map_remove(&self, scope: Scope, path: &str) -> Result<(), Error> {
+        let view = scope.view_number();
+        self.change_keys(view, |changes| {
+            changes.set.insert((view, path.to_string()), None);
+        })
+    }
+
+    fn change_keys(&self, view: u8, change: impl FnOnce(&mut KeyChanges)) -> Result<(), Error> {
+        // The store's map takes a change only once it is loaded, so load it first: a
+        // change to a map that is not there would be lost, and the next load would read
+        // the rows as they stand, before this write's own.
+        self.load_key_map(view)?;
+        let mut changes = self.key_changes.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut changes);
+        drop(changes);
+        // Outside a transaction every statement commits by itself, so there is nothing
+        // to wait for.
+        if !self.in_tx.load(Ordering::SeqCst) {
+            self.publish_key_changes();
+        }
+        Ok(())
+    }
+
+    fn publish_key_changes(&self) {
+        let changes =
+            std::mem::take(&mut *self.key_changes.lock().unwrap_or_else(|e| e.into_inner()));
+        self.store.apply_key_changes(&changes.set);
+    }
+
+    /// The open transaction did not commit: its changes never happened.
+    fn drop_key_changes(&self) {
+        *self.key_changes.lock().unwrap_or_else(|e| e.into_inner()) = KeyChanges::default();
+    }
+
+    /// The key of the row with this id in `scope`'s view, as a statement on this
+    /// connection would resolve it: for a writer that puts keys in a file it bulk-loads,
+    /// where no marker can stand.
+    pub(crate) fn key_of(&self, scope: Scope, id: &str) -> Result<String, Error> {
+        let view = scope.view_number();
+        self.load_key_map(view)?;
+        Ok(self.resolved_key(view, id))
+    }
+
+    fn resolved_key(&self, view: u8, id: &str) -> String {
+        let path = super::view_map::path_of(id);
+        let changes = self.key_changes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = changes.set.get(&(view, path.to_string())) {
+            return match h {
+                Some(h) => super::view_map::versioned_key(id, h),
+                None => super::view_map::view_key(view, id),
+            };
+        }
+        drop(changes);
+        self.store
+            .loaded_key_of(view, id)
+            .unwrap_or_else(|| super::view_map::view_key(view, id))
+    }
+
+    /// Load the map of view number `view` from its `Module` rows, unless the store has
+    /// it.
+    ///
+    /// The store's map is the committed graph's, so inside a transaction the rows are
+    /// read on a connection of their own, which sees none of what this one has written
+    /// and not committed. This connection's own changes are in `key_changes`, which
+    /// `resolved_key` asks first.
+    fn load_key_map(&self, view: u8) -> Result<(), Error> {
+        if self.store.key_map_is_loaded(view) {
+            return Ok(());
+        }
+        let fail = |e: anyhow::Error| Error::FailedQuery(format!("{e:#}"));
+        let scope = Scope::of_view(view).map_err(fail)?;
+        let in_view = scope.holds("m");
+        let sql = format!("MATCH (m:Module) WHERE {in_view} RETURN m.id, m.vkey");
+        for _ in 0..4 {
+            let epoch = self.store.key_epoch();
+            let rows: Vec<(String, String)> = {
+                let _s = self.store.gate().shared();
+                let pair = |row: Result<Vec<kuzu::Value>, _>| {
+                    let mut cells = row.ok()?.into_iter();
+                    let id = cells.next()?;
+                    let vkey = cells.next()?;
+                    Some((
+                        super::store_util::raw_string(&id).to_string(),
+                        super::store_util::raw_string(&vkey).to_string(),
+                    ))
+                };
+                if self.in_tx.load(Ordering::SeqCst) {
+                    let other = self.store.connection().map_err(fail)?;
+                    let rows = other.conn.query(&sql)?;
+                    rows.filter_map(pair).collect()
+                } else {
+                    self.conn.query(&sql)?.filter_map(pair).collect()
+                }
+            };
+            let map = super::view_map::ViewMap::from_rows(rows);
+            if self.store.publish_key_map(view, map, epoch) {
+                return Ok(());
+            }
+        }
+        Err(Error::FailedQuery(
+            "the graph's file keys kept changing while they were read".to_string(),
+        ))
+    }
+
+    /// `sql` with each key marker replaced by the key (`view_map::resolve`).
+    fn with_keys(&self, sql: &str) -> Result<String, Error> {
+        let fail = |e: anyhow::Error| Error::FailedQuery(format!("{e:#}"));
+        for view in super::view_map::views_named(sql).map_err(fail)? {
+            self.load_key_map(view)?;
+        }
+        super::view_map::resolve(sql, |view, id| self.resolved_key(view, id)).map_err(fail)
+    }
+
     fn statement(&self, sql: &str) -> Result<QueryResult<'a>, Error> {
+        let resolved;
+        let sql = if super::view_map::has_marker(sql) {
+            resolved = self.with_keys(sql)?;
+            resolved.as_str()
+        } else {
+            sql
+        };
         match kind_of(sql) {
             Kind::Begin => {
                 let _s = self.store.gate().shared();
@@ -104,6 +276,17 @@ impl<'a> GatedConnection<'a> {
                 let r = self.conn.query(sql);
                 // Of any outcome: lbug has no transaction left after either.
                 self.set_tx(false);
+                match (kind_of(sql), &r) {
+                    (Kind::Commit, Ok(_)) => {
+                        self.publish_key_changes();
+                    }
+                    (Kind::Commit, Err(_)) => {
+                        // Whether the rows landed is not known: read them again.
+                        self.drop_key_changes();
+                        self.store.forget_key_maps();
+                    }
+                    _ => self.drop_key_changes(),
+                }
                 r
             }
             Kind::Checkpoint => {
@@ -177,6 +360,13 @@ impl<'a> GatedConnection<'a> {
                     self.conn.query("COMMIT")
                 };
                 self.set_tx(false);
+                match &committed {
+                    Ok(_) => self.publish_key_changes(),
+                    Err(_) => {
+                        self.drop_key_changes();
+                        self.store.forget_key_maps();
+                    }
+                }
                 committed.map(|_| result)
             }
             Err(e) => {
@@ -185,12 +375,24 @@ impl<'a> GatedConnection<'a> {
                 // usually answers "No active transaction": expected.
                 let _ = self.conn.query("ROLLBACK");
                 self.set_tx(false);
+                self.drop_key_changes();
                 Err(e)
             }
         }
     }
 
+    /// Prepare `sql` as [`query`](Self::query) would run it: with its key markers
+    /// resolved. The daemon's read service prepares a client's statement to ask the
+    /// engine whether it writes, and a client names rows by marker.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement, Error> {
+        // Before the gate: resolving may read a view's map.
+        let resolved;
+        let sql = if super::view_map::has_marker(sql) {
+            resolved = self.with_keys(sql)?;
+            resolved.as_str()
+        } else {
+            sql
+        };
         // Binding and planning read the catalog and statistics.
         let _s = self.store.gate().shared();
         self.conn.prepare(sql)
@@ -201,6 +403,7 @@ impl Drop for GatedConnection<'_> {
     fn drop(&mut self) {
         // lbug rolls a connection's open transaction back when it is dropped.
         self.set_tx(false);
+        self.drop_key_changes();
     }
 }
 
@@ -217,7 +420,7 @@ mod tests {
         let conn = store.connection().unwrap();
         for id in ["a", "b", "c"] {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: '{id}', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: '{id}', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
         }
@@ -254,7 +457,7 @@ mod tests {
     #[test]
     fn a_read_in_flight_holds_off_a_copy_commit() {
         let (dir, store) = store();
-        let file = csv(&dir, "e.csv", "a,b\nb,c\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\nv0:b,v0:c\n");
         let in_flight = store.gate().shared(); // a read mid-statement
         let finished = AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -304,7 +507,7 @@ mod tests {
     #[test]
     fn a_pending_copy_commit_holds_off_new_reads() {
         let (dir, store) = store();
-        let file = csv(&dir, "e.csv", "a,b\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\n");
         let in_flight = store.gate().shared();
         let read_ran = AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -375,7 +578,7 @@ mod tests {
         // and it took no gate: the writer carries on.
         assert!(store.gate().try_shared().is_some());
         writer
-            .query("CREATE (:Symbol {id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})")
+            .query("CREATE (:Symbol {vkey: 'v0:d', id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})")
             .unwrap();
         writer.query("COMMIT").unwrap();
         assert_eq!(store.open_transactions(), 0);
@@ -402,11 +605,13 @@ mod tests {
     #[test]
     fn a_copy_inside_a_transaction_is_refused_and_the_transaction_survives() {
         let (dir, store) = store();
-        let file = csv(&dir, "e.csv", "a,b\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\n");
         let conn = store.connection().unwrap();
         conn.query("BEGIN TRANSACTION").unwrap();
-        conn.query("CREATE (:Symbol {id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})")
-            .unwrap();
+        conn.query(
+            "CREATE (:Symbol {vkey: 'v0:d', id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})",
+        )
+        .unwrap();
         let err = conn
             .query(&format!("COPY CALLS () FROM '{file}'"))
             .map(|_| ())
@@ -430,8 +635,8 @@ mod tests {
     #[test]
     fn a_bad_copy_rolls_back_and_the_connection_and_retry_work() {
         let (dir, store) = store();
-        let bad = csv(&dir, "bad.csv", "a,b\nb,__nope__\n");
-        let good = csv(&dir, "good.csv", "a,b\nb,c\n");
+        let bad = csv(&dir, "bad.csv", "v0:a,v0:b\nv0:b,__nope__\n");
+        let good = csv(&dir, "good.csv", "v0:a,v0:b\nv0:b,v0:c\n");
         let conn = store.connection().unwrap();
         let err = conn
             .query(&format!("COPY CALLS () FROM '{bad}'"))
@@ -494,7 +699,7 @@ mod tests {
         let mut peak = 0;
         for i in 0..4000 {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: 's{i}', name: 'n{i}', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:s{i}', id: 's{i}', name: 'n{i}', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
             let wal = crate::graph::store_util::graph_wal_bytes(&db);
@@ -522,7 +727,7 @@ mod tests {
         let grow = |conn: &GatedConnection<'_>, n: usize, tag: &str| {
             for i in 0..n {
                 conn.query(&format!(
-                    "CREATE (:Symbol {{id: '{tag}{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
+                    "CREATE (:Symbol {{vkey: 'v0:{tag}{i}', id: '{tag}{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
                 ))
                 .unwrap();
             }
@@ -587,7 +792,7 @@ mod tests {
                 assert_eq!(store.gate().waiting_exclusive(), 0);
                 std::thread::yield_now();
             }
-            conn.query("CREATE (:Symbol {id: 'z', name: 'z', kind: 'Function', file: 'f.rs'})")
+            conn.query("CREATE (:Symbol {vkey: 'v0:z', id: 'z', name: 'z', kind: 'Function', file: 'f.rs'})")
                 .unwrap();
             conn.query("COMMIT").unwrap();
             drop(holder);
@@ -669,7 +874,7 @@ mod tests {
         let t = Instant::now();
         for i in 0..200 {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: 'r{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:r{i}', id: 'r{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
             if store.mid_fold_attempts() >= 1 {
@@ -685,7 +890,7 @@ mod tests {
         // two more statements while it is still being held: no second attempt
         for i in 0..2 {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: 'q{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:q{i}', id: 'q{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
         }
@@ -829,7 +1034,7 @@ mod tests {
             "Transaction committed successfully, but the post-commit checkpoint failed. \
              The committed data is durable and will be recovered on restart",
         );
-        let file = csv(&dir, "e.csv", "a,b\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\n");
         let conn = store.connection().unwrap();
         let err = conn
             .query(&format!("COPY CALLS () FROM '{file}'"))

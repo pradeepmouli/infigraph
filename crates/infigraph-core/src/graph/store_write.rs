@@ -64,21 +64,23 @@ impl GraphStore {
         // DETACH DELETE below and are not re-extracted, so read them first.
         let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()], scope)?;
         let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction), scope)?;
-        // Remove old symbols for this file
-        let in_view = scope.holds("s");
+        // Remove the file's old rows, each found by the file's path and never by a key
+        // (see `remove_file_conn`): `Module` last, `File` by its id.
+        let file_lit = escape(&extraction.file);
+        let in_view_s = scope.holds("s");
+        let in_view_f = scope.holds("f");
+        let in_view_m = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view} DETACH DELETE s",
-            escape(&extraction.file)
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE st"
         ));
-        let in_view = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file = '{}' AND {in_view} DETACH DELETE m",
-            escape(&extraction.file)
+            "MATCH (s:Symbol) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE s"
         ));
-        let in_view = scope.holds("f");
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.id = '{}' AND {in_view} DETACH DELETE f",
-            escape(&extraction.file)
+            "MATCH (f:File) WHERE f.id = '{file_lit}' AND {in_view_f} DETACH DELETE f"
+        ));
+        let _ = conn.query(&format!(
+            "MATCH (m:Module) WHERE m.file = '{file_lit}' AND {in_view_m} DETACH DELETE m"
         ));
         self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
         scip.restore(conn)?;
@@ -93,6 +95,8 @@ impl GraphStore {
         scope: Scope,
     ) -> Result<()> {
         let views = scope.bit();
+        // The rows written below are keyed by this version of the file.
+        conn.key_map_file(scope, &extraction.file, &extraction.content_hash)?;
         // Insert module node
         let module_id = &extraction.file;
         let module_name = extraction
@@ -101,7 +105,8 @@ impl GraphStore {
             .map(|(_, f)| f)
             .unwrap_or(&extraction.file);
         let insert_module = format!(
-            "CREATE (m:Module {{id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}', views: {views}}})",
+            "CREATE (m:Module {{{}id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}', views: {views}}})",
+            scope.key_field_for("Module", module_id),
             escape(module_id),
             escape(module_name),
             escape(&extraction.file),
@@ -119,7 +124,8 @@ impl GraphStore {
             .unwrap_or(&extraction.file);
         let symbol_count = extraction.symbols.len() as i32;
         let insert_file = format!(
-            "CREATE (f:File {{id: '{}', name: '{}', path: '{}', language: '{}', symbol_count: {}, views: {views}}})",
+            "CREATE (f:File {{{}id: '{}', name: '{}', path: '{}', language: '{}', symbol_count: {}, views: {views}}})",
+            scope.key_field_for("File", &extraction.file),
             escape(&extraction.file),
             escape(file_name),
             escape(&extraction.file),
@@ -136,7 +142,8 @@ impl GraphStore {
             let cat = super::store_util::classify_file(&extraction.file);
             let sym_rows: Vec<String> = extraction.symbols.iter().map(|sym| {
                 format!(
-                    "{{id: '{}', name: '{}', kind: '{}', file: '{}', start_line: {}, end_line: {}, signature_hash: '{}', language: '{}', visibility: '{}', parent: '{}', docstring: '{}', complexity: {}, parameters: '{}', return_type: '{}', category: '{}'}}",
+                    "{{{}id: '{}', name: '{}', kind: '{}', file: '{}', start_line: {}, end_line: {}, signature_hash: '{}', language: '{}', visibility: '{}', parent: '{}', docstring: '{}', complexity: {}, parameters: '{}', return_type: '{}', category: '{}'}}",
+                    scope.key_field_for("Symbol", &sym.id),
                     escape(&sym.id),
                     escape(&sym.name),
                     sym.kind.as_str(),
@@ -155,25 +162,17 @@ impl GraphStore {
                 )
             }).collect();
             let batch_insert = format!(
-                "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category, views: {views}}})",
-                sym_rows.join(", ")
+                "UNWIND [{}] AS s CREATE (:Symbol {{{}id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category, views: {views}}})",
+                sym_rows.join(", "),
+                scope.key_from("s")
             );
             conn.query(&batch_insert)
                 .context("failed to batch insert symbols")?;
 
             // Batch CONTAINS edges: module -> symbols
-            let sym_ids: Vec<String> = extraction
-                .symbols
-                .iter()
-                .map(|s| format!("'{}'", escape(&s.id)))
-                .collect();
+            let sym_ids: Vec<&str> = extraction.symbols.iter().map(|s| s.id.as_str()).collect();
             let contains_batch = super::store_util::fanout_edge_statement(
-                "Module",
-                "Symbol",
-                "CONTAINS",
-                &escape(module_id),
-                &sym_ids.join(", "),
-                scope,
+                "Module", "Symbol", "CONTAINS", module_id, &sym_ids, scope,
             );
             let _ = conn.query(&contains_batch);
 
@@ -182,8 +181,8 @@ impl GraphStore {
                 "File",
                 "Symbol",
                 "DEFINES",
-                &escape(&extraction.file),
-                &sym_ids.join(", "),
+                &extraction.file,
+                &sym_ids,
                 scope,
             );
             let _ = conn.query(&defines_batch);
@@ -257,14 +256,16 @@ impl GraphStore {
         if !extraction.statements.is_empty() {
             let stmt_rows: Vec<String> = extraction.statements.iter().map(|s| {
                 format!(
-                    "{{id: '{}', kind: '{}', condition: '{}', start_line: {}, end_line: {}, depth: {}, parent_symbol: '{}'}}",
+                    "{{{}id: '{}', kind: '{}', condition: '{}', start_line: {}, end_line: {}, depth: {}, parent_symbol: '{}'}}",
+                    scope.key_field_for("Statement", &s.id),
                     escape(&s.id), s.kind.as_str(), escape(&s.condition),
                     s.start_line, s.end_line, s.depth, escape(&s.parent_symbol),
                 )
             }).collect();
             let _ = conn.query(&format!(
-                "UNWIND [{}] AS s CREATE (:Statement {{id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol, views: {views}}})",
-                stmt_rows.join(", ")
+                "UNWIND [{}] AS s CREATE (:Statement {{{}id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol, views: {views}}})",
+                stmt_rows.join(", "),
+                scope.key_from("s")
             ));
 
             let edge_rows: Vec<String> = extraction
@@ -272,9 +273,9 @@ impl GraphStore {
                 .iter()
                 .map(|s| {
                     format!(
-                        "{{a: '{}', b: '{}'}}",
-                        escape(&s.parent_symbol),
-                        escape(&s.id)
+                        "{{a: {}, b: {}}}",
+                        scope.key_lit_for("Symbol", &s.parent_symbol),
+                        scope.key_lit_for("Statement", &s.id)
                     )
                 })
                 .collect();
@@ -387,18 +388,18 @@ impl GraphStore {
         // Create CONTAINS_FILE edge from leaf folder to File node
         if let Some(leaf_folder) = folder_paths.last() {
             let check_edge = format!(
-                "MATCH (d:Folder)-[:CONTAINS_FILE]->(f:File) WHERE d.id = '{}' AND f.id = '{}' AND {in_view_d} RETURN d.id",
+                "MATCH (d:Folder)-[:CONTAINS_FILE]->(f:File) WHERE d.id = '{}' AND {} AND {in_view_d} RETURN d.id",
                 escape(leaf_folder),
-                escape(file_path),
+                scope.id_is_for("File", "f", file_path),
             );
             let mut result = conn
                 .query(&check_edge)
                 .map_err(|e| anyhow::anyhow!("edge check failed: {e}"))?;
             if result.next().is_none() {
                 let create_edge = format!(
-                    "MATCH (d:Folder), (f:File) WHERE d.id = '{}' AND f.id = '{}' AND {in_view_d} AND {in_view_f} CREATE (d)-[:CONTAINS_FILE {{views: {views}}}]->(f)",
+                    "MATCH (d:Folder), (f:File) WHERE d.id = '{}' AND {} AND {in_view_d} AND {in_view_f} CREATE (d)-[:CONTAINS_FILE {{views: {views}}}]->(f)",
                     escape(leaf_folder),
-                    escape(file_path),
+                    scope.id_is_for("File", "f", file_path),
                 );
                 let _ = conn.query(&create_edge);
             }

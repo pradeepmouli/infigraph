@@ -466,13 +466,16 @@ fn copy_nodes(exec: &dyn QueryExec, table: &NodeTable, bit: i64, id_prefix: &str
         .iter()
         .map(|column| {
             let prefix = match column.as_str() {
-                "id" => Some(id_prefix),
+                // The key carries the marker as the id does: a copy is another row.
+                "id" | "vkey" => Some(id_prefix),
                 "file" | "path" if rename => Some(id_prefix),
                 "name" if rename => Some(FAR_NAME),
                 _ => None,
             };
             match prefix {
-                Some(prefix) if column == "id" => format!("id: '{prefix}' + n.id"),
+                Some(prefix) if column == "id" || column == "vkey" => {
+                    format!("{column}: '{prefix}' + n.{column}")
+                }
                 // Backticks: a column may be named like a keyword (`profile`).
                 Some(prefix) => format!(
                     "`{column}`: CASE WHEN n.`{column}` IS NULL THEN n.`{column}` \
@@ -543,6 +546,9 @@ fn a_row_of_its_own(
         return;
     }
     let mut assigns = vec![format!("id: '{id_prefix}only'")];
+    if table.columns.iter().any(|c| c == "vkey") {
+        assigns.push(format!("vkey: '{id_prefix}only'"));
+    }
     if table.columns.iter().any(|c| c == "name") {
         let shown = if rename { FAR_NAME } else { "" };
         assigns.push(format!("name: '{shown}only'"));

@@ -101,7 +101,7 @@ fn insert_symbol_without_file(graph_path: &Path) {
     let store = GraphStore::open(graph_path).unwrap();
     let conn = store.connection().unwrap();
     conn.query(
-        "CREATE (s:Symbol {id: 'ghost.py::orphan', name: 'orphan', \
+        "CREATE (s:Symbol {vkey: 'v0:ghost.py::orphan', id: 'ghost.py::orphan', name: 'orphan', \
          file: 'ghost.py', kind: 'function'})",
     )
     .unwrap();
