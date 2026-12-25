@@ -502,7 +502,6 @@ pub fn tool_index_confluence_pages(args: &Value) -> Result<String> {
         let chunks = infigraph_docs::chunk::chunk_document(
             &doc,
             &file_id,
-            &hash,
             infigraph_docs::chunk::ChunkStrategy::HeadingBounded,
         );
         all_chunks.extend(chunks);

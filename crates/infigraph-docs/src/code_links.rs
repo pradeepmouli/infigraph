@@ -36,11 +36,12 @@ use regex::Regex;
 
 use crate::backend::DocBackend;
 use crate::extract::{DocFormat, ExtractedDoc};
+use crate::row_ids::{HeadingPath, UniqueIds};
 
 /// What the index stores about a document's links is a function of this
 /// version: a document recorded under an older one is scanned again, even when
 /// its content has not changed.
-pub const CODE_LINKS_VERSION: i64 = 4;
+pub const CODE_LINKS_VERSION: i64 = 5;
 
 /// A mention's excerpt is cut to this many characters around the span.
 const EXCERPT_CHARS: usize = 240;
@@ -87,6 +88,8 @@ impl LinkKind {
 /// One row of the `CodeLink` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeLinkRow {
+    /// The file, `#`, the kind, the headings the row is under and its target,
+    /// and an ordinal ([`UniqueIds`]): an entry added elsewhere leaves it alone.
     pub id: String,
     pub doc_file: String,
     pub kind: LinkKind,
@@ -473,7 +476,18 @@ pub fn extract_markdown(doc_file: &str, text: &str) -> Vec<CodeLinkRow> {
     let headings = scan_headings(&prose.lines);
 
     let mut rows: Vec<CodeLinkRow> = Vec::new();
-    let next_id = |rows: &Vec<CodeLinkRow>| format!("{doc_file}#{}", rows.len());
+    let mut ids = UniqueIds::new(format!("{doc_file}#"));
+    let mut next_id = |kind: LinkKind, path: &str, target: &str| {
+        ids.next(&format!("{}:{path}|{target}", kind.as_str()))
+    };
+    let mut path = HeadingPath::default();
+    let paths: Vec<String> = headings
+        .iter()
+        .map(|h| {
+            path.enter(h.level, &h.text);
+            path.render()
+        })
+        .collect();
     let source_lines: Vec<&str> = text.lines().collect();
 
     for (n, heading) in headings.iter().enumerate() {
@@ -484,7 +498,7 @@ pub fn extract_markdown(doc_file: &str, text: &str) -> Vec<CodeLinkRow> {
             Some(key) => {
                 let last = section_end(&headings, n, &source_lines);
                 rows.push(CodeLinkRow {
-                    id: next_id(&rows),
+                    id: next_id(LinkKind::Documents, &paths[n], key),
                     doc_file: doc_file.to_string(),
                     kind: LinkKind::Documents,
                     target: key.clone(),
@@ -495,7 +509,7 @@ pub fn extract_markdown(doc_file: &str, text: &str) -> Vec<CodeLinkRow> {
                 });
             }
             None if starts_like_key => rows.push(CodeLinkRow {
-                id: next_id(&rows),
+                id: next_id(LinkKind::NearMiss, &paths[n], ""),
                 doc_file: doc_file.to_string(),
                 kind: LinkKind::NearMiss,
                 target: heading.text.clone(),
@@ -510,12 +524,17 @@ pub fn extract_markdown(doc_file: &str, text: &str) -> Vec<CodeLinkRow> {
 
     // Mentions: one row per span per section, at its first line.
     let mut section = String::new();
+    let mut section_path = "";
     let mut seen: std::collections::HashSet<(String, String)> = Default::default();
-    let heading_at: std::collections::HashMap<usize, &Heading> =
-        headings.iter().map(|h| (h.line, h)).collect();
+    let heading_at: std::collections::HashMap<usize, (&Heading, &str)> = headings
+        .iter()
+        .zip(&paths)
+        .map(|(h, path)| (h.line, (h, path.as_str())))
+        .collect();
     for (line, content) in &prose.lines {
-        if let Some(h) = heading_at.get(line) {
+        if let Some((h, path)) = heading_at.get(line) {
             section = h.text.clone();
+            section_path = path;
             if h.key.is_some() {
                 continue; // the key itself is a documents row, not a mention
             }
@@ -526,7 +545,7 @@ pub fn extract_markdown(doc_file: &str, text: &str) -> Vec<CodeLinkRow> {
                 continue;
             }
             rows.push(CodeLinkRow {
-                id: next_id(&rows),
+                id: next_id(LinkKind::Mentions, section_path, span),
                 doc_file: doc_file.to_string(),
                 kind: LinkKind::Mentions,
                 target: span.to_string(),
@@ -539,7 +558,7 @@ pub fn extract_markdown(doc_file: &str, text: &str) -> Vec<CodeLinkRow> {
     }
     for f in &prose.fenced_keys {
         rows.push(CodeLinkRow {
-            id: next_id(&rows),
+            id: next_id(LinkKind::FencedKey, "", &f.key),
             doc_file: doc_file.to_string(),
             kind: LinkKind::FencedKey,
             target: f.key.clone(),
@@ -551,7 +570,7 @@ pub fn extract_markdown(doc_file: &str, text: &str) -> Vec<CodeLinkRow> {
     }
     for (line, opener) in &prose.unclosed {
         rows.push(CodeLinkRow {
-            id: next_id(&rows),
+            id: next_id(LinkKind::UnclosedFence, "", opener),
             doc_file: doc_file.to_string(),
             kind: LinkKind::UnclosedFence,
             target: opener.to_string(),
@@ -965,8 +984,7 @@ mod tests {
         assert!(keyless_headings(doc).is_empty());
     }
 
-    /// The scan that gets stored is untouched: a keyless heading adds no row, so
-    /// `CODE_LINKS_VERSION` stays and no document is rescanned.
+    /// The scan that gets stored is untouched: a keyless heading adds no row.
     #[test]
     fn a_keyless_heading_adds_no_stored_row() {
         let with = "### `src/a.ts`\n\nWhy.\n";
@@ -975,6 +993,41 @@ mod tests {
             extract_markdown("d.md", with).len(),
             extract_markdown("d.md", without).len()
         );
-        assert_eq!(CODE_LINKS_VERSION, 4);
+    }
+
+    const LINKED: &str = "# T\n\n## `a.py::f`\n\nSee `E.x`.\n\n## `a.py::g`\n\nSee `E.x`.\n";
+
+    #[test]
+    fn a_new_entry_renames_no_other_link() {
+        let named = |text: &str| -> Vec<(String, String, String)> {
+            rows(text)
+                .into_iter()
+                .map(|r| (r.id, r.target, r.heading))
+                .collect()
+        };
+        let after = named(&LINKED.replace(
+            "## `a.py::g`",
+            "## `a.py::new`\n\nSee `E.x` and `E.y`.\n\n## `a.py::g`",
+        ));
+        let before = named(LINKED);
+        assert_eq!(before.len(), 4);
+        for row in before {
+            assert!(after.contains(&row), "{row:?} is gone from {after:#?}");
+        }
+    }
+
+    #[test]
+    fn links_that_look_alike_have_their_own_ids() {
+        let got: Vec<String> = rows(
+            "# A\n\n## `a.py::f`\n\n`E.x`\n\n## `a.py::f`\n\n`E.x`\n\n\
+             # B\n\n## `a.py::f`\n\n## `a.py::odd key`\n\n## `a.py::odd key`\n\n\
+             ~~~\n## `a.py::f`\n## `a.py::f`\n~~~\n\n```\n```x`\n````\n",
+        )
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+        assert!(got.len() >= 8, "{got:#?}");
+        let distinct: std::collections::HashSet<&String> = got.iter().collect();
+        assert_eq!(distinct.len(), got.len(), "{got:#?}");
     }
 }

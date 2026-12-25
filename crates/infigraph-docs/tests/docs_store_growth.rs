@@ -132,6 +132,7 @@ fn assert_bounded(edit: impl Fn(&Path, usize)) {
     }
 
     let (last, last_bytes) = measure(dir.path());
+    println!("first {first:?} {first_bytes} bytes, last {last:?} {last_bytes} bytes");
     for (name, table) in ["Chunk", "CodeLink"].iter().zip(last) {
         // An edit rewrites its entry's chunk, or its entry and its mention.
         let dead = table.stored.saturating_sub(table.live);
@@ -169,6 +170,7 @@ fn setting_positions_in_place_leaves_no_dead_rows() {
     }
 
     let (last, last_bytes) = measure(dir.path());
+    println!("first {first:?} {first_bytes} bytes, last {last:?} {last_bytes} bytes");
     for (before, after) in first.iter().zip(last) {
         assert_eq!(after.live, before.live);
         assert_eq!(
@@ -190,4 +192,83 @@ fn editing_one_entry_again_and_again_does_not_grow_the_store() {
 #[test]
 fn inserting_entries_near_the_top_does_not_grow_the_store() {
     assert_bounded(|root, n| write_doc(root, "docs/glossary.md", &glossary(n, 0)));
+}
+
+/// The store at the size where the growth was found: 17,700 chunks, one
+/// document of 2,045. Run it with `--release` to compare two builds:
+///
+/// `cargo test --release -p infigraph-docs --test docs_store_growth -- --ignored --nocapture`
+#[test]
+#[ignore = "indexes 17,700 chunks and edits them 80 times"]
+fn what_edits_do_to_a_large_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = |extra: usize, edited: usize| {
+        let mut text = String::from("# Glossary\n");
+        for n in 0..2_044 {
+            if n == 1_000 {
+                for e in 0..extra {
+                    write!(text, "\n### `src/e.ts::extra_{e}`\n\nNew {e}.\n").unwrap();
+                }
+            }
+            let word = " word".repeat(if n == 1_000 { edited } else { 0 });
+            write!(
+                text,
+                "\n### `src/emit/part_{}.ts::Emitter.emit_{n}`\n\nWrites node {n} after \
+                 `Emitter.emit_{}` and before the comments that trail it.{word}\n\n\
+                 It keeps the blank line that the source had, because the printer that \
+                 reads it back counts {n} lines from the start of the section.\n",
+                n / 50,
+                n + 1
+            )
+            .unwrap();
+        }
+        text
+    };
+    let edit = |extra, edited| write_doc(dir.path(), "docs/glossary.md", &big(extra, edited));
+    edit(0, 0);
+    for d in 0..160 {
+        let mut text = format!("# Guide {d}\n");
+        for s in 0..97 {
+            write!(
+                text,
+                "\n## Part {s}\n\nGuide {d} explains `Guide{d}.part_{s}` in a few sentences, as \
+                 a page of prose would, and says when to read part {} instead.\n",
+                s + 1
+            )
+            .unwrap();
+        }
+        write_doc(dir.path(), &format!("docs/guide_{d}.md"), &text);
+    }
+
+    let run = |what: &str, times: usize| {
+        let mut slowest = std::time::Duration::ZERO;
+        let mut total = std::time::Duration::ZERO;
+        for n in 1..=times {
+            match what {
+                "edit" => edit(0, n),
+                "insert" => edit(n, 0),
+                _ => {}
+            }
+            let start = std::time::Instant::now();
+            index(dir.path());
+            slowest = slowest.max(start.elapsed());
+            total += start.elapsed();
+        }
+        let ([chunk, link], bytes) = measure(dir.path());
+        println!(
+            "{what:>6} x{times:<3} {:6.1} MB  Chunk {}/{}  CodeLink {}/{}  mean {:.2}s slowest {:.2}s",
+            bytes as f64 / 1e6,
+            chunk.live,
+            chunk.stored,
+            link.live,
+            link.stored,
+            total.as_secs_f64() / times as f64,
+            slowest.as_secs_f64()
+        );
+    };
+    run("first", 1);
+    run("edit", 10);
+    edit(0, 0);
+    run("insert", 10);
+    run("edit", 60);
 }

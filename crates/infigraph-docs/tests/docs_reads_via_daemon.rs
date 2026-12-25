@@ -27,12 +27,7 @@ fn document_ranking_runs_on_the_daemon_and_returns_matches_without_vectors() {
         text: "# Shared cache\nSearch data is shared by daemon clients.".into(),
         page_count: None,
     };
-    let chunks = chunk_document(
-        &doc,
-        "a.md",
-        &doc.content_hash,
-        ChunkStrategy::HeadingBounded,
-    );
+    let chunks = chunk_document(&doc, "a.md", ChunkStrategy::HeadingBounded);
     {
         let store = DocStore::open(&root.join(".infigraph/docs.kuzu")).unwrap();
         store

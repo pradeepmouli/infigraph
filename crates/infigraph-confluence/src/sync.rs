@@ -342,7 +342,7 @@ impl ConfluenceSync {
                 page_count: Some(1),
             };
 
-            let chunks = chunk_document(&doc, &file_id, &hash, ChunkStrategy::HeadingBounded);
+            let chunks = chunk_document(&doc, &file_id, ChunkStrategy::HeadingBounded);
             all_chunks.extend(chunks);
             page_links.push((file_id, parsed.links));
             docs.push(doc);

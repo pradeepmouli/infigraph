@@ -98,31 +98,40 @@ impl<E: QueryExec> DocQuery<E> {
         ))
     }
 
+    /// The links of `doc_file`, and the ids of those of a kind this build does
+    /// not know.
+    pub(crate) fn code_links_of(&self, doc_file: &str) -> Result<(Vec<CodeLinkRow>, Vec<String>)> {
+        let rows = self.code_link_cells(&format!(
+            "MATCH (l:CodeLink) WHERE l.doc_file = '{}' ",
+            escape_str(doc_file)
+        ))?;
+        let mut links = Vec::new();
+        let mut unreadable = Vec::new();
+        for row in rows {
+            let id = row.first().cloned().unwrap_or_default();
+            match code_link_row(row) {
+                Some(link) => links.push(link),
+                None => unreadable.push(id),
+            }
+        }
+        Ok((links, unreadable))
+    }
+
     fn code_link_query(&self, matching: &str) -> Result<Vec<CodeLinkRow>> {
-        let rows = self
-            .exec
+        Ok(self
+            .code_link_cells(matching)?
+            .into_iter()
+            .filter_map(code_link_row)
+            .collect())
+    }
+
+    fn code_link_cells(&self, matching: &str) -> Result<Vec<Vec<String>>> {
+        self.exec
             .query_rows(&format!(
                 "{matching}RETURN l.id, l.doc_file, l.kind, l.target, l.heading, \
                  l.line_start, l.line_end, l.text ORDER BY l.doc_file, l.line_start"
             ))
-            .map_err(|e| anyhow::anyhow!("query code links: {e}"))?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let [id, doc_file, kind, target, heading, start, end, text]: [String; 8] =
-                    r.try_into().ok()?;
-                Some(CodeLinkRow {
-                    id,
-                    doc_file,
-                    kind: LinkKind::parse(&kind)?,
-                    target,
-                    heading,
-                    line_start: start.parse().ok()?,
-                    line_end: end.parse().ok()?,
-                    text,
-                })
-            })
-            .collect())
+            .map_err(|e| anyhow::anyhow!("query code links: {e}"))
     }
 
     /// The acknowledgements of `targets`. A store with no `DocAck` table holds
@@ -452,4 +461,20 @@ impl<E: QueryExec> DocQuery<E> {
         }
         Ok(details)
     }
+}
+
+/// A row of `code_link_cells`, or `None` for a kind this build does not know.
+fn code_link_row(row: Vec<String>) -> Option<CodeLinkRow> {
+    let [id, doc_file, kind, target, heading, start, end, text]: [String; 8] =
+        row.try_into().ok()?;
+    Some(CodeLinkRow {
+        id,
+        doc_file,
+        kind: LinkKind::parse(&kind)?,
+        target,
+        heading,
+        line_start: start.parse().ok()?,
+        line_end: end.parse().ok()?,
+        text,
+    })
 }

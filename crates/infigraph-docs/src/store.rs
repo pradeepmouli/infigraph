@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// Buffer-pool budget for a doc store.
 ///
@@ -18,13 +18,8 @@ use std::sync::{Arc, Mutex};
 /// realistic working set still fits entirely.
 const DOC_POOL_BYTES: u64 = 512 * 1024 * 1024;
 
-use anyhow::{Context, Result};
-use arrow::array::{Int64Array, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
-use arrow::record_batch::RecordBatch;
+use anyhow::Result;
 use kuzu::{Connection, Database, SystemConfig};
-use parquet::arrow::ArrowWriter;
-use parquet::file::properties::WriterProperties;
 
 use crate::backend::DocBackend;
 use crate::chunk::Chunk;
@@ -87,10 +82,6 @@ pub(crate) fn plugin_values(
             Some((col.clone(), shaped))
         })
         .collect()
-}
-
-fn fwd_slash_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
 }
 
 const CREATE_SCHEMA: &[&str] = &[
@@ -251,164 +242,6 @@ impl DocStore {
         crate::query::DocQuery::new(&conn).get_doc_hashes()
     }
 
-    pub fn upsert_all_parquet(&self, docs: &[&ExtractedDoc], chunks: &[&Chunk]) -> Result<()> {
-        let conn = self.connection()?;
-
-        // Delete existing data for changed files
-        let file_list: Vec<String> = docs
-            .iter()
-            .map(|d| format!("'{}'", escape_str(&d.file)))
-            .collect();
-        if !file_list.is_empty() {
-            let files_in = file_list.join(", ");
-            let _ = conn.query(&format!(
-                "MATCH (c:Chunk) WHERE c.doc_file IN [{}] DETACH DELETE c",
-                files_in
-            ));
-            let _ = conn.query(&format!(
-                "MATCH (d:Document) WHERE d.file IN [{}] DETACH DELETE d",
-                files_in
-            ));
-            // A re-indexed document's links are replaced, not kept: the caller
-            // records the new ones after this write.
-            let changed: Vec<&str> = docs.iter().map(|d| d.file.as_str()).collect();
-            crate::code_link_store::delete_rows(&conn, &changed)?;
-        }
-
-        let tmp_dir = tempfile::tempdir().context("create temp dir")?;
-
-        // Write Document parquet
-        {
-            let ids: Vec<&str> = docs.iter().map(|d| d.file.as_str()).collect();
-            let titles: Vec<Option<&str>> = docs.iter().map(|d| d.title.as_deref()).collect();
-            let files: Vec<&str> = docs.iter().map(|d| d.file.as_str()).collect();
-            let formats: Vec<&str> = docs.iter().map(|d| d.format.as_str()).collect();
-            let hashes: Vec<&str> = docs.iter().map(|d| d.content_hash.as_str()).collect();
-            let page_counts: Vec<i64> = docs
-                .iter()
-                .map(|d| d.page_count.unwrap_or(0) as i64)
-                .collect();
-            let chunk_counts: Vec<i64> = docs
-                .iter()
-                .map(|d| chunks.iter().filter(|c| c.doc_file == d.file).count() as i64)
-                .collect();
-
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Utf8, false),
-                Field::new("title", DataType::Utf8, true),
-                Field::new("file", DataType::Utf8, false),
-                Field::new("format", DataType::Utf8, false),
-                Field::new("content_hash", DataType::Utf8, false),
-                Field::new("page_count", DataType::Int64, false),
-                Field::new("chunk_count", DataType::Int64, false),
-            ]));
-
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(StringArray::from(ids)),
-                    Arc::new(StringArray::from(titles)),
-                    Arc::new(StringArray::from(files)),
-                    Arc::new(StringArray::from(formats)),
-                    Arc::new(StringArray::from(hashes)),
-                    Arc::new(Int64Array::from(page_counts)),
-                    Arc::new(Int64Array::from(chunk_counts)),
-                ],
-            )?;
-
-            let path = tmp_dir.path().join("documents.parquet");
-            let file = std::fs::File::create(&path)?;
-            let props = WriterProperties::builder().build();
-            let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
-            writer.write(&batch)?;
-            writer.close()?;
-
-            conn.query(&format!("COPY Document FROM '{}'", fwd_slash_path(&path)))
-                .map_err(|e| anyhow::anyhow!("COPY Document: {e}"))?;
-        }
-
-        // Write Chunk parquet
-        if !chunks.is_empty() {
-            let ids: Vec<&str> = chunks.iter().map(|c| c.id.as_str()).collect();
-            let doc_files: Vec<&str> = chunks.iter().map(|c| c.doc_file.as_str()).collect();
-            let indices: Vec<i64> = chunks.iter().map(|c| c.index as i64).collect();
-            let headings: Vec<Option<&str>> = chunks.iter().map(|c| c.heading.as_deref()).collect();
-            let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
-            let start_offsets: Vec<i64> = chunks.iter().map(|c| c.start_offset as i64).collect();
-            let end_offsets: Vec<i64> = chunks.iter().map(|c| c.end_offset as i64).collect();
-            let pages: Vec<i64> = chunks.iter().map(|c| c.page.unwrap_or(0) as i64).collect();
-            let hashes: Vec<&str> = chunks.iter().map(|c| c.content_hash.as_str()).collect();
-
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Utf8, false),
-                Field::new("doc_file", DataType::Utf8, false),
-                Field::new("idx", DataType::Int64, false),
-                Field::new("heading", DataType::Utf8, true),
-                Field::new("text", DataType::Utf8, false),
-                Field::new("start_offset", DataType::Int64, false),
-                Field::new("end_offset", DataType::Int64, false),
-                Field::new("page", DataType::Int64, false),
-                Field::new("content_hash", DataType::Utf8, false),
-            ]));
-
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(StringArray::from(ids)),
-                    Arc::new(StringArray::from(doc_files)),
-                    Arc::new(Int64Array::from(indices)),
-                    Arc::new(StringArray::from(headings)),
-                    Arc::new(StringArray::from(texts)),
-                    Arc::new(Int64Array::from(start_offsets)),
-                    Arc::new(Int64Array::from(end_offsets)),
-                    Arc::new(Int64Array::from(pages)),
-                    Arc::new(StringArray::from(hashes)),
-                ],
-            )?;
-
-            let path = tmp_dir.path().join("chunks.parquet");
-            let file = std::fs::File::create(&path)?;
-            let props = WriterProperties::builder().build();
-            let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
-            writer.write(&batch)?;
-            writer.close()?;
-
-            conn.query(&format!("COPY Chunk FROM '{}'", fwd_slash_path(&path)))
-                .map_err(|e| anyhow::anyhow!("COPY Chunk: {e}"))?;
-        }
-
-        // Write HAS_CHUNK edges
-        if !chunks.is_empty() {
-            let froms: Vec<&str> = chunks.iter().map(|c| c.doc_file.as_str()).collect();
-            let tos: Vec<&str> = chunks.iter().map(|c| c.id.as_str()).collect();
-
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("from", DataType::Utf8, false),
-                Field::new("to", DataType::Utf8, false),
-            ]));
-
-            let batch = RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(StringArray::from(froms)),
-                    Arc::new(StringArray::from(tos)),
-                ],
-            )?;
-
-            let path = tmp_dir.path().join("has_chunk.parquet");
-            let file = std::fs::File::create(&path)?;
-            let props = WriterProperties::builder().build();
-            let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
-            writer.write(&batch)?;
-            writer.close()?;
-
-            conn.query(&format!("COPY HAS_CHUNK FROM '{}'", fwd_slash_path(&path)))
-                .map_err(|e| anyhow::anyhow!("COPY HAS_CHUNK: {e}"))?;
-        }
-
-        Ok(())
-    }
-
     pub fn upsert_source(
         &self,
         id: &str,
@@ -436,7 +269,7 @@ impl DocStore {
     pub fn link_doc_to_source(&self, doc_id: &str, source_id: &str) -> Result<()> {
         let conn = self.connection()?;
         conn.query(&format!(
-            "MATCH (d:Document), (s:Source) WHERE d.id = '{}' AND s.id = '{}' CREATE (d)-[:FROM_SOURCE]->(s)",
+            "MATCH (d:Document), (s:Source) WHERE d.id = '{}' AND s.id = '{}' MERGE (d)-[:FROM_SOURCE]->(s)",
             escape_str(doc_id),
             escape_str(source_id),
         ))
@@ -465,7 +298,7 @@ impl DocStore {
             id_list
         ))
         .map_err(|e| anyhow::anyhow!("delete stale chunks: {e}"))?;
-        crate::code_link_store::delete_rows(&conn, doc_ids)?;
+        crate::code_link_store::delete_links(&conn, doc_ids)?;
         conn.query(&format!(
             "MATCH (d:Document) WHERE d.id IN [{}] DETACH DELETE d",
             id_list

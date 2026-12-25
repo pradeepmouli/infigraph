@@ -28,7 +28,7 @@ fn index_doc(root: &std::path::Path, file: &str, text: &str) {
         text: text.to_string(),
         page_count: None,
     };
-    let chunks = chunk_document(&doc, file, &doc.content_hash, ChunkStrategy::HeadingBounded);
+    let chunks = chunk_document(&doc, file, ChunkStrategy::HeadingBounded);
     let chunk_refs: Vec<_> = chunks.iter().collect();
 
     let db_path = root.join(".infigraph").join("docs.kuzu");

@@ -27,6 +27,14 @@ pub(crate) struct RowDiff<'a, T> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DuplicateId(pub String);
 
+impl std::fmt::Display for DuplicateId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "two rows of a document have the id '{}'", self.0)
+    }
+}
+
+impl std::error::Error for DuplicateId {}
+
 pub(crate) fn diff_rows<'a, T: StoredRow>(
     stored: &'a [T],
     fresh: &'a [T],

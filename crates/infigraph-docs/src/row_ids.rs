@@ -53,10 +53,12 @@ impl UniqueIds {
 }
 
 /// `name`, or its start and a hash of all of it when it is long: an id is a
-/// primary key, and a paragraph above a `---` line reads as a heading.
+/// primary key, and a paragraph above a `---` line reads as a heading. A
+/// control character becomes a space, since the id is written in statements.
 fn shortened(name: &str) -> String {
     const MAX_BYTES: usize = 512;
     const KEPT_BYTES: usize = 480;
+    let name = &name.replace(char::is_control, " ");
     if name.len() <= MAX_BYTES {
         return name.to_string();
     }
@@ -177,6 +179,13 @@ mod tests {
         // Not by position alone: the last one keeps its id without the first.
         let without = ids(&[(2, &format!("{long}y"))]);
         assert_eq!(without[0], got[1]);
+    }
+
+    #[test]
+    fn a_control_character_does_not_reach_the_id() {
+        let got = ids(&[(2, "a\tb"), (2, "a b"), (2, "a\u{0}b")]);
+        assert_unique(&got);
+        assert!(got.iter().all(|id| !id.contains(char::is_control)));
     }
 
     /// The embedding sidecar finds a chunk's file by the first `::chunk_`.

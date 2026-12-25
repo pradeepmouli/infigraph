@@ -225,9 +225,9 @@ All chunking logic is in `chunk.rs`.
 
 ```rust
 struct Chunk {
-    id: String,         // "{file}::chunk_{index}"
+    id: String,         // "{file}::chunk_{headings}~{n}", see below
     doc_file: String,
-    content_hash: String,
+    content_hash: String, // of `text`
     index: usize,
     heading: Option<String>,
     text: String,
@@ -236,6 +236,10 @@ struct Chunk {
     page: Option<usize>,
 }
 ```
+
+### Chunk IDs
+
+A chunk under headings is named by them: `{file}::chunk_{outer} > {inner}~{n}`, where `n` counts the sections that have the same headings, from 0. The pieces of a section over 512 words add `.0`, `.1` and so on. A section added or edited elsewhere in the document leaves the ID alone, so the store writes only the chunks that changed. In a document without headings the ID is a position, `{file}::chunk_{index}`.
 
 ### Strategy selection
 
@@ -305,12 +309,14 @@ Applied idempotently via `CREATE ... IF NOT EXISTS` in `init_schema` (`store.rs:
 
 ### Bulk loading via Parquet
 
-`upsert_all_parquet(docs, chunks)` (`store.rs:111-263`) uses Arrow + Parquet for bulk loads instead of row-by-row inserts:
+`upsert_all_parquet(docs, chunks)` (`chunk_store.rs`) compares the changed files' chunks with the stored ones by ID and writes the difference:
 
-1. Delete existing `Chunk` and `Document` rows for changed files via `DETACH DELETE` Cypher
-2. Write an Arrow `RecordBatch` for Document rows → temp Parquet file → `COPY Document FROM`
-3. Same for Chunk rows → `COPY Chunk FROM`
-4. Same for HAS_CHUNK edges → `COPY HAS_CHUNK FROM`
+1. Delete the chunks that are gone or whose text or heading changed
+2. Write an Arrow `RecordBatch` of the new and changed chunks → temp Parquet file → `COPY Chunk FROM`
+3. Set `idx`, `start_offset` and `end_offset` in place on chunks that only moved
+4. Same as 2 for new `Document` rows and missing `HAS_CHUNK` edges; a stored `Document` row is updated, so the links into it stay
+
+LadybugDB does not reclaim a deleted row while the rows stored beside it are live, so rewriting a whole document on each edit would grow the file by that document each time.
 
 ### Concurrency
 
@@ -461,8 +467,8 @@ Repository prefixes make otherwise identical paths and chunk IDs distinct:
 ```
 [repo-a]::README.md
 [repo-b]::README.md
-[repo-a]::README.md::chunk_0
-[repo-b]::README.md::chunk_0
+[repo-a]::README.md::chunk_Setup~0
+[repo-b]::README.md::chunk_Setup~0
 ```
 
 Cross-repo links target the prefixed real document in the destination repository rather than creating a synthetic stub. Repository keys are resolved through the registry name, local directory name, and Git remote slug. Nested GitLab blob URLs and safe path-suffix matching are supported.
@@ -522,7 +528,7 @@ SHA-256 over raw file bytes, computed during `index()` (`lib.rs:113-117`) inside
 1. `store.get_doc_hashes()` loads the previously stored `file → content_hash` map
 2. A file is skipped entirely if its freshly computed hash matches the stored hash
 3. Changed/new files go through the full extract → chunk → store pipeline
-4. Old rows are deleted via `DETACH DELETE` before new rows are inserted (delete+reinsert, not true in-place upsert)
+4. Of a changed file, only the chunks and code links that differ from the stored ones are written
 
 ### Stale document pruning
 
