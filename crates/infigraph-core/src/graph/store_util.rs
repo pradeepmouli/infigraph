@@ -1615,7 +1615,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for i in 0..n {
                 conn.query(&format!(
-                    "CREATE (s:Symbol {{id: 'a.py::s{i}', name: 's{i}', kind: 'Function', file: 'a.py'}})"
+                    "CREATE (s:Symbol {{vkey: 'v0:a.py::s{i}', id: 'a.py::s{i}', name: 's{i}', kind: 'Function', file: 'a.py'}})"
                 ))
                 .unwrap();
             }
@@ -2019,7 +2019,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for id in &ids {
                 conn.query(&format!(
-                    "CREATE (s:Symbol {{id: '{}', name: 'n', kind: 'Function', file: 'a.py'}})",
+                    "CREATE (s:Symbol {{vkey: 'v0:{0}', id: '{0}', name: 'n', kind: 'Function', file: 'a.py'}})",
                     super::escape(id)
                 ))
                 .unwrap();
@@ -2107,7 +2107,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for id in ["line break", "a b tab", "plain"] {
                 conn.query(&format!(
-                    "CREATE (s:Symbol {{id: '{id}', name: 'n', kind: 'Function', file: 'a.py'}})"
+                    "CREATE (s:Symbol {{vkey: 'v0:{id}', id: '{id}', name: 'n', kind: 'Function', file: 'a.py'}})"
                 ))
                 .unwrap();
             }
@@ -3283,12 +3283,12 @@ mod tests {
         std::fs::write(
             &csv,
             (0..3)
-                .map(|i| format!("a.py::s{i},s{i},Function,a.py\n"))
+                .map(|i| format!("v0:a.py::s{i},a.py::s{i},s{i},Function,a.py\n"))
                 .collect::<String>(),
         )
         .unwrap();
         conn.query(&format!(
-            "COPY Symbol (id, name, kind, file) FROM '{}'",
+            "COPY Symbol (vkey, id, name, kind, file) FROM '{}'",
             csv.to_string_lossy()
         ))
         .expect("the COPY itself succeeds -- that is what makes this silent");
@@ -3351,27 +3351,29 @@ mod tests {
             p.matches("SCAN_NODE_TABLE").count() - p.matches("PRIMARY_KEY_SCAN_NODE_TABLE").count()
         };
 
-        // Literal ids: both layouts already plan as key lookups.
+        // Literal keys: both layouts already plan as key lookups. A symbol's primary key
+        // is `vkey`; a match on `id` scans (`tests/engine_key_assumptions.rs`), which is
+        // why every statement asks its scope how to name a row.
         assert_eq!(
             full_scans(
-                "MATCH (a:Symbol), (b:Symbol) WHERE a.id = 'a.py::s1' AND b.id = 'a.py::s2' \
+                "MATCH (a:Symbol), (b:Symbol) WHERE a.vkey = 'v0:a.py::s1' AND b.vkey = 'v0:a.py::s2' \
                  CREATE (a)-[:CALLS]->(b)"
             ),
             0
         );
         assert_eq!(
             full_scans(
-                "MATCH (a:Symbol) WHERE a.id = 'a.py::s1' MATCH (b:Symbol) WHERE b.id = 'a.py::s2' \
+                "MATCH (a:Symbol) WHERE a.vkey = 'v0:a.py::s1' MATCH (b:Symbol) WHERE b.vkey = 'v0:a.py::s2' \
                  CREATE (a)-[:CALLS]->(b)"
             ),
             0
         );
 
         // Variable ids, in the one-`MATCH` form that used to scan both tables.
-        let lit = "{a: 'a.py::s1', b: 'a.py::s2'}, {a: 'a.py::s1', b: 'a.py::s3'}";
+        let lit = "{a: 'v0:a.py::s1', b: 'v0:a.py::s2'}, {a: 'v0:a.py::s1', b: 'v0:a.py::s3'}";
         let one_match = format!(
             "UNWIND [{lit}] AS p MATCH (a:Symbol), (b:Symbol) \
-             WHERE a.id = p.a AND b.id = p.b CREATE (a)-[:CALLS]->(b)"
+             WHERE a.vkey = p.a AND b.vkey = p.b CREATE (a)-[:CALLS]->(b)"
         );
         assert!(
             plan(&one_match).contains("PRIMARY_KEY_LOOKUP"),

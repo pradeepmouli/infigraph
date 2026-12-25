@@ -25,7 +25,7 @@ impl GraphStore {
         let views = scope.bit();
         // The rows written below are keyed by these versions of the files.
         for e in extractions {
-            conn.key_map_file(scope, &e.file, &e.content_hash);
+            conn.key_map_file(scope, &e.file, &e.content_hash)?;
         }
 
         // 1. All Module nodes

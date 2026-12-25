@@ -43,21 +43,21 @@ fn profile_a_scip_import_on_a_graph_of_100k_symbols() {
     for f in 0..FILES {
         let file = format!("src/f{f}.ts");
         conn.query(&format!(
-            "CREATE (:File {{id: '{file}', name: '{file}', path: '{file}', \
+            "CREATE (:File {{vkey: 'v0:{file}', id: '{file}', name: '{file}', path: '{file}', \
              language: 'typescript', symbol_count: {EXISTING}}})"
         ))
         .unwrap();
         let rows: Vec<String> = (0..EXISTING)
             .map(|n| {
                 format!(
-                    "{{id: '{file}::sym{n}', name: 'sym{n}', sl: {}, el: {}}}",
+                    "{{vkey: 'v0:{file}::sym{n}', id: '{file}::sym{n}', name: 'sym{n}', sl: {}, el: {}}}",
                     n * 10 + 1,
                     n * 10 + 9
                 )
             })
             .collect();
         conn.query(&format!(
-            "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: 'function', \
+            "UNWIND [{}] AS s CREATE (:Symbol {{vkey: s.vkey, id: s.id, name: s.name, kind: 'function', \
              file: '{file}', start_line: s.sl, end_line: s.el, signature_hash: '', \
              language: 'typescript', visibility: 'public', parent: '', docstring: '', \
              complexity: 0, parameters: '', return_type: ''}})",

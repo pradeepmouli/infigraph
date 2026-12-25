@@ -259,7 +259,7 @@ impl GraphStore {
         let views = scope.bit();
         // The rows loaded below are keyed by these versions of the files.
         for e in extractions {
-            conn.key_map_file(scope, &e.file, &e.content_hash);
+            conn.key_map_file(scope, &e.file, &e.content_hash)?;
         }
 
         let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();

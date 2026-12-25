@@ -94,7 +94,7 @@ impl GraphStore {
     ) -> Result<()> {
         let views = scope.bit();
         // The rows written below are keyed by this version of the file.
-        conn.key_map_file(scope, &extraction.file, &extraction.content_hash);
+        conn.key_map_file(scope, &extraction.file, &extraction.content_hash)?;
         // Insert module node
         let module_id = &extraction.file;
         let module_name = extraction

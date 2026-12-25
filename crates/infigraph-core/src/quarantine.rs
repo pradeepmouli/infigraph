@@ -625,7 +625,7 @@ mod tests {
             let store = crate::graph::GraphStore::open(&graph).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -990,7 +990,7 @@ mod tests {
             let store = crate::graph::GraphStore::open(&graph).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();

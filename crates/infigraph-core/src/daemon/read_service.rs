@@ -346,7 +346,7 @@ fn serve_one(
                 );
                 crate::search::service::execute(key, &request.search, || {
                     let conn = store.connection()?;
-                    let rows = crate::graph::GraphQuery::new(&conn, crate::graph::Scope::SOLE)
+                    let rows = crate::graph::GraphQuery::new(&conn, store.sole_scope())
                         .get_symbols_for_search()?;
                     let data = crate::search::service::data_from_rows(
                         root,

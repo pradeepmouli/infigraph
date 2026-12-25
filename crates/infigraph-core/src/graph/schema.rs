@@ -191,11 +191,74 @@ pub const MIGRATIONS: &[&str] = &[
 /// 2: every table but `GraphMeta` carries `views`. A binary from before it names no
 /// columns on some of its bulk loads, and such a load fails on a table that has a column
 /// the file lacks (`tests/engine_scope_assumptions.rs`), so it must not write this graph.
-pub const SCHEMA_VERSION: i64 = 2;
+///
+/// 3: a graph built from nothing keys the rows of [`KEYED_NODE_TABLES`] by `vkey`, and
+/// `id` is an ordinary column there (`graph::view_map`). A binary from before it creates
+/// those rows without a key, which the engine refuses, so it must not write this graph.
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The first [`SCHEMA_VERSION`] whose tables all carry `views`. A graph stamped below it
 /// has no such column until a writer opens it.
 pub const VIEWS_SINCE_SCHEMA: i64 = 2;
+
+/// The node tables whose primary key is `vkey` on a graph that has keys: the rows a file
+/// version owns, keyed by the id and a form of the file's content hash, and the rows a
+/// view computes, keyed by the view and the id. `Folder`, `GraphMeta` and the tables of
+/// structured-data schemas keep `id`.
+pub const KEYED_NODE_TABLES: &[&str] = &[
+    "Symbol",
+    "Module",
+    "File",
+    "Statement",
+    "Cluster",
+    "Dependency",
+    "Concern",
+    "ConfigBinding",
+    "ExternalRef",
+];
+
+/// A statement of [`CREATE_SCHEMA`] or [`MIGRATIONS`] in the form this graph takes. The
+/// lists spell every table keyed by `id`; where the graph has keys, the statement that
+/// creates a table of [`KEYED_NODE_TABLES`] gains `vkey STRING` as its first column and
+/// its primary key.
+///
+/// One list and a rewrite, not two lists: a graph an older build wrote keeps `id` as the
+/// key of every table (a primary key cannot be changed where it stands), and a table it
+/// lacks must be created to match the rest until the graph is rebuilt.
+pub fn ddl_for(ddl: &str, keyed: bool) -> std::borrow::Cow<'_, str> {
+    const CREATE: &str = "CREATE NODE TABLE IF NOT EXISTS ";
+    if !keyed {
+        return ddl.into();
+    }
+    let Some(rest) = ddl.trim_start().strip_prefix(CREATE) else {
+        return ddl.into();
+    };
+    let Some((table, columns)) = rest.split_once('(') else {
+        return ddl.into();
+    };
+    if !KEYED_NODE_TABLES.contains(&table.trim()) {
+        return ddl.into();
+    }
+    format!(
+        "{CREATE}{}(vkey STRING, {}",
+        table.trim(),
+        columns
+            .trim_start()
+            .replace("PRIMARY KEY(id)", "PRIMARY KEY(vkey)")
+    )
+    .into()
+}
+
+/// Whether the graph's `Symbol` table is keyed by `vkey`; `None` when there is no such
+/// table yet (a graph being created), or it cannot be read.
+pub fn tables_have_keys(conn: &GatedConnection<'_>) -> Option<bool> {
+    // `table_info` rows are (property id, name, type, default expression, ...).
+    let rows = conn.query("CALL table_info('Symbol') RETURN *").ok()?;
+    let names: Vec<String> = rows
+        .filter_map(|row| row.get(1).map(|v| v.to_string()))
+        .collect();
+    (!names.is_empty()).then(|| names.iter().any(|name| name.trim_matches('"') == "vkey"))
+}
 
 /// Kuzu schema DDL for the infigraph graph.
 pub const CREATE_SCHEMA: &[&str] = &[

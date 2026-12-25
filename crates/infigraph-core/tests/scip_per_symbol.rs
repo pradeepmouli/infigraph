@@ -107,7 +107,7 @@ impl Graph {
             ("<top>", "<top>", 1),
         ] {
             graph.run(&format!(
-                "CREATE (:Symbol {{id: '{FILE}::{id}', name: '{name}', kind: 'Variable', \
+                "CREATE (:Symbol {{vkey: 'v0:{FILE}::{id}', id: '{FILE}::{id}', name: '{name}', kind: 'Variable', \
                  file: '{FILE}', start_line: {line}, end_line: {line}, signature_hash: '', \
                  language: 'rust', visibility: 'private', parent: '{FILE}::keep', \
                  docstring: 'It\\'s an \\\\ arg.', complexity: 0, parameters: '', \
@@ -287,7 +287,7 @@ fn a_scip_only_symbol_of_a_changed_overload_goes() {
     };
     g.write(with_overload("a2", "o1"));
     g.run(&format!(
-        "CREATE (:Symbol {{id: '{FILE}::keep::late', name: 'late', kind: 'Variable', \
+        "CREATE (:Symbol {{vkey: 'v0:{FILE}::keep::late', id: '{FILE}::keep::late', name: 'late', kind: 'Variable', \
          file: '{FILE}', start_line: 21, end_line: 21, scip_id: 'cargo demo late'}})"
     ));
     g.write(with_overload("a3", "o2"));

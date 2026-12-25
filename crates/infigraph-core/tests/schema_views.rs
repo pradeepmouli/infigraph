@@ -137,7 +137,8 @@ fn an_old_graph_gains_views_and_every_existing_row_reads_one() {
             &store,
             "MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.ast_generation, g.schema_version"
         ),
-        [["3", "2"]],
+        // 3 generations as written, and schema version 3 as this build stamps it.
+        [["3", "3"]],
         "the store's own row keeps its counters and is stamped with the new version"
     );
 }
@@ -446,9 +447,9 @@ fn schema_one_graph(dir: &Path) -> PathBuf {
     }
     for statement in [
         "MATCH (g:GraphMeta {id: 'singleton'}) SET g.schema_version = 1",
-        "CREATE (:Module {id: 'a.rs', name: 'a', file: 'a.rs'})",
-        "CREATE (:Symbol {id: 'a.rs::f', name: 'f', kind: 'Function', file: 'a.rs'})",
-        "CREATE (:Symbol {id: 'a.rs::g', name: 'g', kind: 'Function', file: 'a.rs'})",
+        "CREATE (:Module {vkey: 'v0:a.rs', id: 'a.rs', name: 'a', file: 'a.rs'})",
+        "CREATE (:Symbol {vkey: 'v0:a.rs::f', id: 'a.rs::f', name: 'f', kind: 'Function', file: 'a.rs'})",
+        "CREATE (:Symbol {vkey: 'v0:a.rs::g', id: 'a.rs::g', name: 'g', kind: 'Function', file: 'a.rs'})",
         "MATCH (m:Module {id: 'a.rs'}), (s:Symbol) CREATE (m)-[:CONTAINS]->(s)",
         "MATCH (f:Symbol {id: 'a.rs::f'}), (g:Symbol {id: 'a.rs::g'}) CREATE (f)-[:CALLS]->(g)",
     ] {

@@ -59,7 +59,8 @@ impl ObservedGraph {
             Self::Daemon(remote) => {
                 let exec: &dyn QueryExec = remote;
                 // The daemon may be of the build before `views`: ask its graph.
-                let scope = super::scope::sole_scope_behind(exec).unwrap_or(super::Scope::SOLE);
+                let scope =
+                    super::scope::sole_scope_behind(exec).unwrap_or(super::Scope::SOLE_BY_ID);
                 Ok(f(&GraphQuery::new_with(exec, scope)))
             }
             Self::Direct(store) => {

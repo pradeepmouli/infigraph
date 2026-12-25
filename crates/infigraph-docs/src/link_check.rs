@@ -120,7 +120,7 @@ pub(crate) fn group_query(keys: &[&str], scope: Scope) -> String {
 /// executor from `ObservedGraph`, which may be a daemon of an older build, so the graph
 /// is asked (see [`sole_scope_behind`]).
 fn scope_of(exec: &dyn QueryExec) -> Scope {
-    sole_scope_behind(exec).unwrap_or(Scope::SOLE)
+    sole_scope_behind(exec).unwrap_or(Scope::SOLE_BY_ID)
 }
 
 /// The groups among `keys` from the rows [`group_query`] returned: a key whose
@@ -230,15 +230,17 @@ fn resolve_in(
     let in_view = scope.holds("s");
     let in_view_file = scope.holds("f");
     for batch in keys.chunks(BATCH) {
+        // By key, one lookup each: a list on the key column would scan the table.
         let list = batch
             .iter()
-            .map(|k| format!("'{}'", escape_str(k)))
+            .map(|k| scope.key_lit_for("Symbol", k))
             .collect::<Vec<_>>()
             .join(", ");
+        let key = scope.key_col_for("Symbol");
         for row in rows_of(
             exec,
             &format!(
-                "MATCH (s:Symbol) WHERE s.id IN [{list}] AND {in_view} \
+                "UNWIND [{list}] AS k MATCH (s:Symbol) WHERE s.{key} = k AND {in_view} \
                  RETURN s.id, s.file, s.start_line, s.end_line"
             ),
         ) {
@@ -1184,7 +1186,7 @@ mod tests {
         let conn = store.connection().unwrap();
         for (id, file, start, end) in rows {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: '{id}', kind: 'Variable', file: '{file}', \
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: '{id}', kind: 'Variable', file: '{file}', \
                  start_line: {start}, end_line: {end}, signature_hash: '', language: 'typescript', \
                  visibility: '', parent: '', docstring: '', complexity: 0, parameters: '', \
                  return_type: ''}})"

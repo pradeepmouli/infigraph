@@ -54,7 +54,7 @@ fn graph_with_a_frozen_wal() -> (tempfile::TempDir, PathBuf) {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();

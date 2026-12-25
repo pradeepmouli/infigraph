@@ -1095,6 +1095,28 @@ impl GraphStore {
         timeout: std::time::Duration,
         recover: &dyn Fn(&Path, &str) -> crate::quarantine::WalRecovery,
     ) -> Result<Self> {
+        Self::open_shaped(path, timeout, recover, true)
+    }
+
+    /// Open a graph whose tables, where this open creates them, are keyed by `id`: a
+    /// combined graph. Its rows are copies made in one pass from the graphs of a group,
+    /// under ids that carry the repository's name; no worktree shares it and no file
+    /// version is written into it twice, so it has nothing to key by.
+    pub fn open_keyed_by_id(path: &Path) -> Result<Self> {
+        Self::open_shaped(
+            path,
+            GRAPH_WRITE_TIMEOUT,
+            &crate::quarantine::try_recover_by_setting_wal_aside,
+            false,
+        )
+    }
+
+    fn open_shaped(
+        path: &Path,
+        timeout: std::time::Duration,
+        recover: &dyn Fn(&Path, &str) -> crate::quarantine::WalRecovery,
+        keyed_when_new: bool,
+    ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -1200,8 +1222,7 @@ impl GraphStore {
         };
         let mut store = store;
         let lock = WriteLock::acquire_with_timeout(&store.lock_path, timeout)?;
-        store.init_schema(&lock)?;
-        store.has_keys = store.reads_keys();
+        store.has_keys = store.init_schema(&lock, keyed_when_new)?;
         // #146: a hard-exit marker only ever explains a dead-holder WAL, and
         // this function refuses one above -- so reaching here proves the state
         // the marker described is over. Drop it rather than let it outlive
@@ -1227,20 +1248,19 @@ impl GraphStore {
         }
     }
 
-    /// Whether this graph keys its file rows by `vkey`: whether it was built from nothing
-    /// by a build that does (`id_scheme::KEYS_SINCE_SCHEME`). A graph an older build
-    /// wrote keeps its rows keyed by `id` until it is rebuilt, because a table's primary
-    /// key cannot be changed where it stands.
+    /// Whether this graph keys its file rows by `vkey`: whether its tables were made by
+    /// a build that does. A graph an older build wrote keeps its rows keyed by `id`
+    /// until it is rebuilt, because a table's primary key cannot be changed where it
+    /// stands.
     pub fn has_keys(&self) -> bool {
         self.has_keys
     }
 
     fn reads_keys(&self) -> bool {
-        let Ok(conn) = self.connection() else {
-            return false;
-        };
-        super::id_scheme::stored(&super::query_exec::LocalExec::new(&conn))
-            .is_some_and(|scheme| scheme >= super::id_scheme::KEYS_SINCE_SCHEME)
+        self.connection()
+            .ok()
+            .and_then(|conn| super::schema::tables_have_keys(&conn))
+            .unwrap_or(false)
     }
 
     /// The key of the row with this id in view number `view`, when that view's map is
@@ -1942,14 +1962,18 @@ impl GraphStore {
         }
     }
 
-    fn init_schema(&self, _witness: &WriteLock) -> Result<()> {
+    /// Create what the graph lacks and stamp it. Returns whether its tables are keyed by
+    /// `vkey`: as they stand where the graph has them, else `keyed_when_new`.
+    fn init_schema(&self, _witness: &WriteLock, keyed_when_new: bool) -> Result<bool> {
         let conn = self.connection()?;
+        let keyed = super::schema::tables_have_keys(&conn).unwrap_or(keyed_when_new);
         for ddl in CREATE_SCHEMA {
-            conn.query(ddl)
+            let ddl = super::schema::ddl_for(ddl, keyed);
+            conn.query(&ddl)
                 .map_err(|e| anyhow::anyhow!("schema error: {e}\n  DDL: {ddl}"))?;
         }
         for migration in MIGRATIONS {
-            let _ = conn.query(migration);
+            let _ = conn.query(&super::schema::ddl_for(migration, keyed));
         }
         // Before the stamp: a graph stamped with this version has `views` on every
         // table of the code graph, plugin edge tables included, or this open fails.
@@ -1968,8 +1992,8 @@ impl GraphStore {
         .map_err(|e| anyhow::anyhow!("failed to stamp schema version: {e}"))?;
         // Only a graph with nothing in it is stamped with the id scheme: one
         // that holds symbols keeps the scheme they were written under.
-        super::id_scheme::stamp_if_empty(&conn)?;
-        Ok(())
+        super::id_scheme::stamp_if_empty(&conn, keyed)?;
+        Ok(keyed)
     }
 
     /// Bump the graph's AST generation counter (R3.3.3/docs/DESIGN-hardening.md
@@ -2134,7 +2158,8 @@ impl GraphStore {
         ));
         // The view holds no version of the file from here on.
         if scope.keyed() {
-            conn.key_map_remove(scope, file);
+            conn.key_map_remove(scope, file)
+                .map_err(|e| anyhow::anyhow!("reading the keys of the graph's files: {e}"))?;
         }
         Ok(())
     }
@@ -2672,7 +2697,7 @@ mod tests {
             let conn = store.connection().unwrap();
             for i in 0..200 {
                 conn.query(&format!(
-                    "CREATE (:File {{id: 'f{i}.rs', name: 'f{i}.rs', path: 'f{i}.rs', \
+                    "CREATE (:File {{vkey: 'v0:f{i}.rs', id: 'f{i}.rs', name: 'f{i}.rs', path: 'f{i}.rs', \
                      language: 'rust', symbol_count: 0}})"
                 ))
                 .unwrap();
@@ -2717,7 +2742,7 @@ mod tests {
         {
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2752,7 +2777,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2810,7 +2835,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2850,7 +2875,7 @@ mod tests {
         writer.query("BEGIN TRANSACTION").unwrap();
         writer
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2883,7 +2908,7 @@ mod tests {
         writer.query("BEGIN TRANSACTION").unwrap();
         writer
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -2950,7 +2975,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -3557,7 +3582,7 @@ mod tests {
             let store = GraphStore::open(&db_path).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+                "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
                  language: 'rust', symbol_count: 0})",
             )
             .unwrap();
@@ -3675,14 +3700,31 @@ mod tests {
         drop(GraphStore::open(&db_path).unwrap());
 
         let db = Database::new(&db_path, SystemConfig::default()).unwrap();
-        assert_eq!(read_stored_schema_version(&db), 2);
+        assert_eq!(read_stored_schema_version(&db), 3);
         let err = refuse_schema_newer_than(&db, &db_path, 1)
-            .expect_err("a binary of schema 1 must refuse a graph of schema 2");
+            .expect_err("a binary of schema 1 must refuse a graph of a later schema");
         let text = err.to_string();
         assert!(text.contains("newer infigraph"), "{text}");
-        assert!(text.contains("schema v2"), "{text}");
+        assert!(text.contains("schema v3"), "{text}");
         assert!(text.contains("up to v1"), "{text}");
-        refuse_schema_newer_than(&db, &db_path, 2).expect("this build opens it");
+        refuse_schema_newer_than(&db, &db_path, 3).expect("this build opens it");
+    }
+
+    /// Schema 3 keys the file rows by `vkey`. A binary that knows schema 2 creates those
+    /// rows without a key, which the engine refuses one statement at a time and half way
+    /// through a write, so it has to refuse the graph before it writes anything.
+    #[test]
+    fn a_binary_that_knows_schema_two_refuses_schema_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(crate::graph::names::STEM);
+        drop(GraphStore::open(&db_path).unwrap());
+
+        let db = Database::new(&db_path, SystemConfig::default()).unwrap();
+        let err = refuse_schema_newer_than(&db, &db_path, 2)
+            .expect_err("a binary of schema 2 must refuse a graph of schema 3");
+        let text = err.to_string();
+        assert!(text.contains("schema v3"), "{text}");
+        assert!(text.contains("up to v2"), "{text}");
     }
 
     #[test]

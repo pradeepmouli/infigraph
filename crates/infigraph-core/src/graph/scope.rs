@@ -61,17 +61,27 @@ pub struct Scope {
     keyed: bool,
 }
 
-/// Whether a graph this build writes keys its rows by `vkey`. Not yet: the statements
-/// learn to name the key first, and the schema follows.
-const WRITES_KEYS: bool = false;
-
 impl Scope {
-    /// The only view of a store that has one. Used wherever a second view cannot exist
-    /// yet.
+    /// The only view of a store that has one, on a graph this build made: its rows are
+    /// keyed by `vkey`. Used wherever a second view cannot exist yet.
+    ///
+    /// A handle on a graph it did not make asks the graph (`GraphStore::sole_scope`,
+    /// [`sole_scope_behind`]): one an older build wrote is keyed by `id` until it is
+    /// rebuilt.
     pub const SOLE: Scope = Scope {
         bit: 1,
         filters: true,
-        keyed: WRITES_KEYS,
+        keyed: true,
+    };
+
+    /// [`SOLE`](Self::SOLE) on a graph whose rows are keyed by `id`. Also what a reader
+    /// falls back to when it cannot ask the graph: a statement that finds a row by `id`
+    /// is right on either kind of graph (on a keyed one it scans), where one that names
+    /// a key fails on a graph without the column.
+    pub const SOLE_BY_ID: Scope = Scope {
+        bit: 1,
+        filters: true,
+        keyed: false,
     };
 
     /// The one view of a graph that has no `views` column: Neo4j, Cozo, and an embedded
@@ -100,7 +110,7 @@ impl Scope {
         Ok(Scope {
             bit: 1i64 << number,
             filters: true,
-            keyed: WRITES_KEYS,
+            keyed: true,
         })
     }
 
@@ -326,7 +336,10 @@ pub fn sole_scope_behind(exec: &dyn super::query_exec::QueryExec) -> Option<Scop
                 .and_then(|v| v.trim_matches('"').parse::<i64>().ok())
                 .unwrap_or(0);
             Some(if stamped >= super::schema::VIEWS_SINCE_SCHEMA {
-                Scope::SOLE
+                // Keyed only when the graph says so. Not knowing reads as keyed by `id`.
+                let keyed = super::id_scheme::stored(exec)
+                    .is_some_and(|scheme| scheme >= super::id_scheme::KEYS_SINCE_SCHEME);
+                Scope::SOLE.with_keys(keyed)
             } else {
                 Scope::UNSCOPED
             })

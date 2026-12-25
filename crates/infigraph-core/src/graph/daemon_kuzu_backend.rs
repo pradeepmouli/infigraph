@@ -123,7 +123,7 @@ impl DaemonKuzuBackend {
         }
         match super::scope::sole_scope_behind(exec) {
             Some(scope) => *self.scope.get_or_init(|| scope),
-            None => Scope::SOLE,
+            None => Scope::SOLE_BY_ID,
         }
     }
 
@@ -198,7 +198,9 @@ impl GraphBackend for DaemonKuzuBackend {
     fn scope(&self) -> Scope {
         match self.scope.get() {
             Some(scope) => *scope,
-            None => self.with_reader(|q| Ok(q.scope())).unwrap_or(Scope::SOLE),
+            None => self
+                .with_reader(|q| Ok(q.scope()))
+                .unwrap_or(Scope::SOLE_BY_ID),
         }
     }
 

@@ -58,14 +58,14 @@ fn import_with_refs(
     let store = GraphStore::open(&dir.path().join(infigraph_core::graph::names::STEM)).unwrap();
     let conn = store.connection().unwrap();
     conn.query(&format!(
-        "CREATE (:File {{id: '{FILE}', name: '{FILE}', path: '{FILE}', \
+        "CREATE (:File {{vkey: 'v0:{FILE}', id: '{FILE}', name: '{FILE}', path: '{FILE}', \
          language: 'typescript', symbol_count: 0}})"
     ))
     .unwrap();
 
     for (id, name, start, end, kind) in existing {
         conn.query(&format!(
-            "CREATE (:Symbol {{id: '{id}', name: '{name}', kind: '{kind}', file: '{FILE}', \
+            "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: '{name}', kind: '{kind}', file: '{FILE}', \
              start_line: {start}, end_line: {end}, signature_hash: '', language: 'typescript', \
              visibility: 'public', parent: '', docstring: '', complexity: 0, parameters: '', \
              return_type: ''}})"

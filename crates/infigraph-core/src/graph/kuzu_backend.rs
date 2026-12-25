@@ -61,7 +61,7 @@ pub(crate) fn raw_query_on(store: &GraphStore, query: &str) -> Result<Vec<Vec<St
     let conn = store.connection()?;
     // The statement is the caller's own text and carries its own scope
     // (`scope::prepare_caller_cypher`); the scope of this `GraphQuery` is not used.
-    let q = GraphQuery::new(&conn, Scope::SOLE);
+    let q = GraphQuery::new(&conn, store.sole_scope());
     q.raw_query(query)
 }
 
@@ -83,10 +83,9 @@ pub struct KuzuBackend {
 
 impl KuzuBackend {
     pub fn open(path: &Path) -> Result<Self> {
-        Ok(Self {
-            store: super::shared::open_writer(path)?,
-            scope: Scope::SOLE,
-        })
+        let store = super::shared::open_writer(path)?;
+        let scope = store.sole_scope();
+        Ok(Self { store, scope })
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
@@ -1091,7 +1090,7 @@ mod copy_refusal_tests {
             .inner()
             .connection()
             .unwrap()
-            .query("CREATE (:Symbol {id: 'x', name: 'x', kind: 'Function', file: 'x.py'})")
+            .query("CREATE (:Symbol {vkey: 'v0:x', id: 'x', name: 'x', kind: 'Function', file: 'x.py'})")
             .unwrap(); // a pending WAL, so the fold has work
 
         backend.inner().fold_before_copy().unwrap();

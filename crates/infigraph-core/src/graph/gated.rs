@@ -106,12 +106,13 @@ impl<'a> GatedConnection<'a> {
     /// The view now holds `path` at the version whose keys carry `h` (`view_map`). A
     /// writer says so before it writes that version's rows, so that the keys it names
     /// while writing them are the new ones.
-    pub(crate) fn key_map_set(&self, scope: Scope, path: &str, h: &str) {
-        self.change_keys(|changes| {
+    pub(crate) fn key_map_set(&self, scope: Scope, path: &str, h: &str) -> Result<(), Error> {
+        let view = scope.view_number();
+        self.change_keys(view, |changes| {
             changes
                 .set
-                .insert((scope.view_number(), path.to_string()), Some(h.to_string()));
-        });
+                .insert((view, path.to_string()), Some(h.to_string()));
+        })
     }
 
     /// The view is about to hold `path` at the version whose content hash is
@@ -121,28 +122,37 @@ impl<'a> GatedConnection<'a> {
     ///
     /// A version with no content hash has nothing to be keyed by, so its rows are keyed
     /// by the view, like any row no file version owns.
-    pub(crate) fn key_map_file(&self, scope: Scope, path: &str, content_hash: &str) {
+    pub(crate) fn key_map_file(
+        &self,
+        scope: Scope,
+        path: &str,
+        content_hash: &str,
+    ) -> anyhow::Result<()> {
         if !scope.keyed() {
-            return;
+            return Ok(());
         }
         let h = super::view_map::short_hash(content_hash);
-        if h.is_empty() {
-            self.key_map_remove(scope, path);
+        let changed = if h.is_empty() {
+            self.key_map_remove(scope, path)
         } else {
-            self.key_map_set(scope, path, h);
-        }
+            self.key_map_set(scope, path, h)
+        };
+        changed.map_err(|e| anyhow::anyhow!("reading the keys of the graph's files: {e}"))
     }
 
     /// The view no longer holds `path`.
-    pub(crate) fn key_map_remove(&self, scope: Scope, path: &str) {
-        self.change_keys(|changes| {
-            changes
-                .set
-                .insert((scope.view_number(), path.to_string()), None);
-        });
+    pub(crate) fn key_map_remove(&self, scope: Scope, path: &str) -> Result<(), Error> {
+        let view = scope.view_number();
+        self.change_keys(view, |changes| {
+            changes.set.insert((view, path.to_string()), None);
+        })
     }
 
-    fn change_keys(&self, change: impl FnOnce(&mut KeyChanges)) {
+    fn change_keys(&self, view: u8, change: impl FnOnce(&mut KeyChanges)) -> Result<(), Error> {
+        // The store's map takes a change only once it is loaded, so load it first: a
+        // change to a map that is not there would be lost, and the next load would read
+        // the rows as they stand, before this write's own.
+        self.load_key_map(view)?;
         let mut changes = self.key_changes.lock().unwrap_or_else(|e| e.into_inner());
         change(&mut changes);
         drop(changes);
@@ -151,6 +161,7 @@ impl<'a> GatedConnection<'a> {
         if !self.in_tx.load(Ordering::SeqCst) {
             self.publish_key_changes();
         }
+        Ok(())
     }
 
     fn publish_key_changes(&self) {
@@ -370,7 +381,18 @@ impl<'a> GatedConnection<'a> {
         }
     }
 
+    /// Prepare `sql` as [`query`](Self::query) would run it: with its key markers
+    /// resolved. The daemon's read service prepares a client's statement to ask the
+    /// engine whether it writes, and a client names rows by marker.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement, Error> {
+        // Before the gate: resolving may read a view's map.
+        let resolved;
+        let sql = if super::view_map::has_marker(sql) {
+            resolved = self.with_keys(sql)?;
+            resolved.as_str()
+        } else {
+            sql
+        };
         // Binding and planning read the catalog and statistics.
         let _s = self.store.gate().shared();
         self.conn.prepare(sql)
@@ -398,7 +420,7 @@ mod tests {
         let conn = store.connection().unwrap();
         for id in ["a", "b", "c"] {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: '{id}', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: '{id}', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
         }
@@ -435,7 +457,7 @@ mod tests {
     #[test]
     fn a_read_in_flight_holds_off_a_copy_commit() {
         let (dir, store) = store();
-        let file = csv(&dir, "e.csv", "a,b\nb,c\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\nv0:b,v0:c\n");
         let in_flight = store.gate().shared(); // a read mid-statement
         let finished = AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -485,7 +507,7 @@ mod tests {
     #[test]
     fn a_pending_copy_commit_holds_off_new_reads() {
         let (dir, store) = store();
-        let file = csv(&dir, "e.csv", "a,b\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\n");
         let in_flight = store.gate().shared();
         let read_ran = AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -556,7 +578,7 @@ mod tests {
         // and it took no gate: the writer carries on.
         assert!(store.gate().try_shared().is_some());
         writer
-            .query("CREATE (:Symbol {id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})")
+            .query("CREATE (:Symbol {vkey: 'v0:d', id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})")
             .unwrap();
         writer.query("COMMIT").unwrap();
         assert_eq!(store.open_transactions(), 0);
@@ -583,11 +605,13 @@ mod tests {
     #[test]
     fn a_copy_inside_a_transaction_is_refused_and_the_transaction_survives() {
         let (dir, store) = store();
-        let file = csv(&dir, "e.csv", "a,b\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\n");
         let conn = store.connection().unwrap();
         conn.query("BEGIN TRANSACTION").unwrap();
-        conn.query("CREATE (:Symbol {id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})")
-            .unwrap();
+        conn.query(
+            "CREATE (:Symbol {vkey: 'v0:d', id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})",
+        )
+        .unwrap();
         let err = conn
             .query(&format!("COPY CALLS () FROM '{file}'"))
             .map(|_| ())
@@ -611,8 +635,8 @@ mod tests {
     #[test]
     fn a_bad_copy_rolls_back_and_the_connection_and_retry_work() {
         let (dir, store) = store();
-        let bad = csv(&dir, "bad.csv", "a,b\nb,__nope__\n");
-        let good = csv(&dir, "good.csv", "a,b\nb,c\n");
+        let bad = csv(&dir, "bad.csv", "v0:a,v0:b\nv0:b,__nope__\n");
+        let good = csv(&dir, "good.csv", "v0:a,v0:b\nv0:b,v0:c\n");
         let conn = store.connection().unwrap();
         let err = conn
             .query(&format!("COPY CALLS () FROM '{bad}'"))
@@ -675,7 +699,7 @@ mod tests {
         let mut peak = 0;
         for i in 0..4000 {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: 's{i}', name: 'n{i}', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:s{i}', id: 's{i}', name: 'n{i}', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
             let wal = crate::graph::store_util::graph_wal_bytes(&db);
@@ -703,7 +727,7 @@ mod tests {
         let grow = |conn: &GatedConnection<'_>, n: usize, tag: &str| {
             for i in 0..n {
                 conn.query(&format!(
-                    "CREATE (:Symbol {{id: '{tag}{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
+                    "CREATE (:Symbol {{vkey: 'v0:{tag}{i}', id: '{tag}{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
                 ))
                 .unwrap();
             }
@@ -768,7 +792,7 @@ mod tests {
                 assert_eq!(store.gate().waiting_exclusive(), 0);
                 std::thread::yield_now();
             }
-            conn.query("CREATE (:Symbol {id: 'z', name: 'z', kind: 'Function', file: 'f.rs'})")
+            conn.query("CREATE (:Symbol {vkey: 'v0:z', id: 'z', name: 'z', kind: 'Function', file: 'f.rs'})")
                 .unwrap();
             conn.query("COMMIT").unwrap();
             drop(holder);
@@ -850,7 +874,7 @@ mod tests {
         let t = Instant::now();
         for i in 0..200 {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: 'r{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:r{i}', id: 'r{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
             if store.mid_fold_attempts() >= 1 {
@@ -866,7 +890,7 @@ mod tests {
         // two more statements while it is still being held: no second attempt
         for i in 0..2 {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: 'q{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
+                "CREATE (:Symbol {{vkey: 'v0:q{i}', id: 'q{i}', name: 'n', kind: 'Function', file: 'f.rs'}})"
             ))
             .unwrap();
         }
@@ -1010,7 +1034,7 @@ mod tests {
             "Transaction committed successfully, but the post-commit checkpoint failed. \
              The committed data is durable and will be recovered on restart",
         );
-        let file = csv(&dir, "e.csv", "a,b\n");
+        let file = csv(&dir, "e.csv", "v0:a,v0:b\n");
         let conn = store.connection().unwrap();
         let err = conn
             .query(&format!("COPY CALLS () FROM '{file}'"))

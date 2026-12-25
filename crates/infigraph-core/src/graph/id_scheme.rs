@@ -35,6 +35,10 @@
 //!    `{ .. } as const satisfies Record<..>`) is still the literal the name is
 //!    bound to, so its members are `file::Const::key`, and a literal nested as
 //!    the value of a key under such wrappers is owned by that key too.
+//! 6: no id moves. A graph built from nothing keys a file's rows by `vkey`, the
+//!    id and a form of the file's content hash, so that two versions of one
+//!    path can stand in one table (`graph::view_map`). A table's key cannot be
+//!    changed where it stands, so this too is reached by a rebuild.
 
 use super::gated::GatedConnection;
 use std::path::Path;
@@ -44,7 +48,7 @@ use super::query_exec::{LocalExec, QueryExec};
 use super::GraphStore;
 
 /// The scheme this binary writes.
-pub const ID_SCHEME: i64 = 5;
+pub const ID_SCHEME: i64 = 6;
 
 /// The first scheme under which a file's rows are keyed by `vkey`, the id and a form of
 /// the file's content hash (`graph::view_map`), and `id` is an ordinary column. A graph
@@ -103,11 +107,21 @@ pub fn outdated_at(root: &Path) -> bool {
 
 /// Stamp the current scheme on a graph with no symbols in it: whatever is
 /// written into it from here on is written under this binary's scheme.
-pub(crate) fn stamp_if_empty(conn: &GatedConnection<'_>) -> anyhow::Result<()> {
+///
+/// `keyed` is whether the graph's tables are keyed by `vkey`. One whose tables are keyed
+/// by `id` (an older build made them, or it is a combined graph, which no worktree
+/// shares) is never stamped with a scheme that says otherwise: it reads as the last
+/// scheme before keys, and a project's graph is rebuilt once it holds symbols.
+pub(crate) fn stamp_if_empty(conn: &GatedConnection<'_>, keyed: bool) -> anyhow::Result<()> {
     let exec = LocalExec::new(conn);
+    let scheme = if keyed {
+        ID_SCHEME
+    } else {
+        ID_SCHEME.min(KEYS_SINCE_SCHEME - 1)
+    };
     if first_int(&exec, "MATCH (s:Symbol) RETURN count(*)") == Some(0) {
         conn.query(&format!(
-            "MATCH (g:GraphMeta {{id: 'singleton'}}) SET g.id_scheme = {ID_SCHEME}"
+            "MATCH (g:GraphMeta {{id: 'singleton'}}) SET g.id_scheme = {scheme}"
         ))
         .map_err(|e| anyhow::anyhow!("failed to stamp the id scheme: {e}"))?;
     }
@@ -139,7 +153,7 @@ mod tests {
             .connection()
             .unwrap()
             .query(
-                "CREATE (:Symbol {id: 'a.ts::f', name: 'f', kind: 'function', file: 'a.ts', \
+                "CREATE (:Symbol {vkey: 'v0:a.ts::f', id: 'a.ts::f', name: 'f', kind: 'function', file: 'a.ts', \
                  start_line: 1, end_line: 1, signature_hash: '', language: 'typescript', \
                  visibility: '', parent: '', docstring: '', complexity: 0, parameters: '', \
                  return_type: ''})",
@@ -261,11 +275,12 @@ mod tests {
         assert!(!outdated(&NoStamp(0)), "nothing in it to rename");
     }
 
-    /// The id scheme has its own stamp and never moves `SCHEMA_VERSION`. The version is 2
-    /// for another reason: the `views` column of the worktree scope.
+    /// The id scheme has its own stamp and never moves `SCHEMA_VERSION` by itself. The
+    /// version is 3 for what an older binary cannot write: 2 for the `views` column of the
+    /// worktree scope, 3 for the tables keyed by `vkey`.
     #[test]
     fn the_id_scheme_is_not_what_the_schema_version_counts() {
-        assert_eq!(super::super::schema::SCHEMA_VERSION, 2);
+        assert_eq!(super::super::schema::SCHEMA_VERSION, 3);
         assert!(super::super::schema::MIGRATIONS
             .iter()
             .any(|m| m.contains("GraphMeta ADD id_scheme")));

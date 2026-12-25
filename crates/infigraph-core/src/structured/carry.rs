@@ -412,7 +412,7 @@ col_type = "STRING"
             .connection()
             .unwrap()
             .query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: '{name}', kind: 'function', file: 'a.ts', \
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: '{name}', kind: 'function', file: 'a.ts', \
                  start_line: 1, end_line: 1, signature_hash: '', language: 'typescript', \
                  visibility: '', parent: '', docstring: '', complexity: 0, parameters: '', \
                  return_type: ''}})"
