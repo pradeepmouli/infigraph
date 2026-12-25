@@ -97,9 +97,11 @@ fn mark_enriched(root: &Path) {
     .unwrap();
     let lock = store.write_lock().unwrap();
     let conn = store.connection().unwrap();
-    store.bump_ast_generation_conn(&conn, &lock).unwrap();
     store
-        .stamp_scip_generation_conn(&conn, &lock, None)
+        .bump_ast_generation_conn(&conn, &lock, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
+    store
+        .stamp_scip_generation_conn(&conn, &lock, infigraph_core::graph::Scope::SOLE, None)
         .unwrap();
 }
 

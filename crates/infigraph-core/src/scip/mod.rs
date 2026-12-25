@@ -1885,7 +1885,7 @@ fn import_scip_index_unrecorded(
     // R3.3.4: stamp only here -- never on an ordinary AST reindex -- so
     // comparing this against ast_generation surfaces exactly the drift the
     // watcher's AST-only incremental reindex silently leaves behind.
-    store.stamp_scip_generation_conn(&conn, &_lock, enriched_ast_generation)?;
+    store.stamp_scip_generation_conn(&conn, &_lock, scope, enriched_ast_generation)?;
 
     // Still under the write lock, so what is digested is what this import left.
     // A failure costs the record and with it one more run, never the import.
@@ -5325,7 +5325,9 @@ mod tests {
         {
             let lock = env.store.write_lock().unwrap();
             let conn = env.store.connection().unwrap();
-            env.store.bump_ast_generation_conn(&conn, &lock).unwrap();
+            env.store
+                .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+                .unwrap();
         }
 
         let empty = env._dir.path().join("scip-python.1-2.scip");

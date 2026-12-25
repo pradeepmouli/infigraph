@@ -460,7 +460,7 @@ impl CodeIndex {
     /// crosses into another.
     #[doc(hidden)]
     pub fn init_kuzu_in_view(&mut self, scope: graph::Scope) -> Result<()> {
-        let kb = graph::KuzuBackend::open(&self.db_path)?.in_view(scope);
+        let kb = graph::KuzuBackend::open_in_view(&self.db_path, scope)?;
         self.backend_kind = BackendKind::Kuzu(kb);
         Ok(())
     }
@@ -526,6 +526,18 @@ impl CodeIndex {
                     // corruption, so no retry, no quarantine, no wipe (#140).
                     Err(first_err).with_context(|| storage_version_mismatch_context(&self.db_path))
                 }
+                Err(first_err) if graph::is_refused_open(&first_err) => {
+                    // Turned away by rule: a graph a newer build wrote, or a store
+                    // several worktrees share opened by one checkout alone. The file
+                    // is whole, so no retry and no recovery, which would set every
+                    // worktree's graph aside and serve an empty one.
+                    Err(first_err).with_context(|| {
+                        format!(
+                            "the graph at {} was left as it was (not quarantined)",
+                            self.db_path.display()
+                        )
+                    })
+                }
                 Err(first_err) if graph::is_undecided_open(&first_err) => {
                     // The probe could not decide after an earlier opener died.
                     // Nothing is known about the graph: refuse now, with no
@@ -569,6 +581,16 @@ impl CodeIndex {
                                 // failure must still never reach the wipe.
                                 return Err(e).with_context(|| {
                                     storage_version_mismatch_context(&self.db_path)
+                                });
+                            }
+                            Err(e) if graph::is_refused_open(&e) => {
+                                // And a refusal by rule that only shows once the
+                                // file opens at all.
+                                return Err(e).with_context(|| {
+                                    format!(
+                                        "the graph at {} was left as it was (not quarantined)",
+                                        self.db_path.display()
+                                    )
                                 });
                             }
                             Err(e) => last_err = e,
@@ -1981,6 +2003,76 @@ mod tests {
             .count();
         assert_eq!(set_aside, 0, "the held graph was quarantined");
         drop(holder);
+    }
+
+    fn set_aside_in(root: &Path) -> usize {
+        std::fs::read_dir(root.join(".infigraph"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(crate::graph::names::CORRUPT_PREFIX)
+            })
+            .count()
+    }
+
+    /// A store that several worktrees share is refused to a checkout that opens it by
+    /// itself. That is a rule, not a fault of the file: answering it with the recovery
+    /// path would set every worktree's graph aside and serve an empty one.
+    #[test]
+    fn init_refuses_a_store_of_two_views_and_leaves_it_as_it_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("project");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let db_path = root.join(".infigraph").join(crate::graph::names::STEM);
+        {
+            let store = GraphStore::open(&db_path).unwrap();
+            let lock = store.write_lock().unwrap();
+            let conn = store.connection().unwrap();
+            store.register_view(&conn, &lock, &root).unwrap();
+            store.register_view(&conn, &lock, &other).unwrap();
+        }
+
+        let mut ig = CodeIndex::open(&root, LanguageRegistry::new()).unwrap();
+        let started = std::time::Instant::now();
+        let err = ig.init().expect_err("a store of two views must be refused");
+
+        assert!(graph::is_several_views(&err), "got: {err:#}");
+        assert!(format!("{err:#}").contains("2 worktree views"), "{err:#}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the refusal was retried as if it could pass: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(set_aside_in(&root), 0, "the shared store was quarantined");
+        let store = GraphStore::open_read_only(&db_path).unwrap();
+        let conn = store.connection().unwrap();
+        assert_eq!(graph::views::ViewRegistry::load(&conn).unwrap().len(), 2);
+    }
+
+    /// The same for a graph a newer build wrote: it is whole, and this build must not
+    /// touch it.
+    #[test]
+    fn init_refuses_a_graph_of_a_newer_schema_and_leaves_it_as_it_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let db_path = root.join(".infigraph").join(crate::graph::names::STEM);
+        {
+            let store = GraphStore::open(&db_path).unwrap();
+            let conn = store.connection().unwrap();
+            conn.query("MATCH (g:GraphMeta {id: 'singleton'}) SET g.schema_version = 99")
+                .unwrap();
+        }
+
+        let mut ig = CodeIndex::open(root, LanguageRegistry::new()).unwrap();
+        let err = ig.init().expect_err("a newer graph must be refused");
+
+        assert!(format!("{err:#}").contains("newer infigraph"), "{err:#}");
+        assert!(graph::open_failure_is_not_corruption(&err), "{err:#}");
+        assert_eq!(set_aside_in(root), 0, "the newer graph was quarantined");
     }
 
     #[test]

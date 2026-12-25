@@ -67,7 +67,9 @@ impl ObservedGraph {
                 let conn = store.connection()?;
                 let local = LocalExec::new(&conn);
                 let exec: &dyn QueryExec = &local;
-                Ok(f(&GraphQuery::new_with(exec, store.sole_scope())))
+                // The store's one view, whatever its number; a store of several is
+                // refused here until a caller can say which worktree it observes for.
+                Ok(f(&GraphQuery::new_with(exec, store.only_view()?)))
             }
         }
     }

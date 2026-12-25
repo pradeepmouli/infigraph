@@ -41,6 +41,12 @@ pub(crate) fn is_transaction_control(query: &str) -> bool {
 
 /// The body of `KuzuBackend::raw_query`, reachable with only a store.
 ///
+/// How many views `store` holds, by its `View` table.
+fn views_in(store: &GraphStore) -> Result<usize> {
+    let conn = store.connection()?;
+    Ok(super::views::ViewRegistry::load(&conn)?.len())
+}
+
 /// The daemon's read service serves from an `Arc<GraphStore>` and has no
 /// `KuzuBackend` to call the trait method on, but must not re-derive this:
 /// the transaction-control no-op below is load-bearing, and a hand-rolled
@@ -82,25 +88,40 @@ pub struct KuzuBackend {
 }
 
 impl KuzuBackend {
+    /// Opens the store's one view, whatever its number. A store that several worktrees
+    /// share has no such view, and is refused (`views::SeveralViews`): see
+    /// [`Self::open_in_view`].
     pub fn open(path: &Path) -> Result<Self> {
         let store = super::shared::open_writer(path)?;
-        let scope = store.sole_scope();
+        let scope = store.only_view()?;
+        Ok(Self { store, scope })
+    }
+
+    /// Opens the store as `scope`, a view the caller looked up for its root
+    /// (`ViewRegistry`): the way into a store that holds more than one.
+    pub fn open_in_view(path: &Path, scope: Scope) -> Result<Self> {
+        let store = super::shared::open_writer(path)?;
+        let scope = scope.with_keys(store.has_keys());
         Ok(Self { store, scope })
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let store = GraphStore::open_read_only(path)?;
-        Ok(Self::from_store(store))
+        let scope = store.only_view()?;
+        Ok(Self::from_store(store).in_view(scope))
     }
 
     pub fn open_read_only_or_degrade(
         path: &Path,
     ) -> Result<(Self, Option<super::store::DegradeReason>)> {
         let (store, reason) = GraphStore::open_read_only_or_degrade(path)?;
-        Ok((Self::from_store(store), reason))
+        let scope = store.only_view()?;
+        Ok((Self::from_store(store).in_view(scope), reason))
     }
 
-    /// Wrap an already-opened GraphStore (avoids double-open).
+    /// Wrap an already-opened GraphStore (avoids double-open), as view 0. The
+    /// constructors that take a path ask the store which view is its one; a caller that
+    /// wraps a store itself gives the handle its view with [`Self::in_view`].
     ///
     /// Still takes the store by value: all 21 call sites hand over an owned
     /// one, and sharing is this type's business, not theirs.
@@ -112,8 +133,8 @@ impl KuzuBackend {
         }
     }
 
-    /// This handle, for `scope` instead of the sole view. Every constructor above opens
-    /// the sole view, the only one a store has until worktrees share one.
+    /// This handle, for `scope`: a view the caller looked up, or was handed by a test
+    /// that writes several views into one store.
     pub fn in_view(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self
@@ -137,6 +158,10 @@ impl GraphBackend for KuzuBackend {
 
     fn scope(&self) -> Scope {
         self.scope
+    }
+
+    fn views_in_store(&self) -> usize {
+        views_in(&self.store).unwrap_or(1)
     }
 
     fn stats(&self) -> Result<GraphStats> {
@@ -364,7 +389,8 @@ impl GraphBackend for KuzuBackend {
         let extractions: &[FileExtraction] = &to_write;
         if extractions.is_empty() {
             let conn = self.store.connection()?;
-            self.store.bump_ast_generation_conn(&conn, &write_lock)?;
+            self.store
+                .bump_ast_generation_conn(&conn, &write_lock, self.scope)?;
             return Ok(());
         }
 
@@ -456,7 +482,8 @@ impl GraphBackend for KuzuBackend {
 
         // R3.3.3: bump once per completed write, so sidecars built from a
         // now-stale generation can be detected rather than served.
-        self.store.bump_ast_generation_conn(&conn, &write_lock)?;
+        self.store
+            .bump_ast_generation_conn(&conn, &write_lock, self.scope)?;
 
         if let Some(dir) = self.store.db_dir() {
             crate::graph::store_util::stamp_healthy_graph_size_if_unset(
@@ -473,11 +500,11 @@ impl GraphBackend for KuzuBackend {
     }
 
     fn current_ast_generation(&self) -> Result<i64> {
-        self.store.current_ast_generation()
+        self.store.current_ast_generation_in(self.scope)
     }
 
     fn current_scip_generation(&self) -> Result<i64> {
-        self.store.current_scip_generation()
+        self.store.current_scip_generation_in(self.scope)
     }
 
     fn distinct_languages(&self) -> Result<Vec<String>> {

@@ -68,7 +68,7 @@ pub fn resolve_calls_incremental(
     resolve_custom_edges(&conn, extractions, &symbol_map, &lock, scope)?;
     // R3.3.3: bump once per completed write, so sidecars built from a
     // now-stale generation can be detected rather than served.
-    store.bump_ast_generation_conn(&conn, &lock)?;
+    store.bump_ast_generation_conn(&conn, &lock, scope)?;
     Ok(stats)
 }
 
@@ -988,7 +988,7 @@ pub fn re_resolve_for_files(
     stats.inherits_resolved = resolve_inherits(store, &filtered_owned, &symbol_map, &lock, scope)?;
     // R3.3.3: bump once per completed write, so sidecars built from a
     // now-stale generation can be detected rather than served.
-    store.bump_ast_generation_conn(&conn, &lock)?;
+    store.bump_ast_generation_conn(&conn, &lock, scope)?;
     Ok(stats)
 }
 

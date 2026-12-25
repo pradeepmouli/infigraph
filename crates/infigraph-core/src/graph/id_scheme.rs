@@ -280,7 +280,7 @@ mod tests {
     /// worktree scope, 3 for the tables keyed by `vkey`.
     #[test]
     fn the_id_scheme_is_not_what_the_schema_version_counts() {
-        assert_eq!(super::super::schema::SCHEMA_VERSION, 3);
+        assert_eq!(super::super::schema::SCHEMA_VERSION, 4);
         assert!(super::super::schema::MIGRATIONS
             .iter()
             .any(|m| m.contains("GraphMeta ADD id_scheme")));

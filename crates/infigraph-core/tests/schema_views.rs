@@ -36,14 +36,17 @@ fn has_views(store: &GraphStore, table: &str) -> bool {
         .any(|r| r[1] == "views")
 }
 
+/// The tables that describe the store itself and so carry no `views`.
+const STORE_OWN: [&str; 2] = ["GraphMeta", "View"];
+
 fn assert_every_table_has_views(store: &GraphStore) {
     let all = tables(store);
     assert!(all.len() > 20, "the catalog read returned {all:?}");
     for (table, kind) in &all {
-        if table == "GraphMeta" {
+        if STORE_OWN.contains(&table.as_str()) {
             assert!(
                 !has_views(store, table),
-                "GraphMeta is the store's own row, not a view's"
+                "{table} is the store's own, not a view's"
             );
             continue;
         }
@@ -135,11 +138,15 @@ fn an_old_graph_gains_views_and_every_existing_row_reads_one() {
     assert_eq!(
         rows(
             &store,
-            "MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.ast_generation, g.schema_version"
+            "MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version"
         ),
-        // 3 generations as written, and schema version 3 as this build stamps it.
-        [["3", "3"]],
-        "the store's own row keeps its counters and is stamped with the new version"
+        [["4"]],
+        "the store's own row is stamped with the version this build writes"
+    );
+    assert_eq!(
+        store.current_ast_generation().unwrap(),
+        3,
+        "the graph goes on counting from the 3 generations it had"
     );
 }
 
@@ -225,7 +232,7 @@ fn write_project(root: &Path) {
 fn views_by_table(store: &GraphStore) -> Vec<String> {
     let mut out = Vec::new();
     for (table, kind) in tables(store) {
-        if table == "GraphMeta" {
+        if STORE_OWN.contains(&table.as_str()) {
             continue;
         }
         let cypher = if kind == "REL" {
@@ -440,12 +447,18 @@ fn schema_one_graph(dir: &Path) -> PathBuf {
 
     let db = kuzu::Database::new(&path, kuzu::SystemConfig::default()).unwrap();
     let conn = kuzu::Connection::new(&db).unwrap();
-    for (table, _) in all.iter().filter(|(table, _)| table != "GraphMeta") {
+    for (table, _) in all
+        .iter()
+        .filter(|(table, _)| !STORE_OWN.contains(&table.as_str()))
+    {
         let drop_column = format!("ALTER TABLE {table} DROP views");
         conn.query(&drop_column)
             .unwrap_or_else(|e| panic!("{drop_column}\n{e}"));
     }
     for statement in [
+        // That build had no `View` table either.
+        "MATCH (v:View) DELETE v",
+        "DROP TABLE View",
         "MATCH (g:GraphMeta {id: 'singleton'}) SET g.schema_version = 1",
         "CREATE (:Module {vkey: 'v0:a.rs', id: 'a.rs', name: 'a', file: 'a.rs'})",
         "CREATE (:Symbol {vkey: 'v0:a.rs::f', id: 'a.rs::f', name: 'f', kind: 'Function', file: 'a.rs'})",

@@ -292,8 +292,9 @@ fn inputs(views: &TwoViews) -> Inputs {
 
 /// Every read of [`READS`], made as `scope`.
 fn read_everything(views: &TwoViews, scope: Scope, inputs: &Inputs) -> Vec<(&'static str, String)> {
-    let backend = KuzuBackend::open_read_only(&views.graph_path())
-        .unwrap()
+    // By the store, not by its path: a handle opened by path is the store's one view,
+    // and this store holds several.
+    let backend = KuzuBackend::from_store(GraphStore::open_read_only(&views.graph_path()).unwrap())
         .in_view(scope);
     READS
         .iter()
@@ -363,6 +364,38 @@ fn a_read_as_view_a_answers_the_same_with_other_views_in_the_graph() {
         answer("get_type_hierarchy")
     );
     assert!(answer("get_all_symbols").contains("app/helpers.py::double"));
+}
+
+/// A view added as a copy of view A answers every read as A does, and A goes on
+/// answering as it did: what `worktree init` gives a new worktree before its first edit.
+#[test]
+fn a_copied_view_answers_every_read_as_its_source() {
+    let views = two_views::build_view_a();
+    let inputs = inputs(&views);
+    let alone = read_everything(&views, views.a, &inputs);
+
+    let copy = Scope::of_view(5).unwrap();
+    {
+        let store = GraphStore::open(&views.graph_path()).unwrap();
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        store.copy_view(&conn, &lock, views.a, copy).unwrap();
+    }
+
+    let differs = |what: &str, got: &[(&'static str, String)]| {
+        let names: Vec<&str> = alone
+            .iter()
+            .zip(got)
+            .filter(|((_, a), (_, b))| a != b)
+            .map(|((name, _), _)| *name)
+            .collect();
+        assert!(names.is_empty(), "{what} answers differently: {names:?}");
+    };
+    differs(
+        "view A, beside its copy,",
+        &read_everything(&views, views.a, &inputs),
+    );
+    differs("the copy", &read_everything(&views, copy, &inputs));
 }
 
 /// The fixture itself has to be able to catch a leak: the same statement without its

@@ -43,7 +43,7 @@ impl GraphStore {
         let _phase = crate::write_phase::enter(&"index-file: upsert", 1);
         let conn = self.connection()?;
         self.upsert_file_conn(&conn, extraction, &lock, scope)?;
-        self.bump_ast_generation_conn(&conn, &lock)?;
+        self.bump_ast_generation_conn(&conn, &lock, scope)?;
         if let Some(dir) = self.db_dir() {
             super::store_util::stamp_healthy_graph_size_if_unset(
                 dir,

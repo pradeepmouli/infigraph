@@ -1,0 +1,238 @@
+# One Graph Per Repository, Part 3: One Store Per Repository
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** The linked worktrees of one repository are views of one graph store, served by one daemon, behind `[graph] shared_worktrees` (off by default).
+
+**Architecture:** Part 3 of `2026-12-22-one-graph-per-repo.md`, written against the code as Part 2 left it. It lands in four steps, each a PR of its own and each shippable alone: (A) the store knows its views; (B) writes share file versions between views; (C) one daemon serves several roots; (D) the setting, the store's place on disk, and the commands that add, remove and rebuild views. Until D's setting is on, every store has one view and behaves as today.
+
+**Tech Stack:** Rust; the embedded graph engine (`kuzu` alias of `lbug` 0.23.1); Cypher as text through `GatedConnection`.
+
+**Spec:** `docs/superpowers/specs/2026-12-22-one-graph-per-repo-design.md` (sections Views, Writes, Resolution and SCIP, Operations on the whole store, Backends, The daemon, Failure).
+
+## The gate was met
+
+The spec's bars were checked on macOS (14 cores) with a real repository's counts (4,777 files, 695,254 symbols, 333,293 call edges, 9 indexed checkouts), on a quiet machine, with the program in `crates/infigraph-core/examples/shared_graph_cost.rs`:
+
+| Bar | Result |
+| --- | --- |
+| symbol by id, callers, callees: 2x or under 1 ms | at most 0.23 ms p50 |
+| symbols by name, symbols in a file: 1.5x | 1.15x, 1.14x |
+| one file edited: 1.5x | 1.24x |
+| most called, whole graph: 2x | 0.53x |
+| a new view added: under 60 s | 4.1 s |
+| shared store: under 2x one checkout | 1.29x as loaded, 1.47x after 500 edits |
+| waiting edit visible: within 5,000 ms | 1,189 ms at worst |
+
+What that run does not show, and Step D's growth thresholds must not assume: how much of the growth after edits is rows that views really hold apart (expected, and bounded by how far the worktrees differ) and how much is space the engine does not give back. See "Growth" under Step D.
+
+## What the code gives, as Part 2 left it
+
+- `Scope` (`graph/scope.rs`) carries a view number and a bit; `Scope::of_view(n)` exists. Every production handle is built with `store.sole_scope()` (view 0) or learns it through `sole_scope_behind`.
+- `GraphStore.key_maps` holds a `ViewMap` per view number, loaded from that view's `Module` rows. One `key_epoch` for all views.
+- `GraphMeta` is one row per graph: `ast_generation`, `scip_generation`, `schema_version`, `id_scheme`. `SCHEMA_VERSION` is 3. The generation is bumped at five sites and read through `read_generation_field` and `Q::generation`.
+- `bump_ast_generation_conn` finds the project root as the graph file's grandparent. `ConfigScope::of_infigraph_dir` gives project scope only for a directory named `.infigraph`. Both break for a store that is not at `<root>/.infigraph/`.
+- The daemon has no struct: its state is the local variables of `run_write_coordinator(root, ..)` (`daemon/mod.rs`), one of each (queue, watcher, drain in flight). No frame of the protocol carries a root. The endpoint name is a hash of the root. `queue.drain()` takes everything queued, with no cap.
+- A drain is not one transaction: removals autocommit; an upsert of more than 100 files is a delete transaction, bulk loads outside a transaction, then a restore transaction.
+- A daemon full reindex builds a new file from one root's files and swaps it in.
+- Tests: `tests/common/two_views.rs` builds a three-view graph with no daemon; `tests/common/daemon.rs` runs a real coordinator in a thread; `tests/scope_guard.rs` and `tests/scope_leak.rs` cover every statement.
+
+## Global Constraints
+
+- Branch off `feat/versioned-keys` until it merges, then `feat/hardening`. One PR per step.
+- With one view in a store, every answer, every file written and every message is what it is before this part. Each step's tests include that.
+- An answer for a view returns nothing from another view. `tests/scope_leak.rs` grows with every new read.
+- `id` keeps its meaning. What a tool prints does not change.
+- At most 62 views per store.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass on every commit. No test is skipped, ignored or quarantined.
+- Tests run with `INFIGRAPH_BACKEND=kuzu` and `--no-default-features` where the model download is not reachable.
+
+## Review Focus
+
+1. **A view reads another view's generation.** A cache keyed by generation would serve one worktree's stale answer after another worktree's write, or be thrown away on every write anywhere. Each view has its own counter and each cache keys by view and generation.
+2. **A half-written file version is trusted by a second view.** Covered by `complete` and its crash test in Step B.
+3. **Removing a view deletes a row another view holds.** The removal clears a bit and deletes only rows left with none; the test removes each view of the fixture in turn and compares the others' answers before and after.
+4. **An older binary opens a store with a `View` table and several views.** It must refuse by schema version, as it does for versioned keys.
+5. **A request with no root reaches a daemon that serves several.** It is served as the store's first view and never as "any view".
+
+---
+
+# Step A: the store knows its views
+
+No behavior change. One view per store in production. Schema version 4.
+
+### Task A1: the `View` table and per-view generations
+
+**Files:**
+- Modify: `crates/infigraph-core/src/graph/schema.rs` (DDL, `SCHEMA_VERSION = 4`, migration)
+- Modify: `crates/infigraph-core/src/graph/store.rs` (`bump_ast_generation`, `stamp_scip_generation`, `read_generation_field`)
+- Modify: `crates/infigraph-core/src/graph/queries.rs` (`Q::generation`)
+- Test: `crates/infigraph-core/tests/view_table.rs`
+
+**Interfaces:**
+- Produces: node table `View(number INT64, root STRING, ast_generation INT64, scip_generation INT64, PRIMARY KEY(number))`. `GraphStore::bump_ast_generation_conn(&self, conn, witness, scope: Scope) -> Result<i64>`; `GraphStore::stamp_scip_generation_conn(.., scope, enriched)`; `GraphStore::current_ast_generation_in(&self, scope: Scope) -> Result<i64>`; `current_scip_generation_in`. `Q::generation(field)` reads the `View` row of the handle's scope.
+- `GraphMeta.ast_generation` and `scip_generation` stay as columns (an engine column cannot be dropped cheaply) and are no longer read or written once the graph is at schema 4.
+
+- [ ] Test `a_fresh_graph_has_view_zero_at_generation_zero`: open a new store; `MATCH (v:View) RETURN v.number, v.root, v.ast_generation` gives one row `(0, '', 0)`.
+- [ ] Test `a_graph_from_schema_3_keeps_its_generations_in_view_zero`: build a store, set `GraphMeta.ast_generation = 7, scip_generation = 5, schema_version = 3`, drop the `View` table, reopen as a writer; `View` row 0 reads `(7, 5)` and `schema_version` is 4.
+- [ ] Test `a_bump_in_one_view_leaves_the_other_views_generation`: with the three-view fixture, bump view 1; view 0 and view 2 read what they read before.
+- [ ] Test `a_scip_stamp_is_capped_by_its_own_views_generation`.
+- [ ] Run them: FAIL (no `View` table).
+- [ ] Implement. The migration runs in `init_schema` where the `views` column migration runs, under the same lock. Every caller of the bump and stamp passes the scope it already holds (five bump sites: `kuzu_backend.rs` twice, `store_write.rs`, `resolve/calls.rs` twice; one stamp site in `scip/mod.rs`).
+- [ ] Run: PASS. Run `cargo test -p infigraph-core --test schema_views --test versioned_keys --test scope_guard --test scope_leak`. Commit.
+
+### Task A2: an older build refuses a schema-4 graph, and a schema-4 reader of a schema-3 graph still works
+
+**Files:** `graph/schema.rs`, `graph/store.rs` (the read-only open), test in `tests/view_table.rs`.
+
+- [ ] Test `a_reader_of_a_schema_3_graph_reads_generations_from_graphmeta`: a read-only open cannot migrate; it reads the old columns until a writer has opened the graph.
+- [ ] Test `the_schema_stamp_a_writer_leaves_is_4`.
+- [ ] Implement `generation_source(conn) -> GenerationSource { View, GraphMeta }` decided once per store from the stamped schema version, as `has_keys` is. Commit.
+
+### Task A3: `ViewRegistry`
+
+**Files:**
+- Create: `crates/infigraph-core/src/graph/views.rs`
+- Test: `crates/infigraph-core/tests/view_registry.rs`
+
+**Interfaces:**
+- Produces:
+  ```rust
+  pub struct ViewRegistry { /* number -> canonical root, read from the View table */ }
+  impl ViewRegistry {
+      pub fn load(conn: &GatedConnection<'_>) -> Result<Self>;
+      pub fn scope_of(&self, root: &Path) -> Option<Scope>;
+      pub fn roots(&self) -> Vec<(u8, PathBuf)>;
+      pub fn len(&self) -> usize;
+  }
+  impl GraphStore {
+      /// The view of `root`, registering it under the lowest free number when it has none.
+      pub fn register_view(&self, conn, witness, root: &Path) -> Result<Scope>;
+      pub fn forget_view(&self, conn, witness, number: u8) -> Result<()>; // the row only
+  }
+  ```
+- View 0's root is `''` until something registers a root for it; `register_view` on a store whose only view has root `''` gives that view the root and returns it.
+
+- [ ] Tests: `the_first_root_takes_view_zero`; `a_second_root_takes_the_lowest_free_number`; `the_same_root_twice_is_one_view` (also through a symlinked path: roots are canonicalized); `a_freed_number_is_reused`; `the_sixty_third_view_is_refused_by_name` (error text names the limit and the root).
+- [ ] FAIL, implement, PASS, commit.
+
+### Task A4: add a view from another, remove a view
+
+**Files:** `graph/views.rs`; `graph/schema.rs` (`KEYED_NODE_TABLES`, the list of view-keyed tables); test `tests/view_registry.rs`.
+
+**Interfaces:**
+- Produces:
+  ```rust
+  impl GraphStore {
+      /// Sets `to`'s bit on every node and edge that holds `from`'s bit, nodes first.
+      /// Rows a view computes for itself (keyed `v{n}:`) are not copied.
+      pub fn copy_view(&self, conn, witness, from: Scope, to: Scope) -> Result<u64>;
+      /// Clears the bit on edges, then nodes; deletes what is left with `views = 0`;
+      /// deletes the view's own rows (`v{n}:` keys); drops its key map.
+      pub fn clear_view(&self, conn, witness, view: Scope) -> Result<u64>;
+  }
+  ```
+- `copy_view` gives the new view the source's `ast_generation` and `scip_generation`, and publishes the source's `ViewMap` as the new view's.
+
+- [ ] Test `a_copied_view_answers_every_named_query_as_its_source` (runs the queries of `scope_leak.rs` for both scopes and compares rows).
+- [ ] Test `clearing_a_view_leaves_no_row_without_a_view_and_no_change_elsewhere` (for each of the fixture's three views in turn: snapshot the other two views' answers, clear, compare, and assert `MATCH (n) WHERE n.views = 0` and the same for every edge table return nothing).
+- [ ] Test `a_cleared_views_own_rows_are_gone` (clusters, dependencies, concerns, config bindings, external refs keyed `v{n}:`).
+- [ ] Test `the_two_invariants_hold_after_copy_and_clear` (an edge with a view's bit has both ends with it; a view holds at most one version of a path), with a public `GraphStore::check_view_invariants(conn, scope) -> Result<Vec<String>>` that Step B asserts after every drain in debug builds.
+- [ ] FAIL, implement, PASS, commit.
+
+### Task A5: direct mode and the caller's Cypher at more than one view
+
+**Files:** `graph/kuzu_backend.rs` (`open`, `open_read_only`), `graph/backend.rs` (`views_in_store`), `graph/observe.rs`; tests in `tests/view_registry.rs` and `tests/graph_queries.rs`.
+
+- [ ] Test `direct_mode_refuses_a_store_with_two_views`: `KuzuBackend::open` on the fixture store returns an error naming the daemon backend; with one view it opens as today.
+- [ ] Test `views_in_store_counts_the_view_table` and `caller_cypher_without_the_view_bit_is_refused_at_two_views` (the refusal exists since Part 1; it has had nothing to count).
+- [ ] The fixture-only constructor `KuzuBackend::from_store(..).in_view(scope)` stays, for tests.
+- [ ] FAIL, implement, PASS, commit.
+
+### Task A6: close the step
+
+- [ ] `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --no-default-features -- -D warnings`.
+- [ ] Core unit tests and every core, CLI, MCP and docs suite, compared with the list of failures the base has here.
+- [ ] `golden_export` on the fork's own crates folder before and after: identical files except the one unordered `LIMIT 1` noted in Part 2.
+- [ ] Cost: a full index and a one-file edit timed before and after, optimized builds, quiet machine. The generation read moves to another table and must not show.
+- [ ] Whole-branch review by a fresh reviewer; fixes each with a failing test first.
+
+### Step A as built
+
+Where the code departs from the tasks above, and why.
+
+- **Generation source (A2).** No per-store flag. A read asks the `View` row; if that statement fails, it asks `GraphMeta` and takes the answer only from a graph stamped below schema 4. A graph of schema 4 whose `View` read failed has no generation to give. One statement in the usual case; costs a second, failing statement per read on a graph no writer of this build has opened.
+- **A view's own rows are copied (A4).** The tasks said rows keyed `v{n}:` are not copied. They are: a new worktree would otherwise have no clusters, dependencies, concerns, config bindings or out-of-tree symbols until its analyses ran again, where a copied `.infigraph` has them today. Each is written again under the new view's key, with the edges that touch it. Costs a copy whose time grows with those tables.
+- **Counters on a copy.** A view with no past takes its source's counters. One that had already counted that far moves on by one, so a number it has used never comes back.
+- **`KuzuBackend::open` takes the store's one view, whatever its number (A5)**, and refuses a store of several with a typed error (`SeveralViews`). `open_in_view` is the way in for a caller that looked its view up. The refusal, and the older one for a graph a newer build wrote, are recognised by `CodeIndex::init` as rules, not faults: before, a process without the open probe answered either with the recovery path and set the graph aside.
+- **`forget_view` refuses a view that still holds rows**; `copy_view` refuses a source that has no row and a target that holds any.
+- **Only `SCOPED_NODE_TABLES` are copied and cleared**, with every edge table that carries `views`. A structured table with a column of that name is the user's.
+
+Left for later steps, on purpose:
+
+- **Who adopts view 0.** The first root to register takes a root-less view 0, rows and all. Step D's migration of a checkout's graph to the shared place registers that checkout first.
+- **Other default-scope opens**: the daemon's direct-read hatch, the structured carry, the group's combined graph and the read service still open a store as view 0. Step C gives each its root's view.
+- **Older clients behind a newer daemon** read `GraphMeta`'s counters, which stop moving at the migration: wrong staleness wording and an extra SCIP import, no wrong rows. The build check between client and daemon is the guard.
+- **`views_in_store` answers 1 when the registry cannot be read**, so caller Cypher without the view bit would pass on a shared store at that moment.
+- **A rebuilt graph starts its counters at 0**, as it did on `GraphMeta`.
+- **A read-only open of a graph from before the schema stamp** answers generation 0 until a writer opens it.
+
+---
+
+# Step B: writes share file versions
+
+Planned to the decision; its tasks are written against the code as Step A leaves it.
+
+- **`Module.complete BOOLEAN DEFAULT false`**, set true in the last transaction of the batch that wrote the version. `ViewMap` loads only complete versions. A version without it is written again by whoever reaches it.
+- **Reaching an existing version.** In `upsert_file_conn` and the bulk path, before inserting a file's rows: if a complete `Module` with the same key exists, set this view's bit on that version's nodes and on the edges among them, and insert nothing. The file is still parsed, because its outgoing edges are resolved in this view.
+- **Leaving a version.** Removal and replacement clear this view's bit on the version's edges, then nodes, and delete what is left with `views = 0`, in one transaction. Today's `DETACH DELETE` by path becomes this for every store, with one view or many.
+- **Edges.** An outgoing or captured incoming edge that already exists between the same two rows gets this view's bit added; otherwise it is created with this view's bit alone.
+- **Resolution** loads the symbol table with the bit test (it does since Part 1) and writes edges with the view's bit. Nothing else changes.
+- **SCIP.** Enrichment of an existing row is written to the shared row. The import then bumps the generation of every view named in the union of `views` over the rows it touched. SCIP-only symbols and SCIP's edges carry the importing view's bit.
+- **Invariants** (`check_view_invariants`) asserted after every drain in debug builds and in the tests below.
+
+**Tests:** `two_views_that_differ_in_one_file_answer_as_private_indexes_do`; `a_second_view_reaching_a_version_inserts_no_symbol_rows`; `an_edit_in_one_view_changes_no_answer_in_another`; `a_version_left_incomplete_is_written_again_by_the_next_view`; `a_crash_between_the_loads_and_the_last_transaction_leaves_no_trusted_half_version`; `a_scip_import_moves_the_generation_of_every_view_holding_an_enriched_row`; `removing_a_file_another_view_holds_keeps_its_rows`; equivalence of every named query between one view of a shared store and a store of its own.
+
+---
+
+# Step C: one daemon serves several roots
+
+Planned to the decision.
+
+- **A struct for what a root owns.** The per-root locals of `run_write_coordinator` (queue, code watcher, drain in flight, SCIP state, pending embeddings, growth sample, last-run records, docs wiring) move into `struct RootState`, and the coordinator holds `BTreeMap<u8, RootState>` keyed by view number. This refactor lands first, alone, with one root, and changes nothing.
+- **Protocol.** `ReadRequest`, `WriteFrame`, `SearchFrame`, `DocSearchFrame`, `ControlFrame` and `StatusFrame` gain `root: Option<PathBuf>` (`#[serde(default)]`). Absent means the store's first view. Sidecar paths stay absolute, as they are.
+- **Reads.** A routed read arrives as finished text that already carries the client's bit and key markers. The server resolves markers from the view the text names, checks that view against the request's root (`view_map::views_named`), and refuses text that names another view.
+- **The client's scope.** `sole_scope_behind` becomes `scope_behind(exec, root)`: the client asks the daemon for its view, and the daemon registers the root if it is a worktree of the store's repository (`worktree::git_common_dir`) and refuses it otherwise.
+- **Endpoint and lifecycle.** `ReadEndpoint::for_store(store_dir)`; `for_root` resolves the root's store first. `start_or_find_daemon`, `watch.lock`, `watch.stop`, the idle-exit record and `daemon.log` move to the store directory for a shared store. The lease book counts per root; the daemon stays up while any root has a lease and drops a root's watcher when its last lease goes.
+- **One writer, several views.** The queue holds `(view, path)`. A drain takes at most 100 files of one view, then the oldest pending drain of another view runs before the next chunk. `index.lock` is the store's.
+- **A root that vanished** is cleared from the store (Step A's `clear_view`) at start and when its watcher reports it gone; the daemon exits only when no root is left.
+- **Per-root results.** `StatusReport` gains `roots: Vec<RootStatus>`; `degraded` and `judged` are filtered by root; `is_self_daemon` answers for every root the process serves; the search cache key already carries the root.
+- **Process-wide singletons that assumed one root:** `SELF_DAEMON`, the docs `DB_LOCK` and `REINDEXING`, the search build mutex, the once-only warnings. Each is listed in the step's first task with what it becomes.
+
+**Tests:** `a_request_with_no_root_is_served_as_the_first_view`; `two_roots_of_one_repository_reach_one_daemon`; `a_root_of_another_repository_is_refused`; `a_read_that_names_another_view_is_refused`; `a_small_edit_is_not_held_behind_a_large_drain` (the 5-second bar, with real parsing); `a_root_that_vanished_is_removed_at_start`; `the_daemon_stays_up_while_any_root_has_a_lease`; the leak fixture through a real daemon with two roots.
+
+---
+
+# Step D: the setting, the place, and the commands
+
+Planned to the decision.
+
+- **Setting.** `[graph] shared_worktrees: Toggle = Toggle(false)` in the existing `[graph]` group; env `INFIGRAPH_GRAPH_SHARED_WORKTREES`. Read from the main worktree's config, so one repository has one answer. Turning it off leaves the store in place and rebuilds per-worktree graphs on next use.
+- **Where the store lives.** `<git common dir>/infigraph/`, with the graph under the same file names as today. `names::live_of(root)` and the roughly eighty sites that join `.infigraph` for the graph go through one function, `store_dir(root) -> PathBuf`, which is `<root>/.infigraph` when sharing is off. `ConfigScope::of_infigraph_dir` and `bump_ast_generation_conn` stop inferring the root from the path and are given it.
+- **`worktree init`** registers the root and copies the view of the nearest ancestor `HEAD` among the registered roots (falling back to view 0), then indexes what differs. It copies only the per-view files that are still per view (vectors, clone bodies, BM25, the docs store) until Parts 4 and 5.
+- **`worktree clean` and teardown** clear the view.
+- **`index --full` in one worktree** clears and re-adds that view in place. No file swap.
+- **Whatever replaces the graph file** (id-scheme rebuild, compaction, snapshot restore, fall back to a previous graph, recovery) rebuilds the asking view first and then re-adds each other registered root as a view. Snapshots are the store's.
+- **Growth, measured 2026-12-25** (2,000 files of 50 symbols, 6 views, edits spread over every view and file): one checkout 19.5 MB; the shared store 31.1 MB as loaded, 39.6 MB after 500 edits, 59.0 MB after 2,000, 99.9 MB after 5,000. Live symbol rows went 151,000, 173,350, 235,150, 338,100; bytes per live symbol row 206, 228, 251, 295. Growth does not level off: most of it is rows the views now really hold apart, and the rest (up 43% per row) is space the engine keeps or extra edges into re-versioned files, which that run does not tell apart. So a size bar "against one checkout" depends on how many files there are per edit, and the threshold has to be on bytes per live row, which the existing compaction check already measures per table.
+- **Growth.** The growth gate and the compaction check take their baseline per store. Their thresholds are set from a measurement that separates two things the first cost run mixed: rows the views really hold apart, which is bounded by how far the worktrees differ and is not a leak, and bytes per live row, which is what the engine fails to give back. The cost program prints both before these thresholds are chosen.
+- **`doctor`, `ps`, `gc`, `verify`** name the store and list its views.
+
+**Tests:** `sharing_off_is_todays_layout_byte_for_byte` (paths and file names); `two_worktrees_with_sharing_on_have_one_graph_file`; `worktree_init_adds_a_view_and_indexes_only_what_differs`; `worktree_clean_clears_the_view`; `a_full_index_in_one_worktree_leaves_the_others_answers`; `a_rebuild_of_the_store_restores_every_view`; `turning_sharing_off_rebuilds_a_private_graph`; `a_sixty_third_worktree_is_refused_and_falls_back`.
+
+---
+
+## What this plan does not decide
+
+1. Whether `View` holds the worktree's `HEAD`. Step D needs the nearest ancestor; it can ask git for each registered root when a view is added, and nothing is stored until that proves slow.
+2. Whether the daemon of a shared store is started from any worktree or only from the main one. Proposed: from any; the process's working directory is the store directory.
+3. The numbers for the growth thresholds (Step D, "Growth").
