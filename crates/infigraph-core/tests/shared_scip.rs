@@ -11,11 +11,13 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::view_dump::{dump, held_by_no_view};
+use common::view_dump::{differences, dump, held_by_no_view};
 use infigraph_core::extract::extract_file;
 use infigraph_core::graph::{names, GraphStore, Scope};
 use infigraph_core::model::FileExtraction;
 use infigraph_core::scip::{import_scip_index, use_language_registry};
+
+type Dump = std::collections::BTreeMap<String, Vec<String>>;
 
 const FIXTURE: &str = "scip_ts_method_signatures";
 const FILES: [&str; 3] = ["a.ts", "b.tsx", "weird.ts"];
@@ -112,6 +114,11 @@ impl Project {
     }
 }
 
+fn assert_same(project: &Project, scope: Scope, want: &Dump, who: &str) {
+    let diff = differences(want, &dump(&project.store, scope));
+    assert!(diff.is_empty(), "{who} differs:\n  {}", diff.join("\n  "));
+}
+
 #[test]
 fn a_scip_import_moves_the_generation_of_every_view_holding_an_enriched_row() {
     let project = Project::with_views(3);
@@ -175,5 +182,75 @@ fn a_view_that_imports_what_another_already_imported_answers_as_a_store_of_its_o
         want,
         "the view that imported first"
     );
+    project.assert_sound(&[0, 1]);
+}
+
+/// `a.ts` with the same symbols under another content hash: an edit that touched no
+/// symbol's own text, so everything SCIP put on them is carried over the rewrite.
+fn a_ts_edited() -> FileExtraction {
+    let mut edited = extracted("a.ts");
+    edited.content_hash = "e".repeat(64);
+    edited
+}
+
+/// A view edits a file and then puts it back while another view still holds the first
+/// version, with what its import put there. The view comes back to rows that exist: it
+/// takes the version as it stands, which is what the view that stayed holds. (A store of
+/// its own would hold a little less: the rewrite cannot carry a SCIP row that has no
+/// owner in the file, and here that row was never lost.)
+#[test]
+fn a_view_that_returns_to_a_version_another_view_enriched_holds_it_as_it_stands() {
+    let project = Project::with_views(2);
+    project.write(view(0), &FILES);
+    project.write(view(1), &FILES);
+    project.import(view(0));
+    project.import(view(1));
+    let stayed = dump(&project.store, view(0));
+    assert_same(&project, view(1), &stayed, "both views, before the edit");
+
+    project.store.upsert_file(&a_ts_edited(), view(1)).unwrap();
+    assert_same(
+        &project,
+        view(0),
+        &stayed,
+        "the view that stayed, after the edit",
+    );
+    project.assert_sound(&[0, 1]);
+
+    project
+        .store
+        .upsert_file(&extracted("a.ts"), view(1))
+        .unwrap();
+    assert_same(
+        &project,
+        view(1),
+        &stayed,
+        "the view that left and came back",
+    );
+    assert_same(&project, view(0), &stayed, "the view that stayed");
+    project.assert_sound(&[0, 1]);
+}
+
+/// The same edit in a store of one view and in a view that shares nothing changed by it:
+/// what a rewrite carries of the SCIP data is the same in both.
+#[test]
+fn an_edit_carries_the_same_scip_data_as_in_a_store_of_one_view() {
+    let alone = Project::new();
+    alone.write(Scope::SOLE, &FILES);
+    alone.import(Scope::SOLE);
+    alone
+        .store
+        .upsert_file(&a_ts_edited(), Scope::SOLE)
+        .unwrap();
+    let want = dump(&alone.store, Scope::SOLE);
+
+    let project = Project::with_views(2);
+    project.write(view(0), &FILES);
+    project.write(view(1), &FILES);
+    project.import(view(0));
+    project.import(view(1));
+    project.store.upsert_file(&a_ts_edited(), view(1)).unwrap();
+
+    assert_same(&project, view(1), &want, "the view that edited");
     project.assert_sound(&[0, 1]);
 }

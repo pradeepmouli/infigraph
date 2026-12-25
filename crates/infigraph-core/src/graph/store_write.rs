@@ -42,8 +42,18 @@ impl GraphStore {
 
         let _phase = crate::write_phase::enter(&"index-file: upsert", 1);
         let conn = self.connection()?;
-        self.upsert_file_conn(&conn, extraction, &lock, scope)?;
-        self.bump_ast_generation_conn(&conn, &lock, scope)?;
+        if self.several_views(&conn) {
+            // All or nothing: a version half written here would be the half another
+            // view takes when it comes to hold the same content.
+            drop(conn);
+            self.transaction(|conn| self.upsert_file_conn(conn, extraction, &lock, scope))
+                .context("writing one file on a store of several views")?;
+            let conn = self.connection()?;
+            self.bump_ast_generation_conn(&conn, &lock, scope)?;
+        } else {
+            self.upsert_file_conn(&conn, extraction, &lock, scope)?;
+            self.bump_ast_generation_conn(&conn, &lock, scope)?;
+        }
         if let Some(dir) = self.db_dir() {
             super::store_util::stamp_healthy_graph_size_if_unset(
                 dir,

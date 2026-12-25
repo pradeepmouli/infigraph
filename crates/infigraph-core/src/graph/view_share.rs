@@ -379,8 +379,8 @@ pub(crate) fn write_batch_imports(
 /// Keys per statement in [`take_rows`].
 const KEYS_PER_TAKE: usize = 500;
 
-/// `scope` takes the rows of `label` with these ids that another view wrote under the
-/// keys `scope` gives them, and says which ids those were. For rows a file version owns
+/// `scope` takes the rows of `label` with these ids that are in the store under the keys
+/// `scope` gives them, whoever wrote them, and says which ids those were. For rows a file version owns
 /// that the per-file writer does not write: the symbols only a SCIP import knows.
 pub(crate) fn take_rows(
     conn: &GatedConnection<'_>,
@@ -402,7 +402,7 @@ pub(crate) fn take_rows(
     for chunk in keys.chunks(KEYS_PER_TAKE) {
         let rows = conn
             .query(&format!(
-                "MATCH (n:{label}) WHERE n.vkey IN [{}] AND (n.views & {bit}) = 0 \
+                "MATCH (n:{label}) WHERE n.vkey IN [{}] \
                  SET n.views = n.views | {bit} RETURN n.id",
                 chunk.join(", ")
             ))

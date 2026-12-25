@@ -2169,6 +2169,11 @@ impl GraphStore {
     pub fn remove_file(&self, file: &str, scope: Scope) -> Result<()> {
         let lock = self.write_lock()?;
         let conn = self.connection()?;
+        if self.several_views(&conn) {
+            // All or nothing, as for a write (`upsert_file`).
+            drop(conn);
+            return self.transaction(|conn| self.remove_file_conn(conn, file, &lock, scope));
+        }
         self.remove_file_conn(&conn, file, &lock, scope)
     }
 

@@ -149,3 +149,28 @@ pub fn held_by_no_view(store: &GraphStore) -> Vec<String> {
     }
     out
 }
+
+/// The lines of `got` that `want` lacks and the other way round, by table.
+pub fn differences(
+    want: &BTreeMap<String, Vec<String>>,
+    got: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (table, rows) in want {
+        let other = got.get(table).cloned().unwrap_or_default();
+        for row in rows.iter().filter(|row| !other.contains(row)) {
+            out.push(format!("{table}: missing {row}"));
+        }
+        for row in other.iter().filter(|row| !rows.contains(row)) {
+            out.push(format!("{table}: extra   {row}"));
+        }
+        if rows.len() != other.len() {
+            out.push(format!(
+                "{table}: {} rows, wanted {}",
+                other.len(),
+                rows.len()
+            ));
+        }
+    }
+    out
+}

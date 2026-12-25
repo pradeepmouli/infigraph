@@ -16,7 +16,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use common::view_dump::{dump, held_by_no_view, rows};
+use common::view_dump::{differences, dump, held_by_no_view, rows};
 use infigraph_core::graph::{names, GraphStore, Scope};
 use infigraph_core::CodeIndex;
 
@@ -218,28 +218,6 @@ impl Shared {
         drop(conn);
         assert_eq!(held_by_no_view(&store), Vec::<String>::new(), "{when}");
     }
-}
-
-/// The lines of `got` that `want` lacks and the other way round, by table.
-fn differences(want: &Dump, got: &Dump) -> Vec<String> {
-    let mut out = Vec::new();
-    for (table, rows) in want {
-        let other = got.get(table).cloned().unwrap_or_default();
-        for row in rows.iter().filter(|row| !other.contains(row)) {
-            out.push(format!("{table}: missing {row}"));
-        }
-        for row in other.iter().filter(|row| !rows.contains(row)) {
-            out.push(format!("{table}: extra   {row}"));
-        }
-        if rows.len() != other.len() {
-            out.push(format!(
-                "{table}: {} rows, wanted {}",
-                other.len(),
-                rows.len()
-            ));
-        }
-    }
-    out
 }
 
 /// View `n` holds what a store of its own holds after `steps`.
