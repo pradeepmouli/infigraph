@@ -976,6 +976,10 @@ pub struct GraphStore {
     /// Counts the changes made to `key_maps`, so that a load that read the rows before a
     /// change and would publish after it is thrown away.
     key_epoch: std::sync::atomic::AtomicU64,
+    /// Whether the store holds several views, once asked (`view_share`).
+    pub(super) several_views: std::sync::Mutex<Option<bool>>,
+    /// Moves whenever that answer is dropped, so one read before the drop is not kept.
+    pub(super) views_epoch: std::sync::atomic::AtomicU64,
     /// When a mid-write fold was last attempted (unix ms), to rate-limit retries.
     last_mid_fold_ms: std::sync::atomic::AtomicU64,
     /// WAL size at which a long write folds mid-write; [`MID_WRITE_FOLD_WAL_BYTES`]
@@ -1232,6 +1236,8 @@ impl GraphStore {
             has_keys: false,
             key_maps: std::sync::RwLock::default(),
             key_epoch: std::sync::atomic::AtomicU64::new(0),
+            several_views: std::sync::Mutex::default(),
+            views_epoch: std::sync::atomic::AtomicU64::new(0),
             last_mid_fold_ms: std::sync::atomic::AtomicU64::new(0),
             mid_write_fold_bytes: std::sync::atomic::AtomicU64::new(MID_WRITE_FOLD_WAL_BYTES),
             mid_fold_attempts: std::sync::atomic::AtomicU64::new(0),
@@ -1341,6 +1347,7 @@ impl GraphStore {
     /// Drop every loaded map: after a failure that leaves the rows and the maps unsure of
     /// each other. Each is loaded again from its rows when next asked.
     pub(super) fn forget_key_maps(&self) {
+        self.views_changed();
         let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
         self.key_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1449,6 +1456,8 @@ impl GraphStore {
             has_keys: false,
             key_maps: std::sync::RwLock::default(),
             key_epoch: std::sync::atomic::AtomicU64::new(0),
+            several_views: std::sync::Mutex::default(),
+            views_epoch: std::sync::atomic::AtomicU64::new(0),
             last_mid_fold_ms: std::sync::atomic::AtomicU64::new(0),
             mid_write_fold_bytes: std::sync::atomic::AtomicU64::new(MID_WRITE_FOLD_WAL_BYTES),
             mid_fold_attempts: std::sync::atomic::AtomicU64::new(0),
@@ -2164,6 +2173,11 @@ impl GraphStore {
     pub fn remove_file(&self, file: &str, scope: Scope) -> Result<()> {
         let lock = self.write_lock()?;
         let conn = self.connection()?;
+        if self.several_views(&conn)? {
+            // All or nothing, as for a write (`upsert_file`).
+            drop(conn);
+            return self.transaction(|conn| self.remove_file_conn(conn, file, &lock, scope));
+        }
         self.remove_file_conn(&conn, file, &lock, scope)
     }
 
@@ -2175,6 +2189,12 @@ impl GraphStore {
         scope: Scope,
     ) -> Result<()> {
         let _phase = crate::write_phase::enter(&"remove-file", 1);
+        if self.several_views(conn)? {
+            super::view_share::leave_files(conn, &[file], scope)?;
+            return conn
+                .key_map_remove(scope, file)
+                .map_err(|e| anyhow::anyhow!("reading the keys of the graph's files: {e}"));
+        }
         let in_view_f = scope.holds("f");
         let in_view_s = scope.holds("s");
         let in_view_m = scope.holds("m");
@@ -2219,6 +2239,17 @@ impl GraphStore {
             if let Some(val) = row.first() {
                 files.push(val.to_string());
             }
+        }
+        if self.several_views(&conn)? {
+            // All or nothing, as for one file (`remove_file`).
+            drop(conn);
+            self.transaction(|conn| {
+                for f in &files {
+                    self.remove_file_conn(conn, f, &lock, scope)?;
+                }
+                Ok(())
+            })?;
+            return Ok(files.len());
         }
         for f in &files {
             self.remove_file_conn(&conn, f, &lock, scope)?;
@@ -2340,6 +2371,8 @@ fn write_generation_field(
     let view = scope.view_number();
     conn.query(&format!("MERGE (v:View {{number: {view}}}) {set_clauses}"))
         .map_err(|e| anyhow::anyhow!("failed to write graph {field}: {e}"))?;
+    // The `MERGE` makes the view's row when it has none: the store may hold one more.
+    conn.store().views_changed();
     let mut result = conn
         .query(&format!(
             "MATCH (v:View {{number: {view}}}) RETURN v.{field}"

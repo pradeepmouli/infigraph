@@ -34,6 +34,7 @@ pub mod symbol_text;
 pub mod test_templates;
 pub mod trace;
 pub mod view_map;
+pub(crate) mod view_share;
 pub mod views;
 
 pub use backend::{

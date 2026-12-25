@@ -269,7 +269,7 @@ fn mark_enriched(root: &Path) {
 }
 
 /// The passes that write over the whole graph, so view A has rows in their tables too.
-fn enrich(index: &CodeIndex, root: &Path) {
+pub fn enrich(index: &CodeIndex, root: &Path) {
     let backend = index.backend().unwrap();
     let double = "app/helpers.py::double".to_string();
     let entry = "app/service.py::entry".to_string();

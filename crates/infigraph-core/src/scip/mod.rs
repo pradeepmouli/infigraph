@@ -619,13 +619,15 @@ fn sort_for_containment<'a>(
 /// the 31 s of a 163,358-row import, and not the lookup (the same ids as a literal list of
 /// strings cost a tenth of that, and the key lookup about 1 ms for 2,000). It also needs no
 /// escaping of the ids.
+/// Writes each row's parent and visibility, and says which views, as bits, hold a row it
+/// changed besides `scope` (none on a store of one view).
 fn write_scope_metadata(
     conn: &GatedConnection<'_>,
     rows: &[(String, String, bool)],
     scope: Scope,
-) -> Result<()> {
+) -> Result<i64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let in_view = scope.holds("s");
     let _phase = crate::write_phase::enter(&"scip-import: scope metadata", rows.len() as u64);
@@ -662,12 +664,26 @@ fn write_scope_metadata(
     // written as spelled. Exact is the form the COPY wrote; no id on the rule-library corpus
     // holds one, so the graph did not move.
     let result = written.and_then(|()| {
+        let changed_under = if conn.store().several_views(conn)? {
+            crate::graph::view_share::views_of(
+                conn,
+                &format!(
+                    "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.{key} = id AND {in_view} \
+                     AND s.views <> {} AND (s.parent IS NULL OR s.parent <> parent \
+                     OR s.visibility IS NULL OR s.visibility <> visibility) RETURN DISTINCT s.views",
+                    crate::graph::store_util::fwd_slash_path(&path),
+                    scope.bit()
+                ),
+            )?
+        } else {
+            0
+        };
         conn.query(&format!(
             "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.{key} = id AND {in_view} \
              SET s.parent = parent, s.visibility = visibility",
             crate::graph::store_util::fwd_slash_path(&path)
         ))
-        .map(|_| ())
+        .map(|_| changed_under)
         .map_err(Into::into)
     });
     let _ = std::fs::remove_file(&path);
@@ -1391,6 +1407,18 @@ fn import_scip_index_unrecorded(
             );
         }
 
+        // On a store of several views, another view's import of the same file version
+        // has already written the symbols only SCIP knows, under the keys they would get
+        // here. This view takes those rows as they stand; only the rest is loaded.
+        {
+            let conn = store.connection()?;
+            if store.several_views(&conn)? {
+                let ids: Vec<&str> = remaining.iter().map(|(id, ..)| id.as_str()).collect();
+                let taken = crate::graph::view_share::take_rows(&conn, "Symbol", &ids, scope)?;
+                remaining.retain(|(id, ..)| !taken.contains(id));
+            }
+        }
+
         // Re-check growth on every attempt (#132 gap 1): each retry is a
         // whole new COPY, and a retry loop is exactly the shape that can
         // outgrow a once-per-call preflight.
@@ -1595,6 +1623,12 @@ fn import_scip_index_unrecorded(
     // Fresh connection: the Symbol-COPY block above may have just failed a
     // COPY on whatever connection it was using.
     let conn = store.connection()?;
+    // The views, as bits, that hold a row this import changes: on a store of several
+    // views a symbol's row is every view's that holds that version of the file.
+    // Each is told as soon as its rows are about to change (`rows_changed_under`), not
+    // at the end: an import that stops later has still changed them.
+    let mut told: i64 = 0;
+    let several_views = store.several_views(&conn)?;
     let mut gate = store.growth_gate(1);
     for chunk in enrichments.chunks(CHUNK) {
         gate.tick()?;
@@ -1610,6 +1644,20 @@ fn import_scip_index_unrecorded(
                 )
             })
             .collect();
+        if several_views {
+            let changing = crate::graph::view_share::views_of(
+                &conn,
+                &format!(
+                    "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} \
+                     AND s.views <> {views} AND (s.docstring IS NULL OR s.docstring <> e.doc \
+                     OR s.scip_id IS NULL OR s.scip_id <> e.scip) RETURN DISTINCT s.views",
+                    rows.join(", "),
+                    scope.key_col_for("Symbol")
+                ),
+            )?;
+            store.rows_changed_under(&conn, &_lock, changing & !told, scope)?;
+            told |= changing;
+        }
         let _ = conn.query(&format!(
             "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
             rows.join(", "),
@@ -1661,8 +1709,9 @@ fn import_scip_index_unrecorded(
     clock.lap("scope metadata");
     let mut gate = store.growth_gate(1);
     gate.tick()?;
-    write_scope_metadata(&conn, &parent_updates, scope)
+    let changed = write_scope_metadata(&conn, &parent_updates, scope)
         .context("SCIP import: writing enclosing symbols")?;
+    store.rows_changed_under(&conn, &_lock, changed & !told, scope)?;
     clock.lap("parent writes");
 
     // Only explicit metadata narrows the legacy containment lookup. A
@@ -1841,6 +1890,21 @@ fn import_scip_index_unrecorded(
                 .collect();
             let in_view_edge = scope.holds_all(&["a", "r"]);
             let key = scope.key_col_for("Symbol");
+            if store.several_views(&conn)? {
+                // Another view may hold the edge: this one lets go of it.
+                let in_view_a = scope.holds("a");
+                crate::graph::view_share::drop_edges(
+                    &conn,
+                    &format!(
+                        "UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) \
+                         WHERE a.{key} = p.a AND b.{key} = p.b AND {in_view_a}",
+                        rows.join(", ")
+                    ),
+                    scope,
+                )
+                .context("SCIP import: correcting implementation edges")?;
+                continue;
+            }
             conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.{key} = p.a AND b.{key} = p.b AND {in_view_edge} DELETE r", rows.join(", ")))
                 .context("SCIP import: correcting implementation edges")?;
         }

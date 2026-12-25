@@ -599,11 +599,24 @@ pub(crate) fn cmd_bridges_promote(root: &Path) -> Result<()> {
 
     let count = bridge_rows.len();
     let views = backend.scope().bit();
+    // The view lets go of the bridge instead of deleting it: on a graph several
+    // worktrees share, another of them may hold the same edge. Its bit comes off, and
+    // the edge goes when no view is left on it, which on a graph of one view is at once.
+    let others = !views;
     for row in &bridge_rows {
-        let _ = backend.raw_query(&format!(
-            "MATCH (a:Symbol)-[r:BRIDGE_TO]->(b:Symbol) WHERE {} AND {} AND {in_view} DELETE r CREATE (a)-[:CALLS {{views: {views}}}]->(b)",
+        let ends = format!(
+            "{} AND {}",
             backend.scope().id_is_for("Symbol", "a", &row[0]),
             backend.scope().id_is_for("Symbol", "b", &row[1]),
+        );
+        let _ = backend.raw_query(&format!(
+            "MATCH (a:Symbol)-[r:BRIDGE_TO]->(b:Symbol) WHERE {ends} AND {in_view} CREATE (a)-[:CALLS {{views: {views}}}]->(b)"
+        ));
+        let _ = backend.raw_query(&format!(
+            "MATCH (a:Symbol)-[r:BRIDGE_TO]->(b:Symbol) WHERE {ends} AND {in_view} SET r.views = r.views & {others}"
+        ));
+        let _ = backend.raw_query(&format!(
+            "MATCH (a:Symbol)-[r:BRIDGE_TO]->(b:Symbol) WHERE {ends} AND r.views = 0 DELETE r"
         ));
     }
     println!("Promoted {} BRIDGE_TO edges to CALLS edges.", count);

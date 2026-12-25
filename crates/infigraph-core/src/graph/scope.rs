@@ -28,8 +28,9 @@
 //!    stamps `views` with [`Scope::bit`].
 //!
 //! Two invariants make rules 2 and 3 enough, and every writer keeps them: an edge that has
-//! a view's bit has both ends with that bit, and the rows of one file version always have
-//! the same bits.
+//! a view's bit has both ends with that bit, and the rows of one file version that an
+//! extraction names always have the same bits. (The symbols only a SCIP import knows are
+//! rows of the version too, and a view that has not imported may not hold them yet.)
 //!
 //! # Cypher a caller wrote
 //!

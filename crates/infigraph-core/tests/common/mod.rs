@@ -8,3 +8,4 @@ pub mod registry;
 pub mod stdio;
 pub mod ts_fixture;
 pub mod two_views;
+pub mod view_dump;

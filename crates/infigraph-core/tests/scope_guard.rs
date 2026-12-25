@@ -158,6 +158,17 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "MATCH (a:{} {{{}}}), (b:{} {{{}}}) MERGE (a)-[e:{}]->(b){}",
         "rows of a structured-data schema's own tables, which this part does not scope",
     ),
+    (
+        "infigraph-core/src/graph/view_share.rs",
+        "MATCH (m:Module) WHERE m.vkey IN [{}] RETURN m.file",
+        "asks whether any view has written these file versions already: a view that comes \
+         to hold one takes the rows that are there, whoever wrote them",
+    ),
+    (
+        "infigraph-core/src/graph/view_share.rs",
+        "MATCH (m:Module) WHERE {module_is} RETURN m.file",
+        "the same question for one file whose key no literal can spell",
+    ),
 ];
 
 /// Statements that find a row of a keyed table by its `id` and are right as they stand:
@@ -212,7 +223,7 @@ const BY_ID_COUNT: usize = 8;
 
 /// How many entries [`ALLOWED`] has. A statement added to the list is a statement that
 /// runs across views: changing this number is meant to be seen in review.
-const ALLOWED_COUNT: usize = 16;
+const ALLOWED_COUNT: usize = 18;
 
 /// A floor on the scoped statements the walk finds, well under today's count.
 const SCOPED_STATEMENTS_AT_LEAST: usize = 200;

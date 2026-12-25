@@ -242,10 +242,40 @@ impl ScipCarry {
         let Some(scope) = self.scope else {
             return Ok(());
         };
+        // On a store of several views a file's new version may be one the view reached:
+        // rows another view wrote, and holds. Those stand as they are, with whatever an
+        // import put on them. What is carried goes only on rows that are this view's
+        // alone, which is every row of a version it has just inserted.
+        let several_views = conn.store().several_views(conn)?;
+        let reached: HashSet<String> = if several_views && !self.symbols.is_empty() {
+            let files: HashSet<&str> = self.symbols.iter().map(|s| s.file.as_str()).collect();
+            let list: Vec<String> = files.iter().map(|f| format!("'{}'", escape(f))).collect();
+            conn.query(&format!(
+                "MATCH (m:Module) WHERE m.file IN [{}] AND {} AND m.views <> {} RETURN m.file",
+                list.join(", "),
+                scope.holds("m"),
+                scope.bit()
+            ))
+            .map_err(|e| anyhow::anyhow!("reading which versions other views hold: {e}"))?
+            .filter_map(|row| row.first().map(|v| raw_string(v).to_string()))
+            .collect()
+        } else {
+            HashSet::new()
+        };
+        let own_rows_only = if several_views {
+            format!(" AND s.views = {}", scope.bit())
+        } else {
+            String::new()
+        };
         for chunk in self.attributes.chunks(ROWS_PER_WRITE) {
-            write_attributes(conn, chunk, scope)?;
+            write_attributes(conn, chunk, scope, &own_rows_only)?;
         }
-        for chunk in self.symbols.chunks(ROWS_PER_WRITE) {
+        let symbols: Vec<&Stored> = self
+            .symbols
+            .iter()
+            .filter(|s| !reached.contains(&s.file))
+            .collect();
+        for chunk in symbols.chunks(ROWS_PER_WRITE) {
             let rows: Vec<String> = chunk.iter().map(|s| symbol_literal(s, scope)).collect();
             conn.query(&format!(
                 "UNWIND [{}] AS s CREATE (:Symbol {{{}id: s.id, name: s.name, kind: s.kind, \
@@ -260,6 +290,15 @@ impl ScipCarry {
             .map_err(|e| anyhow::anyhow!("putting the SCIP symbols back: {e}"))?;
         }
         for (table, pairs) in &self.edges {
+            if several_views {
+                // The symbols may be rows another view wrote, with these edges on them:
+                // the view takes the ones that are there and writes the rest.
+                super::store_util::write_absent_edges(
+                    conn, "Symbol", "Symbol", table, pairs, scope,
+                )
+                .map_err(|e| anyhow::anyhow!("putting the {table} edges back: {e}"))?;
+                continue;
+            }
             // No look at what is there first: these start at symbols written a
             // moment ago, and `NewEdges::writes` left out what came with them.
             for chunk in pairs.chunks(EDGES_PER_WRITE) {
@@ -395,8 +434,14 @@ impl<'a> NewEdges<'a> {
     }
 }
 
-fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes], scope: Scope) -> Result<()> {
-    let in_view = scope.holds("s");
+/// `only` narrows the rows written, as ` AND ...` after the view's own filter.
+fn write_attributes(
+    conn: &GatedConnection<'_>,
+    rows: &[Attributes],
+    scope: Scope,
+    only: &str,
+) -> Result<()> {
+    let in_view = format!("{}{only}", scope.holds("s"));
     // A row names its symbol by key (`e.id` holds the key on a graph that has them).
     let key = scope.key_col_for("Symbol");
     let set = |assignments: &str, rows: Vec<String>| -> Result<()> {
