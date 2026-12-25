@@ -17,8 +17,15 @@
 //! The others (scip-python, scip-dart, scip-php) have no such switch that we
 //! know of.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use infigraph_core::child::GroupChild;
+
+/// How long rust-analyzer may take to print its help.
+const HELP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Tells `command`, a run of the indexer `cmd` (a name on PATH or a path to the
 /// binary), to use at most `threads` threads. `0` is no limit, as
@@ -49,7 +56,8 @@ fn limit_with(
     match Path::new(cmd).file_stem().and_then(|name| name.to_str()) {
         Some("rust-analyzer") => {
             cap("CARGO_BUILD_JOBS");
-            if scip_takes_num_threads(cmd) {
+            let dir = command.get_current_dir().map(Path::to_path_buf);
+            if scip_takes_num_threads(cmd, dir.as_deref(), HELP_TIMEOUT) {
                 command.args(["--num-threads", &n]);
             }
         }
@@ -78,22 +86,43 @@ fn limit_with(
 /// in March 2026. One without it stops at the flag, and needs none: it primes
 /// its caches on one thread.
 ///
-/// Its help is one text for all of its commands, and others have the flag too.
-fn scip_takes_num_threads(cmd: &str) -> bool {
-    let Ok(output) = Command::new(cmd)
+/// It is asked in `dir`, the folder it will run in, because rustup picks the
+/// toolchain by folder. Its help is one text for all of its commands, and
+/// others have the flag too.
+fn scip_takes_num_threads(cmd: &str, dir: Option<&Path>, at_most: Duration) -> bool {
+    help(cmd, dir, at_most).is_some_and(|help| {
+        help.lines()
+            .skip_while(|line| line.trim_end() != "rust-analyzer scip")
+            .skip(1)
+            .take_while(|line| !line.starts_with("rust-analyzer "))
+            .any(|line| line.trim_start().starts_with("--num-threads"))
+    })
+}
+
+/// What `cmd scip --help` prints in `dir`, unless it takes longer than
+/// `at_most`.
+fn help(cmd: &str, dir: Option<&Path>, at_most: Duration) -> Option<String> {
+    let mut command = Command::new(cmd);
+    command
         .args(["scip", "--help"])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .skip_while(|line| line.trim_end() != "rust-analyzer scip")
-        .skip(1)
-        .take_while(|line| !line.starts_with("rust-analyzer "))
-        .any(|line| line.trim_start().starts_with("--num-threads"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    // Dropping it kills whatever of it is still running, which also ends the
+    // reader below.
+    let mut child = GroupChild::spawn(command).ok()?;
+    let mut stdout = child.child_mut().stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        let _ = tx.send(text);
+    });
+    let text = rx.recv_timeout(at_most).ok()?;
+    Some(String::from_utf8_lossy(&text).into_owned())
 }
 
 #[cfg(test)]
@@ -212,26 +241,63 @@ mod tests {
         rust-analyzer scip\n\n  OPTIONS:\n    --output <path>\n\n\n\
         rust-analyzer later\n\n  OPTIONS:\n    --num-threads <num_threads>\n";
 
+    /// A `rust-analyzer` in `dir` that runs `script`.
+    #[cfg(unix)]
+    fn fake_rust_analyzer(dir: &Path, script: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("rust-analyzer");
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin.to_string_lossy().into_owned()
+    }
+
     /// An older rust-analyzer stops at a flag it does not know, so it gets
     /// `--num-threads` only when the `scip` part of its help lists it. Another
     /// command's flag of that name says nothing.
     #[cfg(unix)]
     #[test]
     fn rust_analyzer_gets_num_threads_only_when_it_has_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("indexer-threads-{}", std::process::id()));
-        for (sub, help, want) in [
-            ("new", HELP_WITH, &["--num-threads", "3"][..]),
-            ("old", HELP_WITHOUT, &[][..]),
+        for (help, want) in [
+            (HELP_WITH, &["--num-threads", "3"][..]),
+            (HELP_WITHOUT, &[][..]),
         ] {
-            let dir = dir.join(sub);
-            std::fs::create_dir_all(&dir).unwrap();
-            let bin = dir.join("rust-analyzer");
-            std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s' '{help}'\n")).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(args(&limited(bin.to_str().unwrap(), 3)), want, "{sub}");
+            let dir = tempfile::tempdir().unwrap();
+            let bin = fake_rust_analyzer(dir.path(), &format!("printf '%s' '{help}'"));
+            assert_eq!(args(&limited(&bin, 3)), want);
         }
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rustup picks the toolchain, and so the rust-analyzer, by folder: the
+    /// one asked has to be the one that will run.
+    #[cfg(unix)]
+    #[test]
+    fn rust_analyzer_is_asked_in_the_folder_it_will_run_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let script =
+            format!("if [ -e pinned-old ]; then printf '%s' '{HELP_WITHOUT}'; else printf '%s' '{HELP_WITH}'; fi");
+        let bin = fake_rust_analyzer(dir.path(), &script);
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("pinned-old"), "").unwrap();
+        let mut command = Command::new(&bin);
+        command.current_dir(project.path());
+        limit_with(&mut command, &bin, 3, |_| None);
+        assert!(args(&command).is_empty(), "{:?}", args(&command));
+    }
+
+    /// The question comes before the indexer's own time limit starts, so it
+    /// has one of its own. No answer means no flag.
+    #[cfg(unix)]
+    #[test]
+    fn a_rust_analyzer_that_never_answers_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake_rust_analyzer(dir.path(), &format!("printf '%s' '{HELP_WITH}'; sleep 8"));
+        let started = std::time::Instant::now();
+        assert!(!scip_takes_num_threads(
+            &bin,
+            None,
+            Duration::from_millis(300)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

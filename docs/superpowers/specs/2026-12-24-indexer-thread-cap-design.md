@@ -24,7 +24,7 @@ scip-python, scip-dart and scip-php get nothing. scip-python's indexing code sta
 
 ## Decisions
 
-- **`--num-threads` only after asking.** rust-analyzer got it for `scip` in March 2026, and one without it stops at an unknown flag. Its help is one text for every command and others have the flag, so only the `scip` part counts. One without the flag primes on a single thread anyway. The question costs one extra start of the binary per run.
+- **`--num-threads` only after asking.** rust-analyzer got it for `scip` in March 2026, and one without it stops at an unknown flag. Its help is one text for every command and others have the flag, so only the `scip` part counts. One without the flag primes on a single thread anyway. It is asked in the project's folder, because rustup picks the toolchain by folder, and for at most 10 s; no answer means no flag. The question costs one extra start of the binary per run.
 - **A lower limit already in the environment stands** (not for `JAVA_TOOL_OPTIONS`, where ours is appended).
 - **The 10 minute limit is unchanged.** Only parts of rust-analyzer and scip-tsrs are parallel, so the cap costs little on a repeat run. What it slows is a first run, which builds every build script and proc macro into a cold `.infigraph/ra-target`.
 
