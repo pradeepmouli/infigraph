@@ -64,6 +64,13 @@ impl GraphStore {
         // DETACH DELETE below and are not re-extracted, so read them first.
         let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()], scope)?;
         let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction), scope)?;
+        if self.several_views(conn) {
+            // Another view may hold these rows: the view lets go of them (`view_share`).
+            super::view_share::leave_files(conn, &[extraction.file.as_str()], scope)?;
+            self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
+            scip.restore(conn)?;
+            return incoming.restore(conn);
+        }
         // Remove the file's old rows, each found by the file's path and never by a key
         // (see `remove_file_conn`): `Module` last, `File` by its id.
         let file_lit = escape(&extraction.file);
@@ -94,9 +101,51 @@ impl GraphStore {
         _witness: &WriteLock,
         scope: Scope,
     ) -> Result<()> {
-        let views = scope.bit();
         // The rows written below are keyed by this version of the file.
         conn.key_map_file(scope, &extraction.file, &extraction.content_hash)?;
+        // On a store of several views the version may be there already, written by
+        // another view: this one takes it as it stands and inserts no row of it.
+        let reached =
+            self.several_views(conn) && super::view_share::reach_version(conn, extraction, scope)?;
+        if !reached {
+            self.insert_version_rows(conn, extraction, scope)?;
+        }
+        self.write_version_edges(conn, extraction, scope)?;
+        if !reached {
+            self.insert_version_statements(conn, extraction, scope)?;
+        }
+        Ok(())
+    }
+
+    /// The rows of one file version, with no edge to any other row: taken as they stand
+    /// where another view wrote the version, inserted where none did. For a batch on a
+    /// store of several views, which places every file's rows before it writes any
+    /// file's edges ([`Self::write_version_edges`]), so that an edge to a file later in
+    /// the batch finds its target.
+    pub(super) fn place_version_rows(
+        &self,
+        conn: &GatedConnection<'_>,
+        extraction: &FileExtraction,
+        _witness: &WriteLock,
+        scope: Scope,
+    ) -> Result<()> {
+        conn.key_map_file(scope, &extraction.file, &extraction.content_hash)?;
+        if !super::view_share::reach_version(conn, extraction, scope)? {
+            self.insert_version_rows(conn, extraction, scope)?;
+            self.insert_version_statements(conn, extraction, scope)?;
+        }
+        Ok(())
+    }
+
+    /// The `Module`, `File` and `Symbol` rows of one file version, with the edges that tie
+    /// them together.
+    fn insert_version_rows(
+        &self,
+        conn: &GatedConnection<'_>,
+        extraction: &FileExtraction,
+        scope: Scope,
+    ) -> Result<()> {
+        let views = scope.bit();
         // Insert module node
         let module_id = &extraction.file;
         let module_name = extraction
@@ -187,7 +236,16 @@ impl GraphStore {
             );
             let _ = conn.query(&defines_batch);
         }
+        Ok(())
+    }
 
+    /// The edges from one file version's rows to whatever they name, in `scope`.
+    pub(super) fn write_version_edges(
+        &self,
+        conn: &GatedConnection<'_>,
+        extraction: &FileExtraction,
+        scope: Scope,
+    ) -> Result<()> {
         // Batch insert relationships grouped by type
         let mut calls_pairs: Vec<(&str, &str)> = Vec::new();
         let mut inherits_pairs: Vec<(&str, &str)> = Vec::new();
@@ -251,7 +309,17 @@ impl GraphStore {
                 conn, "Symbol", "Symbol", edge_name, pairs, scope,
             )?;
         }
+        Ok(())
+    }
 
+    /// The `Statement` rows of one file version, each tied to its symbol.
+    fn insert_version_statements(
+        &self,
+        conn: &GatedConnection<'_>,
+        extraction: &FileExtraction,
+        scope: Scope,
+    ) -> Result<()> {
+        let views = scope.bit();
         // Insert Statement nodes + HAS_STATEMENT edges
         if !extraction.statements.is_empty() {
             let stmt_rows: Vec<String> = extraction.statements.iter().map(|s| {

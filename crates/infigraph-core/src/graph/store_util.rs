@@ -633,6 +633,12 @@ pub(crate) fn unwind_edges_from_pairs(
     // by accident, either -- this took only a `&Connection`, so it had no
     // way to reach the store the check needs.
     let mut gate = store.growth_gate(1);
+    if store.several_views(conn) {
+        // `MERGE` matches an edge by its whole `views`, so it would write a second copy
+        // beside the one another view holds. Take what is there, then write the rest.
+        gate.tick()?;
+        return write_absent_edges(conn, src_label, dst_label, rel_type, pairs, scope);
+    }
     let mut failed = 0usize;
     let mut sent = 0usize;
     // Edges in the chunks that failed, and the first reason, for the run's
@@ -1195,7 +1201,11 @@ impl IncomingEdges {
         let Some(scope) = self.scope else {
             return Ok(());
         };
+        // On a store of several views the edge goes back for this view alone: the others
+        // still hold theirs, at the version of the target they hold.
+        let own_only = conn.store().several_views(conn);
         for (table, views, pairs) in self.saved {
+            let views = if own_only { scope.bit() } else { views };
             write_absent_edges_stamped(conn, "Symbol", "Symbol", table, &pairs, scope, views)?;
         }
         Ok(())
@@ -1392,6 +1402,11 @@ pub(crate) fn absent_edges(
 ) -> Result<Vec<(String, String)>> {
     if pairs.is_empty() {
         return Ok(pairs);
+    }
+    if scope.keyed() && conn.store().several_views(conn) {
+        // An edge another view wrote between the same two rows is this view's edge too:
+        // it takes it, and the check below then reads it as present.
+        super::view_share::adopt_edges(conn, table, src_label, dst_label, &pairs, scope)?;
     }
     let mut present: HashSet<(String, String)> = HashSet::new();
     let holds_control_whitespace = pairs

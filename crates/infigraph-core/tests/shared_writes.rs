@@ -1,0 +1,357 @@
+//! Two worktrees writing one store.
+//!
+//! The same project is checked out twice, and the second checkout differs in a few files.
+//! Each is indexed into the one store as its own view. The test of every write is the
+//! same: each view must hold exactly what a store of its own holds after the same steps,
+//! and nothing the other view did may show in it.
+//!
+//! "The same steps" matters. An index of what changed does not always leave what an index
+//! from nothing would (an edit drops the import edges at the edited module, for one, and
+//! nothing writes them back), so a view is compared with a store of its own that was
+//! taken through the same indexes in the same order, not with a fresh one.
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use common::view_dump::{dump, held_by_no_view, rows};
+use infigraph_core::graph::{names, GraphStore, Scope};
+use infigraph_core::CodeIndex;
+
+type Dump = BTreeMap<String, Vec<String>>;
+
+fn view(n: u8) -> Scope {
+    Scope::of_view(n).unwrap()
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// The project as the first checkout has it.
+fn write_main(root: &Path) {
+    write(
+        root,
+        "app/base.py",
+        "class Base:\n    def run(self, n):\n        return n\n\n    def stop(self):\n        return None\n",
+    );
+    write(
+        root,
+        "app/helpers.py",
+        "def double(n):\n    return n * 2\n\n\ndef triple(n):\n    return double(n) + n\n",
+    );
+    write(
+        root,
+        "app/service.py",
+        "from app.base import Base\nfrom app import helpers\n\n\nclass Service(Base):\n    def run(self, n):\n        return helpers.double(n)\n\n\ndef entry():\n    return Service().run(helpers.triple(2))\n",
+    );
+    write(
+        root,
+        "app/util.py",
+        "from app import helpers\n\n\ndef twice(n):\n    return helpers.double(n)\n",
+    );
+    write(root, "app/__init__.py", "");
+}
+
+/// The second checkout: `helpers.py` edited (one function changed, one added, one gone),
+/// `util.py` removed, `extra.py` added. `base.py`, `service.py` and `__init__.py` are the
+/// same files, so the views share those versions.
+fn write_branch(root: &Path) {
+    write_main(root);
+    write(
+        root,
+        "app/helpers.py",
+        "def double(n):\n    return n + n\n\n\ndef quadruple(n):\n    return double(double(n))\n",
+    );
+    std::fs::remove_file(root.join("app/util.py")).unwrap();
+    write(
+        root,
+        "app/extra.py",
+        "from app import helpers\nfrom app.service import entry\n\n\ndef more():\n    return helpers.quadruple(entry())\n",
+    );
+}
+
+fn index_as(root: &Path, scope: Scope) {
+    std::env::set_var("INFIGRAPH_BACKEND", "kuzu");
+    std::env::set_var("INFIGRAPH_NO_WATCH", "1");
+    let registry = infigraph_languages::bundled_registry().unwrap();
+    let mut index = CodeIndex::open(root, registry).unwrap();
+    index.init_kuzu_in_view(scope).unwrap();
+    index.index().unwrap();
+}
+
+fn graph_of(root: &Path) -> PathBuf {
+    root.join(".infigraph").join(names::STEM)
+}
+
+/// One change to a checkout, followed by an index of it.
+type Step<'a> = &'a dyn Fn(&Path);
+
+/// What a checkout holds when it has a store to itself and is indexed after each step.
+fn alone(steps: &[Step<'_>]) -> Dump {
+    let dir = tempfile::tempdir().unwrap();
+    for step in steps {
+        step(dir.path());
+        index_as(dir.path(), Scope::SOLE);
+    }
+    let store = GraphStore::open_read_only(&graph_of(dir.path())).unwrap();
+    dump(&store, Scope::SOLE)
+}
+
+/// Two checkouts with one `.infigraph` between them: the second one's is a link to the
+/// first one's, which is what a shared store looks like from a worktree.
+struct Shared {
+    _dir: tempfile::TempDir,
+    main: PathBuf,
+    branch: PathBuf,
+}
+
+impl Shared {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let branch = dir.path().join("branch");
+        write_main(&main);
+        write_branch(&branch);
+        std::fs::create_dir_all(main.join(".infigraph")).unwrap();
+        std::os::unix::fs::symlink(main.join(".infigraph"), branch.join(".infigraph")).unwrap();
+        Shared {
+            _dir: dir,
+            main,
+            branch,
+        }
+    }
+
+    fn store(&self) -> GraphStore {
+        GraphStore::open(&graph_of(&self.main)).unwrap()
+    }
+
+    /// Registers both roots: the main checkout is view 0, the branch view 1.
+    fn register(&self) {
+        let store = self.store();
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        assert_eq!(
+            store
+                .register_view(&conn, &lock, &self.main)
+                .unwrap()
+                .view_number(),
+            0
+        );
+        assert_eq!(
+            store
+                .register_view(&conn, &lock, &self.branch)
+                .unwrap()
+                .view_number(),
+            1
+        );
+    }
+
+    fn copy_main_to_branch(&self) {
+        let store = self.store();
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        store.copy_view(&conn, &lock, view(0), view(1)).unwrap();
+    }
+
+    fn assert_sound(&self, when: &str) {
+        let store = self.store();
+        let conn = store.connection().unwrap();
+        for n in [0, 1] {
+            assert_eq!(
+                store.check_view_invariants(&conn, view(n)).unwrap(),
+                Vec::<String>::new(),
+                "view {n}, {when}"
+            );
+        }
+        drop(conn);
+        assert_eq!(held_by_no_view(&store), Vec::<String>::new(), "{when}");
+    }
+}
+
+/// The lines of `got` that `want` lacks and the other way round, by table.
+fn differences(want: &Dump, got: &Dump) -> Vec<String> {
+    let mut out = Vec::new();
+    for (table, rows) in want {
+        let other = got.get(table).cloned().unwrap_or_default();
+        for row in rows.iter().filter(|row| !other.contains(row)) {
+            out.push(format!("{table}: missing {row}"));
+        }
+        for row in other.iter().filter(|row| !rows.contains(row)) {
+            out.push(format!("{table}: extra   {row}"));
+        }
+        if rows.len() != other.len() {
+            out.push(format!(
+                "{table}: {} rows, wanted {}",
+                other.len(),
+                rows.len()
+            ));
+        }
+    }
+    out
+}
+
+/// View `n` holds what a store of its own holds after `steps`.
+fn assert_as_alone(shared: &Shared, n: u8, steps: &[Step<'_>], when: &str) {
+    let got = dump(&shared.store(), view(n));
+    let diff = differences(&alone(steps), &got);
+    assert!(
+        diff.is_empty(),
+        "{when}: view {n} differs from a store of its own:\n  {}",
+        diff.join("\n  ")
+    );
+    shared.assert_sound(when);
+}
+
+/// The second worktree starts with nothing and indexes its whole checkout: every file it
+/// has in common with the first is already in the store.
+#[test]
+fn a_second_view_indexed_from_nothing_answers_as_a_private_index_does() {
+    let shared = Shared::new();
+    index_as(&shared.main, view(0));
+    shared.register();
+
+    index_as(&shared.branch, view(1));
+
+    let when = "after the branch indexed from nothing";
+    assert_as_alone(&shared, 0, &[&write_main], when);
+    assert_as_alone(&shared, 1, &[&write_branch], when);
+}
+
+/// The second worktree starts as a copy of the first, as `worktree init` leaves it, and
+/// indexes what differs: one file edited, one removed, one added.
+#[test]
+fn a_copied_view_that_indexes_its_differences_answers_as_a_private_index_does() {
+    let shared = Shared::new();
+    index_as(&shared.main, view(0));
+    shared.register();
+    shared.copy_main_to_branch();
+
+    index_as(&shared.branch, view(1));
+
+    let when = "after the branch indexed its differences";
+    assert_as_alone(&shared, 0, &[&write_main], when);
+    assert_as_alone(&shared, 1, &[&write_main, &write_branch], when);
+}
+
+#[test]
+fn a_second_view_reaching_a_version_inserts_no_rows_for_it() {
+    let shared = Shared::new();
+    index_as(&shared.main, view(0));
+    shared.register();
+    let store = shared.store();
+    let before = rows(
+        &store,
+        "MATCH (s:Symbol) WHERE s.file = 'app/base.py' RETURN s.vkey ORDER BY s.vkey",
+    );
+    assert!(!before.is_empty());
+    drop(store);
+
+    index_as(&shared.branch, view(1));
+
+    let store = shared.store();
+    assert_eq!(
+        rows(
+            &store,
+            "MATCH (s:Symbol) WHERE s.file = 'app/base.py' RETURN s.vkey ORDER BY s.vkey"
+        ),
+        before,
+        "the same file in both checkouts is one set of rows"
+    );
+    assert_eq!(
+        rows(
+            &store,
+            "MATCH (s:Symbol) WHERE s.file = 'app/base.py' RETURN DISTINCT s.views"
+        ),
+        [["3"]]
+    );
+    // The edited file is two versions, one per view.
+    assert_eq!(
+        rows(
+            &store,
+            "MATCH (m:Module) WHERE m.file = 'app/helpers.py' RETURN m.views ORDER BY m.views"
+        ),
+        [["1"], ["2"]]
+    );
+}
+
+const BASE_EDITED: &str =
+    "class Base:\n    def run(self, n):\n        return n + 1\n\n    def pause(self):\n        return 0\n";
+
+/// An edit in one worktree after both are indexed, then an edit back: the other worktree
+/// answers the same throughout, and the two meet again on one version.
+#[test]
+fn an_edit_in_one_view_changes_no_answer_in_another() {
+    let shared = Shared::new();
+    index_as(&shared.main, view(0));
+    shared.register();
+    shared.copy_main_to_branch();
+    index_as(&shared.branch, view(1));
+    let original = std::fs::read_to_string(shared.branch.join("app/base.py")).unwrap();
+    let edit = |root: &Path| write(root, "app/base.py", BASE_EDITED);
+    let edit_back = |root: &Path| write(root, "app/base.py", &original);
+
+    // The branch edits a file both views hold.
+    edit(&shared.branch);
+    index_as(&shared.branch, view(1));
+    let when = "after the branch edited a file both held";
+    assert_as_alone(&shared, 0, &[&write_main], when);
+    assert_as_alone(&shared, 1, &[&write_main, &write_branch, &edit], when);
+    assert_eq!(
+        rows(
+            &shared.store(),
+            "MATCH (m:Module) WHERE m.file = 'app/base.py' RETURN m.views ORDER BY m.views"
+        ),
+        [["1"], ["2"]],
+        "two versions, one each"
+    );
+
+    // And puts it back: it reaches the version the main checkout still holds.
+    edit_back(&shared.branch);
+    index_as(&shared.branch, view(1));
+    let when = "after the branch put the file back";
+    assert_as_alone(&shared, 0, &[&write_main], when);
+    assert_as_alone(
+        &shared,
+        1,
+        &[&write_main, &write_branch, &edit, &edit_back],
+        when,
+    );
+    assert_eq!(
+        rows(
+            &shared.store(),
+            "MATCH (m:Module) WHERE m.file = 'app/base.py' RETURN m.views"
+        ),
+        [["3"]],
+        "one version again, held by both"
+    );
+}
+
+#[test]
+fn removing_a_file_another_view_holds_keeps_its_rows() {
+    let shared = Shared::new();
+    index_as(&shared.main, view(0));
+    shared.register();
+    shared.copy_main_to_branch();
+    let main_before = dump(&shared.store(), view(0));
+
+    // The branch has no `util.py`; indexing it removes the file from view 1 alone.
+    index_as(&shared.branch, view(1));
+
+    assert_eq!(
+        differences(&main_before, &dump(&shared.store(), view(0))),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        rows(
+            &shared.store(),
+            "MATCH (m:Module) WHERE m.file = 'app/util.py' RETURN m.views"
+        ),
+        [["1"]]
+    );
+    shared.assert_sound("after the branch dropped a file");
+}

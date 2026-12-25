@@ -185,6 +185,13 @@ impl GraphStore {
         } else {
             // Incremental path: some folders may already exist. Use UNWIND with MERGE semantics.
             const CHUNK: usize = 500;
+            // A folder is one row for every view that has a file under it: on a store of
+            // several views, a view that meets it puts its bit on it.
+            let also_held = if self.several_views(conn) {
+                format!(", d.views = d.views | {views}")
+            } else {
+                String::new()
+            };
             for chunk in all_folders.iter().collect::<Vec<_>>().chunks(CHUNK) {
                 let items: Vec<String> = chunk
                     .iter()
@@ -199,7 +206,7 @@ impl GraphStore {
                     })
                     .collect();
                 let _ = conn.query(&format!(
-                    "UNWIND [{}] AS f MERGE (d:Folder {{id: f.id}}) ON CREATE SET d.name = f.name, d.path = f.path, d.views = {views} ON MATCH SET d.name = f.name, d.path = f.path",
+                    "UNWIND [{}] AS f MERGE (d:Folder {{id: f.id}}) ON CREATE SET d.name = f.name, d.path = f.path, d.views = {views} ON MATCH SET d.name = f.name, d.path = f.path{also_held}",
                     items.join(", ")
                 ));
             }

@@ -213,6 +213,7 @@ impl GraphStore {
             .map_err(|e| anyhow!("failed to register view {number}: {e}"))?;
             number
         };
+        self.views_changed();
         registry
             .scope(number)
             .ok_or_else(|| anyhow!("view {number} is out of range"))
@@ -259,6 +260,7 @@ impl GraphStore {
         }
         conn.query(&format!("MATCH (v:View {{number: {number}}}) DELETE v"))
             .map_err(|e| anyhow!("failed to forget view {number}: {e}"))?;
+        self.views_changed();
         Ok(())
     }
 }

@@ -394,7 +394,14 @@ impl GraphBackend for KuzuBackend {
             return Ok(());
         }
 
-        let use_csv = existing_hashes_empty || extractions.len() > 100;
+        // On a store of several views a file's version may be another view's too, and a
+        // bulk load can neither take a row that is there nor leave one in place: every
+        // file goes the per-file way, which does both (`view_share`).
+        let several_views = {
+            let conn = self.store.connection()?;
+            self.store.several_views(&conn)
+        };
+        let use_csv = !several_views && (existing_hashes_empty || extractions.len() > 100);
         let batch = extractions.len() as u64;
 
         // Both branches run their delete(+insert) inside
@@ -458,6 +465,35 @@ impl GraphBackend for KuzuBackend {
             self.store
                 .transaction(|conn| {
                     self.delete_files_data(conn, extractions)?;
+                    if several_views {
+                        // Rows first, then edges: a file's edge to a file later in the
+                        // batch must find its target, as it does in a bulk load.
+                        for extraction in extractions {
+                            gate.tick()?;
+                            self.store.place_version_rows(
+                                conn,
+                                extraction,
+                                &write_lock,
+                                self.scope,
+                            )?;
+                        }
+                        for extraction in extractions {
+                            gate.tick()?;
+                            self.store
+                                .write_version_edges(conn, extraction, self.scope)?;
+                        }
+                        if existing_hashes_empty || extractions.len() > 100 {
+                            // A view of its own would have loaded this batch in bulk,
+                            // and the bulk load ties each import to the file it names.
+                            crate::graph::view_share::write_batch_imports(
+                                conn,
+                                extractions,
+                                self.scope,
+                            )?;
+                        }
+                        scip.restore(conn)?;
+                        return incoming.restore(conn);
+                    }
                     for extraction in extractions {
                         gate.tick()?;
                         self.store.upsert_file_conn_no_delete(
@@ -960,6 +996,10 @@ impl KuzuBackend {
             .iter()
             .map(|e| format!("'{}'", crate::escape_str(&e.file)))
             .collect();
+        if self.store.several_views(conn) {
+            let files: Vec<&str> = extractions.iter().map(|e| e.file.as_str()).collect();
+            return crate::graph::view_share::leave_files(conn, &files, self.scope);
+        }
         let files_in = file_list.join(", ");
         // Every row is found by the file's path, never by a key, so that a row the view's
         // map has lost is still replaced (see `GraphStore::remove_file_conn`).
