@@ -46,6 +46,26 @@ cargo clippy --all-targets --release -- -D warnings
 echo '+cargo test --release -p infigraph-core --test write_lock_perf -- --ignored'
 cargo test --release -p infigraph-core --test write_lock_perf -- --ignored
 
+# The tests that read the source tree. Each catches something a new file is likely
+# to get wrong, and they take seconds. A branch or an upstream base without one of
+# them is not failed for it; the echo says what ran.
+guards=''
+for file in crates/infigraph-core/tests/*_guard.rs crates/infigraph-core/tests/lbug_pin.rs; do
+    [ -f "$file" ] || continue
+    name=${file##*/}
+    guards="$guards --test ${name%.rs}"
+    # A guard finds the tree through env!("CARGO_MANIFEST_DIR"), fixed when it is
+    # compiled, and worktrees sharing a target directory share the test program.
+    # Cargo goes by modification time, so without this a guard can read another
+    # worktree's source and pass.
+    touch "$file"
+done
+if [ -n "$guards" ]; then
+    echo "+cargo test --release -p infigraph-core$guards"
+    # shellcheck disable=SC2086 # one word per flag
+    cargo test --release -p infigraph-core $guards
+fi
+
 # groups_watch_perf spawns the `infigraph` CLI binary next to the test
 # executable, and infigraph-mcp has no dependency on infigraph-cli, so
 # `cargo test --release -p infigraph-mcp` never rebuilds it. A binary left over from
