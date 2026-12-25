@@ -1264,9 +1264,18 @@ pub fn derive_tested_by_edges(conn: &GatedConnection, scope: Scope) -> Result<us
     let in_view = scope.holds("r");
     let in_view_call = scope.holds_all(&["t", "c"]);
     let views = scope.bit();
-    let _ = conn.query(&format!(
-        "MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol) WHERE {in_view} DELETE r"
-    ));
+    if conn.store().several_views(conn) {
+        let _ = super::view_share::drop_edges(
+            conn,
+            "MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol)",
+            "true",
+            scope,
+        );
+    } else {
+        let _ = conn.query(&format!(
+            "MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol) WHERE {in_view} DELETE r"
+        ));
+    }
     conn.query(&format!(
         "MATCH (t:Symbol)-[c:CALLS]->(s:Symbol) \
          WHERE t.kind = 'Test' AND s.kind <> 'Test' AND {in_view_call} \

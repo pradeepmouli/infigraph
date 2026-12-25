@@ -1403,11 +1403,6 @@ pub(crate) fn absent_edges(
     if pairs.is_empty() {
         return Ok(pairs);
     }
-    if scope.keyed() && conn.store().several_views(conn) {
-        // An edge another view wrote between the same two rows is this view's edge too:
-        // it takes it, and the check below then reads it as present.
-        super::view_share::adopt_edges(conn, table, src_label, dst_label, &pairs, scope)?;
-    }
     let mut present: HashSet<(String, String)> = HashSet::new();
     let holds_control_whitespace = pairs
         .iter()
@@ -1453,7 +1448,7 @@ pub(crate) fn absent_edges(
     // cannot spell a raw id in its literal, which is why a batch holding one never uses it.
     // The pairs handed back keep the spelling they came in with.
     let mut queued: HashSet<(String, String)> = HashSet::new();
-    Ok(pairs
+    let absent: Vec<(String, String)> = pairs
         .into_iter()
         .filter(|pair| {
             if present.contains(pair) {
@@ -1461,6 +1456,19 @@ pub(crate) fn absent_edges(
             }
             let stored = (literal_round_trip(&pair.0), literal_round_trip(&pair.1));
             !present.contains(&stored) && queued.insert(stored)
+        })
+        .collect();
+    if absent.is_empty() || !scope.keyed() || !conn.store().several_views(conn) {
+        return Ok(absent);
+    }
+    // On a store of several views, an edge another view wrote between the same two rows
+    // is this view's edge too: the view takes it, and only the rest is still to write.
+    let taken = super::view_share::adopt_edges(conn, table, src_label, dst_label, &absent, scope)?;
+    Ok(absent
+        .into_iter()
+        .filter(|pair| {
+            !taken.contains(pair)
+                && !taken.contains(&(literal_round_trip(&pair.0), literal_round_trip(&pair.1)))
         })
         .collect())
 }

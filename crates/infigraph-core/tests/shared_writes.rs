@@ -76,12 +76,21 @@ fn write_branch(root: &Path) {
 }
 
 fn index_as(root: &Path, scope: Scope) {
+    index_then(root, scope, false);
+}
+
+/// Index the checkout as `scope`, then, if asked, run the passes that write over the
+/// whole graph (clusters, concerns, taint flows, test edges and the rest).
+fn index_then(root: &Path, scope: Scope, passes: bool) {
     std::env::set_var("INFIGRAPH_BACKEND", "kuzu");
     std::env::set_var("INFIGRAPH_NO_WATCH", "1");
     let registry = infigraph_languages::bundled_registry().unwrap();
     let mut index = CodeIndex::open(root, registry).unwrap();
     index.init_kuzu_in_view(scope).unwrap();
     index.index().unwrap();
+    if passes {
+        common::two_views::enrich(&index, root);
+    }
 }
 
 fn graph_of(root: &Path) -> PathBuf {
@@ -93,13 +102,42 @@ type Step<'a> = &'a dyn Fn(&Path);
 
 /// What a checkout holds when it has a store to itself and is indexed after each step.
 fn alone(steps: &[Step<'_>]) -> Dump {
+    alone_then(steps, false)
+}
+
+/// [`alone`], with the passes over the whole graph run after each index if asked.
+fn alone_then(steps: &[Step<'_>], passes: bool) -> Dump {
     let dir = tempfile::tempdir().unwrap();
     for step in steps {
         step(dir.path());
-        index_as(dir.path(), Scope::SOLE);
+        index_then(dir.path(), Scope::SOLE, passes);
     }
     let store = GraphStore::open_read_only(&graph_of(dir.path())).unwrap();
-    dump(&store, Scope::SOLE)
+    numbered_clusters_aside(dump(&store, Scope::SOLE))
+}
+
+/// Which cluster gets which number is not the same from one run to the next, so the
+/// number is taken out of every row that names a cluster: what is compared is how many
+/// clusters there are and what is in each.
+fn numbered_clusters_aside(mut dump: Dump) -> Dump {
+    for (table, rows) in dump.iter_mut() {
+        if !table.contains("Cluster") {
+            continue;
+        }
+        for row in rows.iter_mut() {
+            for name in ["cluster_", "Cluster "] {
+                while let Some(at) = row.find(name) {
+                    let digits = row[at + name.len()..]
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .count();
+                    row.replace_range(at..at + name.len() + digits, "a cluster");
+                }
+            }
+        }
+        rows.sort();
+    }
+    dump
 }
 
 /// Two checkouts with one `.infigraph` between them: the second one's is a link to the
@@ -112,11 +150,20 @@ struct Shared {
 
 impl Shared {
     fn new() -> Self {
+        Self::with_branch(write_branch)
+    }
+
+    /// The second checkout starts out the same as the first, file for file.
+    fn twins() -> Self {
+        Self::with_branch(write_main)
+    }
+
+    fn with_branch(write_the_branch: fn(&Path)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
         let branch = dir.path().join("branch");
         write_main(&main);
-        write_branch(&branch);
+        write_the_branch(&branch);
         std::fs::create_dir_all(main.join(".infigraph")).unwrap();
         std::os::unix::fs::symlink(main.join(".infigraph"), branch.join(".infigraph")).unwrap();
         Shared {
@@ -197,8 +244,12 @@ fn differences(want: &Dump, got: &Dump) -> Vec<String> {
 
 /// View `n` holds what a store of its own holds after `steps`.
 fn assert_as_alone(shared: &Shared, n: u8, steps: &[Step<'_>], when: &str) {
-    let got = dump(&shared.store(), view(n));
-    let diff = differences(&alone(steps), &got);
+    assert_holds(shared, n, &alone(steps), when);
+}
+
+fn assert_holds(shared: &Shared, n: u8, want: &Dump, when: &str) {
+    let got = numbered_clusters_aside(dump(&shared.store(), view(n)));
+    let diff = differences(want, &got);
     assert!(
         diff.is_empty(),
         "{when}: view {n} differs from a store of its own:\n  {}",
@@ -354,4 +405,37 @@ fn removing_a_file_another_view_holds_keeps_its_rows() {
         [["1"]]
     );
     shared.assert_sound("after the branch dropped a file");
+}
+
+/// The passes that replace a whole table's worth of a view's edges (taint flows, resolved
+/// targets, test edges, similarity, service calls) run in one worktree while it still has
+/// every file in common with the other, so every edge they replace is one both views
+/// hold. Then the worktree diverges and runs them again.
+#[test]
+fn the_passes_over_the_whole_graph_leave_another_views_edges_alone() {
+    let shared = Shared::twins();
+    index_then(&shared.main, view(0), true);
+    shared.register();
+    shared.copy_main_to_branch();
+    let main_alone = alone_then(&[&write_main], true);
+    assert_holds(&shared, 0, &main_alone, "before the branch ran anything");
+    assert_holds(&shared, 1, &main_alone, "before the branch ran anything");
+
+    // Nothing differs yet: the index writes nothing, and the passes replace edges that
+    // are the main checkout's too.
+    index_then(&shared.branch, view(1), true);
+    let when = "after the branch ran its passes on the same files";
+    assert_holds(&shared, 0, &main_alone, when);
+    assert_holds(&shared, 1, &alone_then(&[&write_main, &|_| ()], true), when);
+
+    write_branch(&shared.branch);
+    index_then(&shared.branch, view(1), true);
+    let when = "after the branch diverged and ran its passes again";
+    assert_holds(&shared, 0, &main_alone, when);
+    assert_holds(
+        &shared,
+        1,
+        &alone_then(&[&write_main, &|_| (), &write_branch], true),
+        when,
+    );
 }

@@ -961,8 +961,20 @@ pub fn re_resolve_for_files(
     }
 
     let in_view = scope.holds_all(&["a", "r"]);
+    let several_views = store.several_views(&conn);
     for file in files {
         for table in ["CALLS", "INHERITS", "IMPLEMENTS"] {
+            if several_views {
+                // Another view may hold the edge: this one lets go of it.
+                crate::graph::view_share::drop_edges(
+                    &conn,
+                    &format!("MATCH (a:Symbol)-[r:{table}]->(b:Symbol)"),
+                    &format!("a.file = '{}' AND {}", escape(file), scope.holds("a")),
+                    scope,
+                )
+                .map_err(|e| anyhow::anyhow!("clearing {table} before resolution: {e}"))?;
+                continue;
+            }
             conn.query(&format!(
                 "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) WHERE a.file = '{}' AND {in_view} DELETE r",
                 escape(file)

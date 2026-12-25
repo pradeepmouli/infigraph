@@ -322,6 +322,16 @@ impl GraphBackend for KuzuBackend {
         let conn = self.store.connection()?;
         let in_view = self.scope.holds_all(&["a", "b"]);
         let views = self.scope.bit();
+        crate::graph::view_share::part_from_shared_edges(
+            &conn,
+            "MATCH (a:Symbol)-[r:SIMILAR_TO]->(b:Symbol)",
+            &format!(
+                "{} AND {}",
+                self.scope.id_is_for("Symbol", "a", id_a),
+                self.scope.id_is_for("Symbol", "b", id_b)
+            ),
+            self.scope,
+        )?;
         conn.query(&format!(
             "MATCH (a:Symbol), (b:Symbol) WHERE {} AND {} AND {in_view} \
              MERGE (a)-[r:SIMILAR_TO {{views: {views}}}]->(b) SET r.score = {}",
@@ -578,6 +588,15 @@ impl GraphBackend for KuzuBackend {
                 let tgt_is = self.scope.id_is_for("Symbol", "t", &edge.target_id);
                 let method_esc = crate::escape_str(&edge.method);
                 let path_esc = crate::escape_str(&edge.path);
+                crate::graph::view_share::part_from_shared_edges(
+                    conn,
+                    "MATCH (s:Symbol)-[r:CALLS_SERVICE]->(t:Symbol)",
+                    &format!(
+                        "{src_is} AND {tgt_is} AND r.method = '{method_esc}' \
+                         AND r.path = '{path_esc}' AND r.target_service = ''"
+                    ),
+                    self.scope,
+                )?;
                 // MERGE, not CREATE: a repeat of the same edge must converge,
                 // or every re-link grows the table by the whole batch (#166).
                 conn.query(&format!(
@@ -596,10 +615,20 @@ impl GraphBackend for KuzuBackend {
         let in_view = self.scope.holds("s");
         let views = self.scope.bit();
         self.store.transaction(|conn| {
-            conn.query(&format!(
-                "MATCH ()-[r:TAINT_FLOW]->() WHERE {in_view_r} DELETE r"
-            ))
+            if self.store.several_views(conn) {
+                crate::graph::view_share::drop_edges(
+                    conn,
+                    "MATCH (:Symbol)-[r:TAINT_FLOW]->(:Symbol)",
+                    "true",
+                    self.scope,
+                )
                 .map_err(|e| anyhow::anyhow!("failed to clear existing taint flows: {e}"))?;
+            } else {
+                conn.query(&format!(
+                    "MATCH ()-[r:TAINT_FLOW]->() WHERE {in_view_r} DELETE r"
+                ))
+                .map_err(|e| anyhow::anyhow!("failed to clear existing taint flows: {e}"))?;
+            }
             for flow in flows {
                 let sym_is = self.scope.id_is_for("Symbol", "s", &flow.symbol_id);
                 let src_esc = crate::escape_str(&flow.source_kind);
@@ -652,10 +681,20 @@ impl GraphBackend for KuzuBackend {
         let in_view = self.scope.holds_all(&["s", "t"]);
         let views = self.scope.bit();
         self.store.transaction(|conn| {
-            conn.query(&format!(
-                "MATCH ()-[r:RESOLVES_TO]->() WHERE {in_view_r} DELETE r"
-            ))
+            if self.store.several_views(conn) {
+                crate::graph::view_share::drop_edges(
+                    conn,
+                    "MATCH (:Symbol)-[r:RESOLVES_TO]->(:Symbol)",
+                    "true",
+                    self.scope,
+                )
                 .map_err(|e| anyhow::anyhow!("failed to clear existing RESOLVES_TO edges: {e}"))?;
+            } else {
+                conn.query(&format!(
+                    "MATCH ()-[r:RESOLVES_TO]->() WHERE {in_view_r} DELETE r"
+                ))
+                .map_err(|e| anyhow::anyhow!("failed to clear existing RESOLVES_TO edges: {e}"))?;
+            }
             for edge in edges {
                 let src_is = self.scope.id_is_for("Symbol", "s", &edge.caller_symbol);
                 let tgt_is = self.scope.id_is_for("Symbol", "t", &edge.target);

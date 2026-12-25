@@ -10,6 +10,8 @@
 //! None of this runs on a store with one view. There every row is that view's, and the
 //! writers delete and insert as they always have.
 
+use std::collections::HashSet;
+
 use anyhow::{anyhow, Result};
 
 use super::gated::GatedConnection;
@@ -232,13 +234,19 @@ pub(crate) fn reach_version(
 /// Pairs per statement in [`adopt_edges`].
 const PAIRS_PER_ADOPTION: usize = 2000;
 
+/// Edge tables no view takes from another: each view computes these edges over its whole
+/// graph and replaces them all at once (`derive_tested_by_edges`), with a plain `CREATE`
+/// per edge. Two views may therefore each hold an edge of their own between the same two
+/// rows, and a third that took "the" edge would take both.
+const KEPT_PER_VIEW: &[&str] = &["TESTED_BY"];
+
 /// `scope` takes as its own every `table` edge of `pairs` that another view wrote between
-/// the same two rows.
+/// the same two rows, and says which pairs it took, as the stored `(source id, target id)`.
 ///
-/// Both ends are rows `scope` holds, named by its keys, so the edge another view wrote is
-/// the edge this view would write: same table, same two versions. After this the edge
-/// reads as present to the view, and [`absent_edges`](super::store_util::absent_edges)
-/// leaves it out of what is still to be written.
+/// Call it with the pairs `scope` holds no edge for. Both ends are rows `scope` holds,
+/// named by its keys, so the edge another view wrote is the edge this view would write:
+/// same table, same two versions. What an edge carries besides its ends stays as the
+/// view that wrote it left it.
 pub(crate) fn adopt_edges(
     conn: &GatedConnection<'_>,
     table: &str,
@@ -246,19 +254,83 @@ pub(crate) fn adopt_edges(
     dst_label: &str,
     pairs: &[(String, String)],
     scope: Scope,
-) -> Result<()> {
+) -> Result<HashSet<(String, String)>> {
+    let mut taken = HashSet::new();
+    if KEPT_PER_VIEW.contains(&table) {
+        return Ok(taken);
+    }
     let bit = scope.bit();
     let (key_a, key_b) = (scope.key_col_for(src_label), scope.key_col_for(dst_label));
     for chunk in pairs.chunks(PAIRS_PER_ADOPTION) {
         let literal = super::store_util::pair_literals(src_label, dst_label, chunk, scope);
-        conn.query(&format!(
-            "UNWIND [{literal}] AS p MATCH (a:{src_label}) WHERE a.{key_a} = p.a AND (a.views & {bit}) <> 0 \
-             MATCH (a)-[r:{table}]->(b:{dst_label}) WHERE b.{key_b} = p.b AND (b.views & {bit}) <> 0 \
-             AND (r.views & {bit}) = 0 SET r.views = r.views | {bit}"
-        ))
-        .map_err(|e| anyhow!("taking the {table} edges another view wrote: {e}"))?;
+        let rows = conn
+            .query(&format!(
+                "UNWIND [{literal}] AS p MATCH (a:{src_label}) WHERE a.{key_a} = p.a AND (a.views & {bit}) <> 0 \
+                 MATCH (a)-[r:{table}]->(b:{dst_label}) WHERE b.{key_b} = p.b AND (b.views & {bit}) <> 0 \
+                 AND (r.views & {bit}) = 0 SET r.views = r.views | {bit} RETURN a.id, b.id"
+            ))
+            .map_err(|e| anyhow!("taking the {table} edges another view wrote: {e}"))?;
+        for row in rows.filter(|row| row.len() >= 2) {
+            taken.insert((
+                raw_string(&row[0]).to_string(),
+                raw_string(&row[1]).to_string(),
+            ));
+        }
     }
-    Ok(())
+    Ok(taken)
+}
+
+/// `scope` stops holding the edges `r` that `pattern WHERE these` names.
+///
+/// On a store of one view that is a delete. On a store of several, the view's bit comes
+/// off each edge, and an edge is deleted when no view is left on it: another view that
+/// holds the edge keeps it.
+pub(crate) fn drop_edges(
+    conn: &GatedConnection<'_>,
+    pattern: &str,
+    these: &str,
+    scope: Scope,
+) -> Result<()> {
+    let held = scope.holds("r");
+    if !conn.store().several_views(conn) {
+        return run(
+            conn,
+            &format!("{pattern} WHERE {these} AND {held} DELETE r"),
+        );
+    }
+    let bit = scope.bit();
+    run(
+        conn,
+        &format!("{pattern} WHERE {these} AND {held} SET r.views = r.views - {bit}"),
+    )?;
+    run(
+        conn,
+        &format!("{pattern} WHERE {these} AND r.views = 0 DELETE r"),
+    )
+}
+
+/// Before `scope` writes an edge of its own between two rows with `MERGE`: the edges
+/// `pattern WHERE these` names that it holds together with another view stop being its
+/// own. A `MERGE` matches an edge by its whole `views`, so it would not find such an
+/// edge and would write a second one beside it; and a value set on it would change what
+/// the other view reads. Nothing to do on a store of one view.
+pub(crate) fn part_from_shared_edges(
+    conn: &GatedConnection<'_>,
+    pattern: &str,
+    these: &str,
+    scope: Scope,
+) -> Result<()> {
+    if !conn.store().several_views(conn) {
+        return Ok(());
+    }
+    let bit = scope.bit();
+    run(
+        conn,
+        &format!(
+            "{pattern} WHERE {these} AND (r.views & {bit}) <> 0 AND r.views <> {bit} \
+             SET r.views = r.views - {bit}"
+        ),
+    )
 }
 
 /// The `IMPORTS` edges among the files of one batch, as the bulk load writes them
@@ -271,7 +343,7 @@ pub(crate) fn write_batch_imports(
     scope: Scope,
 ) -> Result<()> {
     use crate::model::RelationKind;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     let modules: HashSet<&str> = extractions.iter().map(|e| e.file.as_str()).collect();
     let mut by_stem: HashMap<String, Vec<&str>> = HashMap::new();

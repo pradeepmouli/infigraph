@@ -1841,6 +1841,20 @@ fn import_scip_index_unrecorded(
                 .collect();
             let in_view_edge = scope.holds_all(&["a", "r"]);
             let key = scope.key_col_for("Symbol");
+            if store.several_views(&conn) {
+                // Another view may hold the edge: this one lets go of it.
+                crate::graph::view_share::drop_edges(
+                    &conn,
+                    &format!(
+                        "UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol)",
+                        rows.join(", ")
+                    ),
+                    &format!("a.{key} = p.a AND b.{key} = p.b AND {}", scope.holds("a")),
+                    scope,
+                )
+                .context("SCIP import: correcting implementation edges")?;
+                continue;
+            }
             conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.{key} = p.a AND b.{key} = p.b AND {in_view_edge} DELETE r", rows.join(", ")))
                 .context("SCIP import: correcting implementation edges")?;
         }
