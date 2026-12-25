@@ -136,7 +136,7 @@ fn make_doc(text: &str) -> ExtractedDoc {
 fn test_chunk_by_headings() {
     let text = "# Introduction\n\nThis is the intro.\n\n## Details\n\nHere are details.\n";
     let doc = make_doc(text);
-    let chunks = chunk_document(&doc, "test.md", "hash1", ChunkStrategy::HeadingBounded);
+    let chunks = chunk_document(&doc, "test.md", ChunkStrategy::HeadingBounded);
     assert!(
         chunks.len() >= 2,
         "should produce at least 2 chunks: got {}",
@@ -166,7 +166,7 @@ fn test_chunk_no_headings_falls_back_to_paragraphs() {
         .collect();
     let text = paragraphs.join("\n\n");
     let doc = make_doc(&text);
-    let chunks = chunk_document(&doc, "doc.txt", "hash2", ChunkStrategy::HeadingBounded);
+    let chunks = chunk_document(&doc, "doc.txt", ChunkStrategy::HeadingBounded);
     assert!(!chunks.is_empty(), "should produce chunks from paragraphs");
     assert!(
         chunks[0].text.contains("Paragraph"),
@@ -178,7 +178,7 @@ fn test_chunk_no_headings_falls_back_to_paragraphs() {
 #[test]
 fn test_chunk_empty_text() {
     let doc = make_doc("");
-    let chunks = chunk_document(&doc, "empty.md", "hash3", ChunkStrategy::HeadingBounded);
+    let chunks = chunk_document(&doc, "empty.md", ChunkStrategy::HeadingBounded);
     assert!(chunks.is_empty(), "empty text should produce no chunks");
 }
 
@@ -190,7 +190,6 @@ fn test_chunk_fixed_token() {
     let chunks = chunk_document(
         &doc,
         "big.txt",
-        "hash4",
         ChunkStrategy::FixedToken {
             size: 100,
             overlap: 20,
@@ -1033,12 +1032,7 @@ fn test_link_manifest_doc_urls() {
         text: "Hello".to_string(),
         page_count: None,
     };
-    let chunks = chunk_document(
-        &doc,
-        "docs/README.md",
-        "abc123",
-        ChunkStrategy::HeadingBounded,
-    );
+    let chunks = chunk_document(&doc, "docs/README.md", ChunkStrategy::HeadingBounded);
     let docs_ref = vec![&doc];
     let chunks_ref: Vec<&Chunk> = chunks.iter().collect();
     store.upsert_all_parquet(&docs_ref, &chunks_ref).unwrap();

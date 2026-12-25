@@ -619,7 +619,7 @@ fn seed_external(idx: &DocIndex) {
         text: "page".to_string(),
         page_count: None,
     };
-    let chunks = chunk_document(&page, &page.file, "hc", ChunkStrategy::HeadingBounded);
+    let chunks = chunk_document(&page, &page.file, ChunkStrategy::HeadingBounded);
     let refs: Vec<&Chunk> = chunks.iter().collect();
     store.upsert_docs(&[&page], &refs).unwrap();
     store.ensure_document_node("svc/Cargo.toml").unwrap();

@@ -369,9 +369,10 @@ another project.
 The index stores what the text says (`CodeLink`, `CodeLinkScan` in `docs.kuzu`)
 and never reads the code graph. Reading a symbol's context resolves it against
 the graph at that moment, so a renamed symbol is a key that no longer resolves,
-not a dangling reference in either store. A document's links are replaced as a
-unit when the document is re-indexed, deleted with it, and recorded last so an
-interrupted run leaves the document to be scanned again. `DocAck` is the one
+not a dangling reference in either store. When a document is
+re-indexed, the links that differ from the stored ones are written; they are
+deleted with it, and recorded last so an interrupted run leaves the document to
+be scanned again. `DocAck` is the one
 table that does not belong to a document: it outlives a re-index (carried over a
 `reindex_docs`) and is dropped only by `doc_entry delete`, `clean_docs`, or when
 a newer ack for the same target replaces it.

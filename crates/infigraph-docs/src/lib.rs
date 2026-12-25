@@ -7,6 +7,7 @@ pub mod ack;
 mod ack_store;
 pub mod backend;
 pub mod chunk;
+mod chunk_store;
 mod code_link_store;
 pub mod code_links;
 pub mod combined;
@@ -26,6 +27,9 @@ mod path_indexer;
 pub mod path_queue;
 pub mod pipelines;
 pub mod query;
+mod row_diff;
+mod row_ids;
+mod row_write;
 pub mod search;
 pub mod stale_docs;
 pub mod store;
@@ -497,7 +501,7 @@ impl DocIndex {
                 let ext = path.extension()?.to_string_lossy().to_lowercase();
                 let doc = extract::extract_document(path, &bytes, &ext).ok()?;
                 let strategy = ChunkStrategy::for_extension(&ext);
-                let chunks = chunk::chunk_document(&doc, &rel, &hash, strategy);
+                let chunks = chunk::chunk_document(&doc, &rel, strategy);
                 Some((
                     ExtractedDoc {
                         file: rel,
@@ -806,7 +810,7 @@ impl DocIndex {
                         content_hash: hash.clone(),
                         ..doc
                     };
-                    let chunks = chunk::chunk_document(&doc, &rel_id, &hash, strategy);
+                    let chunks = chunk::chunk_document(&doc, &rel_id, strategy);
 
                     let docs_ref = vec![&doc];
                     let chunks_ref: Vec<&Chunk> = chunks.iter().collect();
