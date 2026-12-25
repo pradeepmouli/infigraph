@@ -277,10 +277,11 @@ mod tests {
 
     /// The id scheme has its own stamp and never moves `SCHEMA_VERSION` by itself. The
     /// version is 3 for what an older binary cannot write: 2 for the `views` column of the
-    /// worktree scope, 3 for the tables keyed by `vkey`.
+    /// worktree scope, 3 for the tables keyed by `vkey`, 4 for the `View` table, 5 for
+    /// `Module.complete`.
     #[test]
     fn the_id_scheme_is_not_what_the_schema_version_counts() {
-        assert_eq!(super::super::schema::SCHEMA_VERSION, 4);
+        assert_eq!(super::super::schema::SCHEMA_VERSION, 5);
         assert!(super::super::schema::MIGRATIONS
             .iter()
             .any(|m| m.contains("GraphMeta ADD id_scheme")));

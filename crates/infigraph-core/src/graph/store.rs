@@ -2012,6 +2012,9 @@ impl GraphStore {
         // generations on `View` rows, and the first view of a graph from before them
         // takes the counters `GraphMeta` had. The stamp is what says the graph was.
         super::views::ensure_first_view(&conn)?;
+        // And before the stamp: the versions a graph held before `Module.complete` are
+        // the ones it trusted, so they count as whole.
+        super::complete::count_held_versions_whole(&conn)?;
         // R8.1 (#85): stamp the schema version this binary just ensured.
         // ON CREATE initializes BOTH generation counters explicitly --
         // Kuzu's NULL+1=NULL arithmetic on a never-initialized column bit
@@ -2189,6 +2192,8 @@ impl GraphStore {
         scope: Scope,
     ) -> Result<()> {
         let _phase = crate::write_phase::enter(&"remove-file", 1);
+        // A half-written version of the file goes whole, with the rows no edge reaches.
+        super::complete::discard_incomplete(self, conn, _witness, &[file], scope)?;
         if self.several_views(conn)? {
             super::view_share::leave_files(conn, &[file], scope)?;
             return conn

@@ -169,6 +169,33 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "MATCH (m:Module) WHERE {module_is} RETURN m.file",
         "the same question for one file whose key no literal can spell",
     ),
+    (
+        "infigraph-core/src/graph/complete.rs",
+        "MATCH (st:Statement) WHERE st.parent_symbol STARTS WITH '{path}::'{} DETACH DELETE st",
+        "a file version that was never written to its end is removed for every view that \
+         holds it: none of them trusts it, and its rows stand in the way of the whole one",
+    ),
+    (
+        "infigraph-core/src/graph/complete.rs",
+        "MATCH (s:Symbol) WHERE s.file = '{path}'{} DETACH DELETE s",
+        "the same half-written version's symbols, for every view",
+    ),
+    (
+        "infigraph-core/src/graph/complete.rs",
+        "MATCH (f:File) WHERE f.{key} = '{key_lit}' DETACH DELETE f",
+        "the same half-written version's file row, for every view",
+    ),
+    (
+        "infigraph-core/src/graph/complete.rs",
+        "MATCH (m:Module) WHERE m.{key} = '{key_lit}' DETACH DELETE m",
+        "the same half-written version's module row, for every view",
+    ),
+    (
+        "infigraph-core/src/graph/complete.rs",
+        "MATCH (m:Module) SET m.complete = true",
+        "the upgrade of a graph from before `complete`: every version it holds, in every \
+         view, is one it trusted until now",
+    ),
 ];
 
 /// Statements that find a row of a keyed table by its `id` and are right as they stand:
@@ -223,7 +250,7 @@ const BY_ID_COUNT: usize = 8;
 
 /// How many entries [`ALLOWED`] has. A statement added to the list is a statement that
 /// runs across views: changing this number is meant to be seen in review.
-const ALLOWED_COUNT: usize = 18;
+const ALLOWED_COUNT: usize = 23;
 
 /// A floor on the scoped statements the walk finds, well under today's count.
 const SCOPED_STATEMENTS_AT_LEAST: usize = 200;

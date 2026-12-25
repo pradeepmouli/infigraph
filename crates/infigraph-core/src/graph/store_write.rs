@@ -74,12 +74,16 @@ impl GraphStore {
         // DETACH DELETE below and are not re-extracted, so read them first.
         let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()], scope)?;
         let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction), scope)?;
+        // A version of the file that was never written to its end goes first, whole.
+        let file = [extraction.file.as_str()];
+        super::complete::discard_incomplete(self, conn, witness, &file, scope)?;
         if self.several_views(conn)? {
             // Another view may hold these rows: the view lets go of them (`view_share`).
             super::view_share::leave_files(conn, &[extraction.file.as_str()], scope)?;
             self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
             scip.restore(conn)?;
-            return incoming.restore(conn);
+            incoming.restore(conn)?;
+            return super::complete::mark_complete(conn, file, scope);
         }
         // Remove the file's old rows, each found by the file's path and never by a key
         // (see `remove_file_conn`): `Module` last, `File` by its id.
@@ -101,7 +105,8 @@ impl GraphStore {
         ));
         self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
         scip.restore(conn)?;
-        incoming.restore(conn)
+        incoming.restore(conn)?;
+        super::complete::mark_complete(conn, file, scope)
     }
 
     pub fn upsert_file_conn_no_delete(
@@ -159,7 +164,7 @@ impl GraphStore {
             .map(|(_, f)| f)
             .unwrap_or(&extraction.file);
         let insert_module = format!(
-            "CREATE (m:Module {{{}id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}', views: {views}}})",
+            "CREATE (m:Module {{{}id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}', views: {views}, complete: false}})",
             scope.key_field_for("Module", module_id),
             escape(module_id),
             escape(module_name),

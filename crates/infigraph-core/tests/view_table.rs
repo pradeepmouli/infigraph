@@ -64,12 +64,11 @@ fn a_fresh_graph_has_view_zero_at_generation_zero() {
 }
 
 #[test]
-fn the_schema_stamp_a_writer_leaves_is_4() {
+fn the_schema_stamp_a_writer_leaves_is_this_builds() {
     let (_dir, store) = new_store();
-    assert_eq!(SCHEMA_VERSION, 4);
     assert_eq!(
         rows(&store, "MATCH (g:GraphMeta) RETURN g.schema_version"),
-        [["4"]]
+        [[SCHEMA_VERSION.to_string()]]
     );
 }
 

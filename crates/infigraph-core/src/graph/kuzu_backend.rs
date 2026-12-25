@@ -450,7 +450,7 @@ impl GraphBackend for KuzuBackend {
             if !existing_hashes_empty {
                 let _phase = crate::write_phase::enter(&"bulk-index: delete batch", batch);
                 self.store
-                    .transaction(|conn| self.delete_files_data(conn, extractions))
+                    .transaction(|conn| self.delete_files_data(conn, extractions, &write_lock))
                     .context("delete transaction for the bulk-index batch")?;
             }
             let _phase = crate::write_phase::enter(&"bulk-index: COPY FROM parquet", batch);
@@ -459,10 +459,12 @@ impl GraphBackend for KuzuBackend {
                 .upsert_all_parquet_conn(&conn, extractions, &write_lock, self.scope)?;
             drop(conn);
             let _phase = crate::write_phase::enter(&"bulk-index: restore incoming edges", batch);
+            // The write's last transaction: with it the versions are whole.
             self.store
                 .transaction(|conn| {
                     scip.restore(conn)?;
-                    incoming.restore(conn)
+                    incoming.restore(conn)?;
+                    crate::graph::complete::mark_complete(conn, files_of(extractions), self.scope)
                 })
                 .context("restoring the SCIP data of the replaced symbols")?;
         } else {
@@ -473,7 +475,7 @@ impl GraphBackend for KuzuBackend {
             let mut gate = self.store.growth_gate(GROWTH_CHECK_EVERY_FILES);
             self.store
                 .transaction(|conn| {
-                    self.delete_files_data(conn, extractions)?;
+                    self.delete_files_data(conn, extractions, &write_lock)?;
                     if several_views {
                         // Rows first, then edges: a file's edge to a file later in the
                         // batch must find its target, as it does in a bulk load. A
@@ -512,7 +514,13 @@ impl GraphBackend for KuzuBackend {
                             )?;
                         }
                         scip.restore(conn)?;
-                        return incoming.restore(conn);
+                        incoming.restore(conn)?;
+                        // A version taken from another view is whole already.
+                        let written = extractions
+                            .iter()
+                            .filter(|e| !reached.contains(&e.file))
+                            .map(|e| e.file.as_str());
+                        return crate::graph::complete::mark_complete(conn, written, self.scope);
                     }
                     for extraction in extractions {
                         gate.tick()?;
@@ -524,7 +532,8 @@ impl GraphBackend for KuzuBackend {
                         )?;
                     }
                     scip.restore(conn)?;
-                    incoming.restore(conn)
+                    incoming.restore(conn)?;
+                    crate::graph::complete::mark_complete(conn, files_of(extractions), self.scope)
                 })
                 .context("index transaction for the incremental batch")?;
         }
@@ -1038,13 +1047,17 @@ impl KuzuBackend {
         &self,
         conn: &GatedConnection<'_>,
         extractions: &[FileExtraction],
+        witness: &crate::graph::store::WriteLock,
     ) -> Result<()> {
         let file_list: Vec<String> = extractions
             .iter()
             .map(|e| format!("'{}'", crate::escape_str(&e.file)))
             .collect();
+        let files: Vec<&str> = files_of(extractions).collect();
+        // A version that was never written to its end goes first, whole: the deletes
+        // below reach a file's statements through an edge such a version may lack.
+        crate::graph::complete::discard_incomplete(&self.store, conn, witness, &files, self.scope)?;
         if self.store.several_views(conn)? {
-            let files: Vec<&str> = extractions.iter().map(|e| e.file.as_str()).collect();
             return crate::graph::view_share::leave_files(conn, &files, self.scope);
         }
         let files_in = file_list.join(", ");
@@ -1069,6 +1082,11 @@ impl KuzuBackend {
 
         Ok(())
     }
+}
+
+/// The paths of the files a batch writes.
+fn files_of(extractions: &[FileExtraction]) -> impl Iterator<Item = &str> {
+    extractions.iter().map(|e| e.file.as_str())
 }
 
 #[cfg(test)]

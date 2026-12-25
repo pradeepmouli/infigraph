@@ -1,5 +1,6 @@
 mod backend;
 pub mod compaction;
+pub mod complete;
 pub mod cozo_store;
 pub mod daemon_kuzu_backend;
 pub mod edge_census;
