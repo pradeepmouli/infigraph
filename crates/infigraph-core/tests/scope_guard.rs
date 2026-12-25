@@ -66,6 +66,14 @@ const UNSCOPED_FILES: &[(&str, &str)] = &[
         "infigraph-docs/src/combined.rs",
         "the document graph: another database, with tables of its own",
     ),
+    (
+        "infigraph-docs/src/chunk_store.rs",
+        "the document graph: another database, with tables of its own",
+    ),
+    (
+        "infigraph-docs/src/row_write.rs",
+        "the document graph: another database, with tables of its own",
+    ),
 ];
 
 /// Statements that are right without the scope: `(file, a piece of the statement, why)`.
