@@ -289,8 +289,10 @@ fn put_edge(conn: &GatedConnection<'_>, edges: &Edges, row: &EdgeRow) -> Result<
         let Some((name, file)) = &row.symbol else {
             return Ok(false);
         };
+        // A graph just built from source holds one view.
+        let in_view = crate::graph::Scope::SOLE.holds("s");
         let found = count(&format!(
-            "MATCH (s:Symbol) WHERE s.name = '{}' AND s.file = '{}' RETURN s.id",
+            "MATCH (s:Symbol) WHERE s.name = '{}' AND s.file = '{}' AND {in_view} RETURN s.id",
             escape(name),
             escape(file)
         ))?;
@@ -433,7 +435,13 @@ col_type = "STRING"
             serde_json::json!({"id": "n2", "about": ["gone"]}),
             serde_json::json!({"id": "n3", "text": "alone", "rank": -1, "score": 0.25}),
         ];
-        super::super::ingest_data(&store.connection().unwrap(), &schema.schema, &data).unwrap();
+        super::super::ingest_data(
+            &store.connection().unwrap(),
+            &schema.schema,
+            &data,
+            crate::graph::Scope::SOLE,
+        )
+        .unwrap();
         (root, ig, store)
     }
 

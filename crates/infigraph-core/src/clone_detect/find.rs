@@ -524,8 +524,9 @@ pub fn find_clones_with(
     signature_embedder: Option<&dyn EmbedProvider>,
 ) -> Result<Report> {
     let kinds = cypher_list(&options.kinds);
+    let in_view = backend.scope().holds("s");
     let rows = backend.raw_query(&format!(
-        "MATCH (s:Symbol) WHERE s.kind IN [{kinds}] \
+        "MATCH (s:Symbol) WHERE s.kind IN [{kinds}] AND {in_view} \
          RETURN s.id, s.name, s.kind, s.file, s.docstring, s.signature_hash, \
          s.language, s.start_line, s.end_line"
     ))?;

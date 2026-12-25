@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use kuzu::{Connection, Database, SystemConfig};
 
 use super::schema::{CREATE_SCHEMA, MIGRATIONS};
+use super::scope::Scope;
 use super::store_util::escape;
 use crate::lockfile::{self, LockFile};
 
@@ -654,14 +655,18 @@ fn read_stored_schema_version(db: &Database) -> i64 {
 /// side-effect-free. Older/unstamped versions return Ok: the unconditional
 /// CREATE/MIGRATIONS pass migrates them forward, exactly as before.
 fn refuse_newer_schema(db: &Database, db_path: &Path) -> Result<()> {
+    refuse_schema_newer_than(db, db_path, super::schema::SCHEMA_VERSION)
+}
+
+/// [`refuse_newer_schema`] for a binary that understands schemas up to `understands`.
+fn refuse_schema_newer_than(db: &Database, db_path: &Path, understands: i64) -> Result<()> {
     let stored = read_stored_schema_version(db);
-    if stored > super::schema::SCHEMA_VERSION {
+    if stored > understands {
         anyhow::bail!(
             "graph {} was written by a newer infigraph (schema v{stored}; this binary \
-             understands up to v{}) -- upgrade infigraph rather than opening it with \
-             this version",
+             understands up to v{understands}) -- upgrade infigraph rather than opening it \
+             with this version",
             db_path.display(),
-            super::schema::SCHEMA_VERSION
         );
     }
     Ok(())
@@ -941,6 +946,10 @@ pub struct GraphStore {
     /// statements may start a mid-write fold, since any other thread may hold a
     /// transaction this fold would wait on.
     writer_thread: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+    /// Whether this graph's tables had the `views` column when it was opened: always for a
+    /// writer, which migrates on open, and for a reader only when a writer of this schema
+    /// has opened the graph before. See [`GraphStore::sole_scope`].
+    has_views: bool,
     /// When a mid-write fold was last attempted (unix ms), to rate-limit retries.
     last_mid_fold_ms: std::sync::atomic::AtomicU64,
     /// WAL size at which a long write folds mid-write; [`MID_WRITE_FOLD_WAL_BYTES`]
@@ -1167,6 +1176,7 @@ impl GraphStore {
             _rw_guard: Some(RwDatabaseGuard::new(path)),
             lock_path,
             db_path: path.to_path_buf(),
+            has_views: true,
             fold_failure: std::sync::OnceLock::new(),
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
@@ -1186,6 +1196,20 @@ impl GraphStore {
         }
         drop(lock);
         Ok(store)
+    }
+
+    /// The scope of a handle on this store while a store has one view.
+    ///
+    /// [`Scope::SOLE`], except on a graph an older build wrote that this process opened
+    /// read-only: a read does not migrate, so that graph has no `views` column and every
+    /// scoped statement would fail to bind. It has one view by construction, so its
+    /// handles read all of it with [`Scope::UNSCOPED`] until a writer migrates it.
+    pub fn sole_scope(&self) -> Scope {
+        if self.has_views {
+            Scope::SOLE
+        } else {
+            Scope::UNSCOPED
+        }
     }
 
     /// Directory containing the graph database files. Used for disk-space
@@ -1276,11 +1300,13 @@ impl GraphStore {
             )
         })?;
         refuse_newer_schema(&db, path)?;
+        let has_views = read_stored_schema_version(&db) >= super::schema::VIEWS_SINCE_SCHEMA;
         Ok(Self {
             db,
             _rw_guard: None,
             lock_path,
             db_path: path.to_path_buf(),
+            has_views,
             fold_failure: std::sync::OnceLock::new(),
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
@@ -1826,6 +1852,9 @@ impl GraphStore {
         for migration in MIGRATIONS {
             let _ = conn.query(migration);
         }
+        // Before the stamp: a graph stamped with this version has `views` on every
+        // table of the code graph, plugin edge tables included, or this open fails.
+        super::schema::add_views_where_missing(&conn)?;
         // R8.1 (#85): stamp the schema version this binary just ensured.
         // ON CREATE initializes BOTH generation counters explicitly --
         // Kuzu's NULL+1=NULL arithmetic on a never-initialized column bit
@@ -1971,10 +2000,10 @@ impl GraphStore {
     }
 
     /// Remove all graph data for a deleted file.
-    pub fn remove_file(&self, file: &str) -> Result<()> {
+    pub fn remove_file(&self, file: &str, scope: Scope) -> Result<()> {
         let lock = self.write_lock()?;
         let conn = self.connection()?;
-        self.remove_file_conn(&conn, file, &lock)
+        self.remove_file_conn(&conn, file, &lock, scope)
     }
 
     pub fn remove_file_conn(
@@ -1982,35 +2011,40 @@ impl GraphStore {
         conn: &GatedConnection<'_>,
         file: &str,
         _witness: &WriteLock,
+        scope: Scope,
     ) -> Result<()> {
         let _phase = crate::write_phase::enter(&"remove-file", 1);
+        let in_view_f = scope.holds("f");
+        let in_view_s = scope.holds("s");
+        let in_view_m = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.id = '{}' DETACH DELETE st",
+            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE st",
             escape(file)
         ));
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' DETACH DELETE s",
+            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view_s} DETACH DELETE s",
             escape(file)
         ));
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file = '{}' DETACH DELETE m",
+            "MATCH (m:Module) WHERE m.file = '{}' AND {in_view_m} DETACH DELETE m",
             escape(file)
         ));
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.id = '{}' DETACH DELETE f",
+            "MATCH (f:File) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE f",
             escape(file)
         ));
         Ok(())
     }
 
     /// Remove all files whose path starts with the given prefix (handles directory removal).
-    pub fn remove_files_by_prefix(&self, prefix: &str) -> Result<usize> {
+    pub fn remove_files_by_prefix(&self, prefix: &str, scope: Scope) -> Result<usize> {
         let lock = self.write_lock()?;
         let conn = self.connection()?;
         let escaped = escape(prefix);
+        let in_view = scope.holds("f");
         let result = conn
             .query(&format!(
-                "MATCH (f:File) WHERE f.id STARTS WITH '{escaped}' RETURN f.id"
+                "MATCH (f:File) WHERE f.id STARTS WITH '{escaped}' AND {in_view} RETURN f.id"
             ))
             .map_err(|e| anyhow::anyhow!("query files by prefix: {e}"))?;
         let mut files = Vec::new();
@@ -2020,37 +2054,37 @@ impl GraphStore {
             }
         }
         for f in &files {
-            self.remove_file_conn(&conn, f, &lock)?;
+            self.remove_file_conn(&conn, f, &lock, scope)?;
         }
         Ok(files.len())
     }
 
     /// Return map of file path -> content_hash for all indexed modules.
     /// Used by incremental indexing to skip unchanged files.
-    pub fn get_file_hashes(&self) -> Result<HashMap<String, String>> {
+    pub fn get_file_hashes(&self, scope: Scope) -> Result<HashMap<String, String>> {
         let conn = self.connection()?;
-        super::GraphQuery::new(&conn).get_file_hashes()
+        super::GraphQuery::new(&conn, scope).get_file_hashes()
     }
 
     /// Return all symbols as (name, id, file, kind) tuples -- used by resolve_calls.
-    pub fn get_all_symbols(&self) -> Result<Vec<(String, String, String, String)>> {
+    pub fn get_all_symbols(&self, scope: Scope) -> Result<Vec<(String, String, String, String)>> {
         let conn = self.connection()?;
-        super::GraphQuery::new(&conn).get_all_symbols()
+        super::GraphQuery::new(&conn, scope).get_all_symbols()
     }
 
     /// Get total counts for stats.
-    pub fn derive_tested_by_edges(&self) -> Result<usize> {
+    pub fn derive_tested_by_edges(&self, scope: Scope) -> Result<usize> {
         let _lock = self.write_lock()?;
         let conn = self.connection()?;
         // A free function, not a GraphQuery method: GraphQuery now runs on a
         // read-only executor, and this path holds the write lock precisely
         // because it writes.
-        super::queries::derive_tested_by_edges(&conn)
+        super::queries::derive_tested_by_edges(&conn, scope)
     }
 
-    pub fn stats(&self) -> Result<GraphStats> {
+    pub fn stats(&self, scope: Scope) -> Result<GraphStats> {
         let conn = self.connection()?;
-        super::GraphQuery::new(&conn).stats()
+        super::GraphQuery::new(&conn, scope).stats()
     }
 }
 
@@ -2165,7 +2199,8 @@ fn read_generation_field(store: &GraphStore, field: &'static str) -> Result<i64>
 /// `read_generation_field` on an already-open connection (the stamp path
 /// reads both counters on the write connection it is about to write with).
 fn read_generation_field_conn(conn: &GatedConnection, field: &'static str) -> Result<i64> {
-    Ok(super::queries::GraphQuery::new(conn).generation(field))
+    // `GraphMeta` is the store's own row: the scope is not used to read it.
+    Ok(super::queries::GraphQuery::new(conn, Scope::SOLE).generation(field))
 }
 
 #[cfg(test)]
@@ -2353,7 +2388,7 @@ mod tests {
             };
 
             store
-                .upsert_file(&extraction)
+                .upsert_file(&extraction, crate::graph::Scope::SOLE)
                 .unwrap_or_else(|e| panic!("[{label}] round {round} upsert failed: {e}"));
             store.checkpoint_if_idle(std::time::Duration::ZERO);
 
@@ -3524,6 +3559,27 @@ mod tests {
             .map(|_| ())
             .expect_err("read-only must refuse a newer schema too");
         assert!(err.to_string().contains("newer infigraph"), "{err}");
+    }
+
+    /// Schema 2 added `views` to every table. A binary that knows only schema 1 names no
+    /// columns on some bulk loads, which fail on such a table, so it has to refuse the
+    /// graph before it writes anything. This is the check that binary runs, with its own
+    /// version in place of this build's.
+    #[test]
+    fn a_binary_that_knows_schema_one_refuses_schema_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(crate::graph::names::STEM);
+        drop(GraphStore::open(&db_path).unwrap());
+
+        let db = Database::new(&db_path, SystemConfig::default()).unwrap();
+        assert_eq!(read_stored_schema_version(&db), 2);
+        let err = refuse_schema_newer_than(&db, &db_path, 1)
+            .expect_err("a binary of schema 1 must refuse a graph of schema 2");
+        let text = err.to_string();
+        assert!(text.contains("newer infigraph"), "{text}");
+        assert!(text.contains("schema v2"), "{text}");
+        assert!(text.contains("up to v1"), "{text}");
+        refuse_schema_newer_than(&db, &db_path, 2).expect("this build opens it");
     }
 
     #[test]

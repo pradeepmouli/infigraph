@@ -2,6 +2,7 @@ use anyhow::Result;
 
 use crate::graph::queries::GraphQuery;
 use crate::graph::query_exec::QueryExec;
+use crate::graph::scope::Scope;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -37,6 +38,10 @@ use super::{
 pub struct DaemonKuzuBackend {
     db_path: std::path::PathBuf,
     root: std::path::PathBuf,
+    /// The view this handle reads, once the graph it reads has been asked whether it has
+    /// `views` at all (see [`Self::scope_behind`]). Its writes are the daemon's, which
+    /// stamps them with the view of its own handle on the store.
+    scope: std::sync::OnceLock<Scope>,
 }
 
 impl DaemonKuzuBackend {
@@ -60,6 +65,7 @@ impl DaemonKuzuBackend {
         Ok(Self {
             db_path,
             root: root.to_path_buf(),
+            scope: std::sync::OnceLock::new(),
         })
     }
 
@@ -96,11 +102,28 @@ impl DaemonKuzuBackend {
             let conn = store.connection()?;
             let local = crate::graph::query_exec::LocalExec::new(&conn);
             let exec: &dyn QueryExec = &local;
-            f(&GraphQuery::new_with(exec))
+            f(&GraphQuery::new_with(exec, self.scope_behind(exec)))
         } else {
             let remote = crate::graph::remote_exec::RemoteExec::new(&self.root);
             let exec: &dyn QueryExec = &remote;
-            f(&GraphQuery::new_with(exec))
+            f(&GraphQuery::new_with(exec, self.scope_behind(exec)))
+        }
+    }
+
+    /// The scope of this handle's reads, asked of the graph once.
+    ///
+    /// The daemon that answers may be of the build before `views`, kept running across
+    /// an upgrade: nothing restarts it for a read. Its graph has no such column, so a
+    /// scoped statement would fail to bind on every read until someone restarted it. Such
+    /// a graph has one view, and is read whole. When the graph cannot be asked, the read
+    /// that follows fails for the same reason, and the next one asks again.
+    fn scope_behind(&self, exec: &dyn QueryExec) -> Scope {
+        if let Some(scope) = self.scope.get() {
+            return *scope;
+        }
+        match super::scope::sole_scope_behind(exec) {
+            Some(scope) => *self.scope.get_or_init(|| scope),
+            None => Scope::SOLE,
         }
     }
 
@@ -171,6 +194,13 @@ impl DaemonKuzuBackend {
 impl GraphBackend for DaemonKuzuBackend {
     // ── Tier 1: reads pass through to a freshly opened read-only
     //    connection (see `open_read` for why it is not held open) ──
+
+    fn scope(&self) -> Scope {
+        match self.scope.get() {
+            Some(scope) => *scope,
+            None => self.with_reader(|q| Ok(q.scope())).unwrap_or(Scope::SOLE),
+        }
+    }
 
     fn stats(&self) -> Result<GraphStats> {
         self.with_reader(|q| q.stats())

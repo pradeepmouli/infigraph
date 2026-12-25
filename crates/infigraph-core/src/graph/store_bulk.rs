@@ -4,6 +4,7 @@ use super::gated::GatedConnection;
 use anyhow::{Context, Result};
 
 use super::schema::ensure_custom_edge_table;
+use super::scope::Scope;
 use super::store::{GraphStore, WriteLock};
 use super::store_util::{escape, file_stem, import_stem, resolve_import_candidate};
 use crate::model::{FileExtraction, RelationKind};
@@ -16,10 +17,12 @@ impl GraphStore {
         conn: &GatedConnection<'_>,
         extractions: &[FileExtraction],
         _witness: &WriteLock,
+        scope: Scope,
     ) -> Result<()> {
         if extractions.is_empty() {
             return Ok(());
         }
+        let views = scope.bit();
 
         // 1. All Module nodes
         let module_rows: Vec<String> = extractions
@@ -36,7 +39,7 @@ impl GraphStore {
                 )
             })
             .collect();
-        conn.query(&format!("UNWIND [{}] AS m CREATE (:Module {{id: m.id, name: m.name, file: m.file, language: m.language, content_hash: m.content_hash}})", module_rows.join(", ")))
+        conn.query(&format!("UNWIND [{}] AS m CREATE (:Module {{id: m.id, name: m.name, file: m.file, language: m.language, content_hash: m.content_hash, views: {views}}})", module_rows.join(", ")))
             .context("bulk module insert")?;
 
         // 2. All File nodes
@@ -54,7 +57,7 @@ impl GraphStore {
                 )
             })
             .collect();
-        conn.query(&format!("UNWIND [{}] AS f CREATE (:File {{id: f.id, name: f.name, path: f.path, language: f.language, symbol_count: f.symbol_count}})", file_rows.join(", ")))
+        conn.query(&format!("UNWIND [{}] AS f CREATE (:File {{id: f.id, name: f.name, path: f.path, language: f.language, symbol_count: f.symbol_count, views: {views}}})", file_rows.join(", ")))
             .context("bulk file insert")?;
 
         // 3. All Symbol nodes in chunks (query string size limit)
@@ -75,7 +78,7 @@ impl GraphStore {
         }).collect();
         for chunk in all_syms.chunks(SYM_CHUNK) {
             conn.query(&format!(
-                "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category}})",
+                "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category, views: {views}}})",
                 chunk.join(", ")
             )).context("bulk symbol insert")?;
         }
@@ -95,6 +98,7 @@ impl GraphStore {
                 "Symbol",
                 "CONTAINS",
                 &chunk.join(", "),
+                scope,
             ));
         }
 
@@ -113,6 +117,7 @@ impl GraphStore {
                 "Symbol",
                 "DEFINES",
                 &chunk.join(", "),
+                scope,
             ));
         }
 
@@ -192,12 +197,23 @@ impl GraphStore {
             ("READS", &reads_pairs),
             ("WRITES", &writes_pairs),
         ] {
-            super::store_util::write_absent_edges(conn, "Symbol", "Symbol", rel_type, pairs)?;
+            super::store_util::write_absent_edges(
+                conn, "Symbol", "Symbol", rel_type, pairs, scope,
+            )?;
         }
-        super::store_util::write_absent_edges(conn, "Module", "Module", "IMPORTS", &imports_pairs)?;
+        super::store_util::write_absent_edges(
+            conn,
+            "Module",
+            "Module",
+            "IMPORTS",
+            &imports_pairs,
+            scope,
+        )?;
         for (edge_name, pairs) in &custom_pairs {
             let _ = ensure_custom_edge_table(conn, edge_name);
-            super::store_util::write_absent_edges(conn, "Symbol", "Symbol", edge_name, pairs)?;
+            super::store_util::write_absent_edges(
+                conn, "Symbol", "Symbol", edge_name, pairs, scope,
+            )?;
         }
 
         // Statement nodes + HAS_STATEMENT edges
@@ -210,7 +226,7 @@ impl GraphStore {
         }).collect();
         for chunk in all_stmts.chunks(SYM_CHUNK) {
             let _ = conn.query(&format!(
-                "UNWIND [{}] AS s CREATE (:Statement {{id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol}})",
+                "UNWIND [{}] AS s CREATE (:Statement {{id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol, views: {views}}})",
                 chunk.join(", ")
             ));
         }
@@ -232,6 +248,7 @@ impl GraphStore {
                 "Statement",
                 "HAS_STATEMENT",
                 &chunk.join(", "),
+                scope,
             ));
         }
 

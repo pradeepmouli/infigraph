@@ -260,7 +260,7 @@ mod tests {
         std::thread::scope(|s| {
             let copy = s.spawn(|| {
                 let conn = store.connection().unwrap();
-                conn.query(&format!("COPY CALLS FROM '{file}'")).unwrap();
+                conn.query(&format!("COPY CALLS () FROM '{file}'")).unwrap();
                 finished.store(true, SeqCst);
             });
             // The COPY has run and is now waiting to commit.
@@ -312,7 +312,7 @@ mod tests {
                 store
                     .connection()
                     .unwrap()
-                    .query(&format!("COPY CALLS FROM '{file}'"))
+                    .query(&format!("COPY CALLS () FROM '{file}'"))
                     .unwrap();
             });
             until(|| store.gate().waiting_exclusive() == 1);
@@ -408,7 +408,7 @@ mod tests {
         conn.query("CREATE (:Symbol {id: 'd', name: 'd', kind: 'Function', file: 'f.rs'})")
             .unwrap();
         let err = conn
-            .query(&format!("COPY CALLS FROM '{file}'"))
+            .query(&format!("COPY CALLS () FROM '{file}'"))
             .map(|_| ())
             .expect_err("refused");
         assert!(err.to_string().contains("refused"), "{err}");
@@ -434,7 +434,7 @@ mod tests {
         let good = csv(&dir, "good.csv", "a,b\nb,c\n");
         let conn = store.connection().unwrap();
         let err = conn
-            .query(&format!("COPY CALLS FROM '{bad}'"))
+            .query(&format!("COPY CALLS () FROM '{bad}'"))
             .map(|_| ())
             .expect_err("a bad record fails");
         // The text the retry loop matches on (`MISSING_PK_MARKER`) is lbug's, untouched.
@@ -449,7 +449,7 @@ mod tests {
         );
         assert_eq!(calls(&conn), 0, "a failed COPY left edges behind");
         // the same connection is usable, and a COPY on it still works
-        conn.query(&format!("COPY CALLS FROM '{good}'")).unwrap();
+        conn.query(&format!("COPY CALLS () FROM '{good}'")).unwrap();
         assert_eq!(calls(&conn), 2);
     }
 
@@ -709,11 +709,14 @@ mod tests {
     fn a_folder_copy_that_fails_falls_back_to_unwind_on_the_same_connection() {
         let (_dir, store) = store();
         store
-            .upsert_folders_bulk(&["src/a/x.rs", "src/b/y.rs"])
+            .upsert_folders_bulk(&["src/a/x.rs", "src/b/y.rs"], crate::graph::Scope::SOLE)
             .unwrap();
         // second pass: the folders exist, COPY Folder fails, the UNWIND path runs
         store
-            .upsert_folders_bulk(&["src/a/x.rs", "src/b/y.rs", "src/c/z.rs"])
+            .upsert_folders_bulk(
+                &["src/a/x.rs", "src/b/y.rs", "src/c/z.rs"],
+                crate::graph::Scope::SOLE,
+            )
             .unwrap();
         assert_eq!(store.open_transactions(), 0);
         let conn = store.connection().unwrap();
@@ -738,10 +741,17 @@ mod tests {
     #[test]
     fn a_failed_folder_copy_over_unfolded_rows_loses_and_leaves_nothing() {
         let (_dir, store) = store();
-        store.upsert_folders_bulk(&["d1/f.rs"]).unwrap(); // COPY succeeds (table empty), commit folds
-        store.upsert_folders_bulk(&["d1/f.rs", "d2/f.rs"]).unwrap(); // COPY fails; MERGE adds d2 (unfolded)
         store
-            .upsert_folders_bulk(&["d1/f.rs", "d2/f.rs", "d3/f.rs"])
+            .upsert_folders_bulk(&["d1/f.rs"], crate::graph::Scope::SOLE)
+            .unwrap(); // COPY succeeds (table empty), commit folds
+        store
+            .upsert_folders_bulk(&["d1/f.rs", "d2/f.rs"], crate::graph::Scope::SOLE)
+            .unwrap(); // COPY fails; MERGE adds d2 (unfolded)
+        store
+            .upsert_folders_bulk(
+                &["d1/f.rs", "d2/f.rs", "d3/f.rs"],
+                crate::graph::Scope::SOLE,
+            )
             .unwrap(); // COPY fails over the unfolded d2
         let conn = store.connection().unwrap();
         for id in ["d1", "d2", "d3"] {
@@ -785,7 +795,7 @@ mod tests {
                 &format!("r0,r0,r0\nnew{round},new{round},new{round}\n"),
             );
             let err = conn
-                .query(&format!("COPY Folder FROM '{file}'"))
+                .query(&format!("COPY Folder (id, name, path) FROM '{file}'"))
                 .map(|_| ())
                 .expect_err("a repeated key fails the COPY");
             assert!(
@@ -822,7 +832,7 @@ mod tests {
         let file = csv(&dir, "e.csv", "a,b\n");
         let conn = store.connection().unwrap();
         let err = conn
-            .query(&format!("COPY CALLS FROM '{file}'"))
+            .query(&format!("COPY CALLS () FROM '{file}'"))
             .map(|_| ())
             .expect_err("a latched handle refuses");
         let text = err.to_string();

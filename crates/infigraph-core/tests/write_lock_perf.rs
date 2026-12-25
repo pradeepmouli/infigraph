@@ -166,13 +166,17 @@ fn test_no_perf_regression_upsert_file() {
     let (_dir, store) = make_store();
 
     let warmup = make_extraction("warmup.py");
-    store.upsert_file(&warmup).unwrap();
+    store
+        .upsert_file(&warmup, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let mut times = Vec::new();
     for i in 0..20 {
         let ext = make_extraction(&format!("perf{i}.py"));
         let start = Instant::now();
-        store.upsert_file(&ext).unwrap();
+        store
+            .upsert_file(&ext, infigraph_core::graph::Scope::SOLE)
+            .unwrap();
         times.push(start.elapsed());
     }
 

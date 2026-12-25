@@ -230,11 +230,13 @@ pub fn review(
     let mut blast_set: HashSet<String> = HashSet::new();
     let mut blast_radius: Vec<AffectedSymbol> = Vec::new();
 
+    let in_view = backend.scope().holds("s");
+    let each_hop = backend.scope().each_hop();
     for id in &symbol_ids {
         let escaped = id.replace('\'', "\\'");
         let query = format!(
-            "MATCH (s:Symbol)<-[:CALLS*]-(a:Symbol) \
-             WHERE s.id = '{escaped}' \
+            "MATCH (s:Symbol)<-[e:CALLS* {each_hop}]-(a:Symbol) \
+             WHERE s.id = '{escaped}' AND {in_view} \
              RETURN DISTINCT a.name, a.kind, a.file, a.id \
              LIMIT {limit}",
         );
@@ -327,9 +329,10 @@ pub fn review_with_group(
 
     for sym in &report.changed_symbols {
         let escaped_name = sym.name.replace('\'', "\\'");
+        let in_view = crate::graph::scope::holds_by_token(&["t", "r"]);
         let query = format!(
-            "MATCH (s:Symbol)-[:CALLS]->(t:Symbol) \
-             WHERE t.name = '{escaped_name}' \
+            "MATCH (s:Symbol)-[r:CALLS]->(t:Symbol) \
+             WHERE t.name = '{escaped_name}' AND {in_view} \
              RETURN s.name, s.kind, s.file, s.id \
              LIMIT 50"
         );
@@ -371,9 +374,10 @@ pub fn review_with_group(
         for dc in &report.dead_code {
             let escaped_name = dc.name.replace('\'', "\\'");
             // Check for cross-repo CALLS
+            let in_view = crate::graph::scope::holds_by_token(&["t", "r"]);
             let calls_query = format!(
-                "MATCH (s:Symbol)-[:CALLS]->(t:Symbol) \
-                 WHERE t.name = '{escaped_name}' \
+                "MATCH (s:Symbol)-[r:CALLS]->(t:Symbol) \
+                 WHERE t.name = '{escaped_name}' AND {in_view} \
                  RETURN t.name LIMIT 1"
             );
             if let Ok(results) =
@@ -385,10 +389,13 @@ pub fn review_with_group(
                 }
             }
             // Check for cross-repo subtypes and interface implementations.
+            let in_view = crate::graph::scope::holds_by_token(&["p", "r"]);
+            let in_view_member = crate::graph::scope::holds_by_token(&["m"]);
             let inh_query = format!(
-                "MATCH (s:Symbol)-[:INHERITS|IMPLEMENTS]->(p:Symbol) \
-                 WHERE p.name = '{escaped_name}' OR \
-                 EXISTS {{ MATCH (m:Symbol) WHERE m.name = '{escaped_name}' AND m.parent = p.id }} \
+                "MATCH (s:Symbol)-[r:INHERITS|IMPLEMENTS]->(p:Symbol) \
+                 WHERE (p.name = '{escaped_name}' OR \
+                 EXISTS {{ MATCH (m:Symbol) WHERE m.name = '{escaped_name}' AND m.parent = p.id AND {in_view_member} }}) \
+                 AND {in_view} \
                  RETURN s.name LIMIT 1"
             );
             if let Ok(results) = group_registry.group_query(group_name, &inh_query, &build_registry)
@@ -409,8 +416,9 @@ pub fn review_with_group(
     let mut cross_repo_names: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for sym in &report.changed_symbols {
+        let in_view = crate::graph::scope::holds_by_token(&["s"]);
         let query = format!(
-            "MATCH (s:Symbol) WHERE s.name = '{}' RETURN s.name, s.file",
+            "MATCH (s:Symbol) WHERE s.name = '{}' AND {in_view} RETURN s.name, s.file",
             sym.name.replace('\'', "\\'")
         );
         if let Ok(results) = group_registry.group_query(group_name, &query, &build_registry) {
@@ -485,9 +493,11 @@ fn resolve_symbol_ids(backend: &dyn GraphBackend, symbols: &[ChangedSymbol]) -> 
     for sym in symbols {
         let escaped_name = sym.name.replace('\'', "\\'");
         let escaped_file = sym.file.replace('\'', "\\'");
+        let in_view = backend.scope().holds("s");
         let query = format!(
             "MATCH (s:Symbol) \
              WHERE s.name = '{escaped_name}' AND s.file ENDS WITH '{escaped_file}' \
+             AND {in_view} \
              RETURN s.id",
         );
         if let Ok(rows) = backend.raw_query(&query) {
@@ -521,10 +531,11 @@ fn find_api_surface_changes(
     for sym in symbols {
         let escaped_name = sym.name.replace('\'', "\\'");
         let escaped_file = sym.file.replace('\'', "\\'");
+        let in_view = backend.scope().holds("s");
         let query = format!(
             "MATCH (s:Symbol) \
              WHERE s.name = '{escaped_name}' AND s.file ENDS WITH '{escaped_file}' \
-             AND s.visibility = 'public' \
+             AND s.visibility = 'public' AND {in_view} \
              RETURN s.name",
         );
         if let Ok(rows) = backend.raw_query(&query) {
@@ -571,9 +582,10 @@ fn find_complexity_hotspots(
         .collect();
     let files_in = file_list.join(", ");
 
+    let in_view = backend.scope().holds("s");
     let query = format!(
         "MATCH (s:Symbol) \
-         WHERE s.file IN [{files_in}] AND s.complexity >= 10 \
+         WHERE s.file IN [{files_in}] AND s.complexity >= 10 AND {in_view} \
          RETURN s.name, s.file, s.complexity, s.id, s.kind \
          ORDER BY s.complexity DESC",
     );
@@ -881,12 +893,15 @@ fn find_dead_code_in_changed_files(
         .collect();
     let files_in = file_list.join(", ");
 
+    let in_view = backend.scope().holds("s");
+    let in_view_inbound = backend.scope().holds("inbound");
+    let in_view_subtype = backend.scope().holds_all(&["p", "sub"]);
     let query = format!(
         "MATCH (s:Symbol) \
-         WHERE s.file IN [{files_in}] \
+         WHERE s.file IN [{files_in}] AND {in_view} \
          AND s.kind IN ['Function', 'Method'] \
-         AND NOT EXISTS {{ MATCH ()-[:CALLS]->(s) }} \
-         AND NOT EXISTS {{ MATCH (p:Symbol)<-[:INHERITS|IMPLEMENTS]-() WHERE p.file = s.file AND p.kind IN ['Class', 'Interface', 'Trait'] }} \
+         AND NOT EXISTS {{ MATCH ()-[inbound:CALLS]->(s) WHERE {in_view_inbound} }} \
+         AND NOT EXISTS {{ MATCH (p:Symbol)<-[sub:INHERITS|IMPLEMENTS]-() WHERE p.file = s.file AND p.kind IN ['Class', 'Interface', 'Trait'] AND {in_view_subtype} }} \
          AND NOT s.name STARTS WITH 'test' \
          AND NOT s.name STARTS WITH 'Test' \
          AND NOT s.name = 'main' \
@@ -925,9 +940,10 @@ fn find_clones_in_changed_files(
         .collect();
     let files_in = file_list.join(", ");
 
+    let in_view = backend.scope().holds_all(&["a", "r"]);
     let query = format!(
         "MATCH (a:Symbol)-[r:SIMILAR_TO]->(b:Symbol) \
-         WHERE a.file IN [{files_in}] \
+         WHERE a.file IN [{files_in}] AND {in_view} \
          AND r.score >= 0.90 \
          RETURN a.name, a.file, b.name, b.file, r.score, a.id, b.id \
          ORDER BY r.score DESC \
@@ -1001,9 +1017,11 @@ fn find_consistency_issues(
         for sym in group {
             let escaped_name = sym.name.replace('\'', "\\'");
             let escaped_file = sym.file.replace('\'', "\\'");
+            let in_view = backend.scope().holds_all(&["s", "r"]);
             let query = format!(
-                "MATCH (s:Symbol)<-[:CALLS]-(c:Symbol) \
+                "MATCH (s:Symbol)<-[r:CALLS]-(c:Symbol) \
                  WHERE s.name = '{escaped_name}' AND s.file ENDS WITH '{escaped_file}' \
+                 AND {in_view} \
                  RETURN count(c)"
             );
             let count: usize = backend

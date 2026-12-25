@@ -1856,7 +1856,10 @@ fn graph_symbol_count(project_path: &Path) -> anyhow::Result<usize> {
         anyhow::bail!("no graph");
     }
     let observed = crate::graph::observe::ObservedGraph::open(project_path, &graph_path)?;
-    let rows = observed.with_query(|q| q.raw_query("MATCH (s:Symbol) RETURN count(s)"))??;
+    let rows = observed.with_query(|q| {
+        let in_view = q.scope().holds("s");
+        q.raw_query(&format!("MATCH (s:Symbol) WHERE {in_view} RETURN count(s)"))
+    })??;
     let n = rows
         .first()
         .and_then(|r| r.first())

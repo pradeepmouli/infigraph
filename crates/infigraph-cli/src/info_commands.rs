@@ -1396,7 +1396,10 @@ pub(crate) fn cmd_list_files(root: &Path, glob: Option<&str>) -> Result<()> {
     prism.init_read_only()?;
 
     let backend = prism.backend().context("graph not initialized")?;
-    let rows = backend.raw_query("MATCH (s:Symbol) RETURN DISTINCT s.file ORDER BY s.file")?;
+    let in_view = backend.scope().holds("s");
+    let rows = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view} RETURN DISTINCT s.file ORDER BY s.file"
+    ))?;
 
     if rows.is_empty() {
         println!("No files indexed. Run 'infigraph index' first.");

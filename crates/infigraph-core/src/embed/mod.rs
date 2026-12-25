@@ -1466,10 +1466,11 @@ pub fn update_embeddings_remote(
         .collect();
 
     // Fetch only symbols from changed files (or all on first index / full reindex)
+    let in_view = backend.scope().holds("s");
     let rows = if changed_files.is_empty() || existing_ids.is_empty() {
-        backend.raw_query(
-            "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.language, s.parameters, s.return_type",
-        )?
+        backend.raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name, s.kind, s.file, s.docstring, s.language, s.parameters, s.return_type"
+        ))?
     } else {
         let file_list = changed_files
             .iter()
@@ -1477,7 +1478,7 @@ pub fn update_embeddings_remote(
             .collect::<Vec<_>>()
             .join(", ");
         backend.raw_query(&format!(
-            "MATCH (s:Symbol) WHERE s.file IN [{}] \
+            "MATCH (s:Symbol) WHERE s.file IN [{}] AND {in_view} \
              RETURN s.id, s.name, s.kind, s.file, s.docstring, s.language, s.parameters, s.return_type",
             file_list
         ))?
@@ -1544,7 +1545,9 @@ pub fn update_embeddings_remote(
 
     // Clean up orphan embeddings — cheap ID-only query from Neo4j
     let valid_ids: std::collections::HashSet<String> = backend
-        .raw_query("MATCH (s:Symbol) RETURN s.id, s.file")?
+        .raw_query(&format!(
+            "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.file"
+        ))?
         .into_iter()
         .filter(|r| !ignored.skips(r.get(1).map_or("", String::as_str)))
         .filter_map(|r| r.into_iter().next())

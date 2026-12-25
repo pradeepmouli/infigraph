@@ -19,7 +19,7 @@ fn main() -> Result<()> {
 
     let store = GraphStore::open(&graph_path)?;
     let conn = store.connection()?;
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let out_dir = project_root.join(".infigraph/golden");
     if out_dir.exists() {
@@ -27,7 +27,7 @@ fn main() -> Result<()> {
     }
     std::fs::create_dir_all(&out_dir)?;
 
-    let stats = store.stats()?;
+    let stats = store.stats(infigraph_core::graph::Scope::SOLE)?;
     let mut manifest = Manifest {
         timestamp: chrono::Utc::now().to_rfc3339(),
         graph_symbols: stats.symbols as usize,
@@ -216,23 +216,29 @@ struct Samples {
 fn pick_samples<E: infigraph_core::graph::query_exec::QueryExec>(
     q: &GraphQuery<E>,
 ) -> Result<Samples> {
+    let in_view = q.scope().holds("s");
+    let in_view_inbound = q.scope().holds("inbound");
+    let in_view_calls = q.scope().holds_all(&["caller", "r"]);
+    let in_view_inherits = q.scope().holds_all(&["a", "r"]);
+
     // Top 5 most-called symbols
-    let top_called: Vec<Vec<String>> = q.raw_query(
-        "MATCH (caller:Symbol)-[:CALLS]->(target:Symbol) \
-         RETURN target.id, count(caller) AS cnt ORDER BY cnt DESC LIMIT 5",
-    )?;
+    let top_called: Vec<Vec<String>> = q.raw_query(&format!(
+        "MATCH (caller:Symbol)-[r:CALLS]->(target:Symbol) WHERE {in_view_calls} \
+         RETURN target.id, count(caller) AS cnt ORDER BY cnt DESC LIMIT 5"
+    ))?;
 
     // 3 symbols with zero callers (leaf nodes)
-    let zero_callers: Vec<Vec<String>> = q.raw_query(
-        "MATCH (s:Symbol) WHERE NOT EXISTS { MATCH (:Symbol)-[:CALLS]->(s) } \
-         AND s.kind IN ['Function','Method'] \
-         RETURN s.id ORDER BY s.id LIMIT 3",
-    )?;
+    let zero_callers: Vec<Vec<String>> = q.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE NOT EXISTS {{ MATCH (:Symbol)-[inbound:CALLS]->(s) WHERE {in_view_inbound} }} \
+         AND s.kind IN ['Function','Method'] AND {in_view} \
+         RETURN s.id ORDER BY s.id LIMIT 3"
+    ))?;
 
     // INHERITS participants
-    let inherits: Vec<Vec<String>> = q.raw_query(
-        "MATCH (a:Symbol)-[:INHERITS|IMPLEMENTS]->(b:Symbol) RETURN DISTINCT a.id, b.id",
-    )?;
+    let inherits: Vec<Vec<String>> = q.raw_query(&format!(
+        "MATCH (a:Symbol)-[r:INHERITS|IMPLEMENTS]->(b:Symbol) WHERE {in_view_inherits} \
+         RETURN DISTINCT a.id, b.id"
+    ))?;
 
     let mut symbol_ids: Vec<String> = Vec::new();
     for row in &top_called {

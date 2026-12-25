@@ -1,0 +1,352 @@
+//! The view a statement runs for.
+//!
+//! A graph can hold several views of one repository, one per linked worktree. Every row and
+//! every edge of the code graph carries `views`, a bit per view that holds it, and a
+//! statement keeps a row only when its own view's bit is set. [`Scope`] is that bit, and
+//! the one place the predicate text comes from.
+//!
+//! Today a store has one view, [`Scope::SOLE`], and every row has `views = 1`, so a scoped
+//! statement returns what the unscoped one did.
+//!
+//! # Where the predicate goes
+//!
+//! 1. A node found by scanning a label or by a property gets [`Scope::holds`].
+//! 2. An edge that can join two files, or that ends on a row a view owns by itself, gets
+//!    [`Scope::holds`] on the edge as well as on the node the statement starts from: every
+//!    `Symbol`-to-`Symbol` table, `IMPORTS`, `DEPENDS_ON`, `MEMBER_OF`, `EXTERNAL_CALL`,
+//!    `HAS_CONCERN`, `HAS_CONFIG` and the edge tables language plugins create. Name the
+//!    edge variable where it had none.
+//! 3. `CONTAINS`, `DEFINES` and `HAS_STATEMENT` need none when the end that belongs to one
+//!    file version (the `Symbol`, `Module`, `File` or `Statement`) is scoped. An edge that
+//!    leaves a `Folder` is scoped on its far end or on the edge: a folder outlives any one
+//!    file version, so its own bit says nothing about what it holds in this view.
+//! 4. A variable-length pattern gets [`Scope::each_hop`]. A filter on the end node alone
+//!    lets a path pass through another view's edge.
+//! 5. `OPTIONAL MATCH`, each `EXISTS` subquery and each branch of a `UNION` are scoped on
+//!    their own.
+//! 6. A delete or a `SET` is scoped like a read, and every `CREATE`, `MERGE` and bulk load
+//!    stamps `views` with [`Scope::bit`].
+//!
+//! Two invariants make rules 2 and 3 enough, and every writer keeps them: an edge that has
+//! a view's bit has both ends with that bit, and the rows of one file version always have
+//! the same bits.
+//!
+//! # Cypher a caller wrote
+//!
+//! The query tools run text this crate did not build. [`prepare_caller_cypher`] puts the
+//! view's bit where the text says [`VIEW_BIT_TOKEN`], and once a store holds a second view
+//! it refuses text without the token rather than answer across views.
+//!
+//! # A graph from before `views`
+//!
+//! A graph opened read-only is not migrated, so one written by an older build has no
+//! `views` column. It also has exactly one view, so its handles read with
+//! [`Scope::UNSCOPED`]: see `GraphStore::sole_scope`.
+//!
+//! `tests/scope_leak.rs` holds a second view in the same graph and fails when any read
+//! returns a row of it; `tests/scope_guard.rs` fails when a statement names a scoped table
+//! without the predicate.
+
+/// The most views one store can hold: `views` is an `INT64`, and bit 63 is its sign.
+pub const MAX_VIEWS: u8 = 62;
+
+/// The view a statement runs for. There is no default: a caller that has no scope cannot
+/// build a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Scope {
+    bit: i64,
+    /// False for a graph that has no `views` column: the predicates are then `true`.
+    filters: bool,
+}
+
+impl Scope {
+    /// The only view of a store that has one. Used wherever a second view cannot exist
+    /// yet.
+    pub const SOLE: Scope = Scope {
+        bit: 1,
+        filters: true,
+    };
+
+    /// The one view of a graph that has no `views` column: Neo4j, Cozo, and an embedded
+    /// graph from before the column that was opened read-only and so not migrated. Its
+    /// predicates are the literal `true` and its per-hop filter is empty, so a statement
+    /// built for any backend stays valid there. Such a graph has one view by construction,
+    /// which is why reading all of it leaks nothing.
+    ///
+    /// Not for a caller to pick: a handle gets it from the store it reads
+    /// (`GraphStore::sole_scope`, [`sole_scope_behind`]) or is a backend without the column.
+    #[doc(hidden)]
+    pub const UNSCOPED: Scope = Scope {
+        bit: 1,
+        filters: false,
+    };
+
+    /// The scope of view `number`, from 0 to 61.
+    pub fn of_view(number: u8) -> anyhow::Result<Scope> {
+        anyhow::ensure!(
+            number < MAX_VIEWS,
+            "view {number} does not exist: one graph holds at most {MAX_VIEWS} views, \
+             numbered 0 to {}",
+            MAX_VIEWS - 1
+        );
+        Ok(Scope {
+            bit: 1i64 << number,
+            filters: true,
+        })
+    }
+
+    /// The value of `views` on a row only this view holds, and the mask that tests for it.
+    pub fn bit(self) -> i64 {
+        self.bit
+    }
+
+    /// `(s.views & 4) <> 0` for one node or edge variable.
+    pub fn holds(self, var: &str) -> String {
+        if !self.filters {
+            return "true".to_string();
+        }
+        format!("({var}.views & {}) <> 0", self.bit)
+    }
+
+    /// [`holds`](Self::holds) for each variable, joined with ` AND `.
+    pub fn holds_all(self, vars: &[&str]) -> String {
+        vars.iter()
+            .map(|var| self.holds(var))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+
+    /// The per-hop filter of a variable-length pattern, to follow the range (or the `*`
+    /// of an unbounded one): `-[e:CALLS* 1..3 (r, n | WHERE (r.views & 4) <> 0)]->`.
+    /// It binds `r` and `n` for the hop, so a statement that uses it names nothing else so.
+    pub fn each_hop(self) -> String {
+        if !self.filters {
+            return String::new();
+        }
+        format!("(r, n | WHERE {})", self.holds("r"))
+    }
+}
+
+/// The scope of a handle on the graph behind `exec`, while a store has one view, for a
+/// handle that is not told which store it reads: [`Scope::SOLE`], or [`Scope::UNSCOPED`]
+/// when the graph was written before `views` and nothing has migrated it. `None` when the
+/// graph could not be asked.
+///
+/// A handle that opened the store itself asks the store (`GraphStore::sole_scope`). One
+/// that reads through the daemon cannot: the daemon may be of the build before `views`,
+/// kept running across an upgrade, serving a graph on which no scoped statement binds.
+pub fn sole_scope_behind(exec: &dyn super::query_exec::QueryExec) -> Option<Scope> {
+    let version = exec.query_rows("MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version");
+    match version {
+        Ok(rows) => {
+            let stamped = rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|v| v.trim_matches('"').parse::<i64>().ok())
+                .unwrap_or(0);
+            Some(if stamped >= super::schema::VIEWS_SINCE_SCHEMA {
+                Scope::SOLE
+            } else {
+                Scope::UNSCOPED
+            })
+        }
+        // No such table or column: a graph from before the schema was stamped at all.
+        Err(e) if format!("{e:#}").contains("Binder exception") => Some(Scope::UNSCOPED),
+        Err(_) => None,
+    }
+}
+
+/// What a caller writes where the view's bit goes: `WHERE (s.views & $view_bit) <> 0`.
+pub const VIEW_BIT_TOKEN: &str = "$view_bit";
+
+/// [`Scope::holds_all`] with [`VIEW_BIT_TOKEN`] for the bit, for text that runs on several
+/// graphs through [`prepare_caller_cypher`], each with its own scope.
+pub fn holds_by_token(vars: &[&str]) -> String {
+    vars.iter()
+        .map(|var| format!("({var}.views & {VIEW_BIT_TOKEN}) <> 0"))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// Cypher a caller wrote, ready to run for `scope` on a store that holds `views_in_store`
+/// views.
+///
+/// Every [`VIEW_BIT_TOKEN`] becomes the scope's bit. On a graph with no `views` column the
+/// whole test `(x.views & $view_bit) <> 0` becomes `true` instead, since the column it
+/// names does not exist there. With one view any text is accepted, as it always was. With
+/// more than one, text without the token is refused: this crate cannot tell which rows it
+/// meant, and answering across views is the failure the scope exists to prevent.
+pub fn prepare_caller_cypher(
+    cypher: &str,
+    scope: Scope,
+    views_in_store: usize,
+) -> anyhow::Result<String> {
+    if !cypher.contains(VIEW_BIT_TOKEN) {
+        anyhow::ensure!(
+            views_in_store <= 1,
+            "this graph holds {views_in_store} worktree views, so a query has to say which \
+             rows it reads: test every node and edge it names against {VIEW_BIT_TOKEN}, for \
+             example `MATCH (s:Symbol) WHERE (s.views & {VIEW_BIT_TOKEN}) <> 0 RETURN s.name`"
+        );
+        return Ok(cypher.to_string());
+    }
+    if scope.filters {
+        return Ok(cypher.replace(VIEW_BIT_TOKEN, &scope.bit.to_string()));
+    }
+    Ok(without_view_tests(cypher))
+}
+
+/// `cypher` with each `(x.views & $view_bit) <> 0` replaced by `true`. A token used any
+/// other way is replaced by the bit, and the engine reports the missing column.
+fn without_view_tests(cypher: &str) -> String {
+    let tail = format!(".views & {VIEW_BIT_TOKEN}) <> 0");
+    let mut out = String::with_capacity(cypher.len());
+    let mut rest = cypher;
+    while let Some(at) = rest.find(&tail) {
+        let head = &rest[..at];
+        let var_start = head
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(0, |i| i + 1);
+        if var_start > 0 && head[..var_start].ends_with('(') && var_start < head.len() {
+            out.push_str(&head[..var_start - 1]);
+            out.push_str("true");
+        } else {
+            out.push_str(head);
+            out.push_str(&tail.replace(VIEW_BIT_TOKEN, "1"));
+        }
+        rest = &rest[at + tail.len()..];
+    }
+    out.push_str(rest);
+    out.replace(VIEW_BIT_TOKEN, "1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn of_view_accepts_zero_to_sixty_one_and_refuses_sixty_two() {
+        assert_eq!(Scope::of_view(0).unwrap().bit(), 1);
+        assert_eq!(Scope::of_view(61).unwrap().bit(), 1i64 << 61);
+        let err = Scope::of_view(62).expect_err("bit 62 is past the last view");
+        assert!(err.to_string().contains("at most 62 views"), "{err}");
+        assert!(Scope::of_view(63).is_err(), "bit 63 is the sign");
+        assert!(Scope::of_view(255).is_err());
+    }
+
+    #[test]
+    fn every_view_has_its_own_bit() {
+        let mut seen = 0i64;
+        for number in 0..MAX_VIEWS {
+            let bit = Scope::of_view(number).unwrap().bit();
+            assert!(bit > 0, "view {number}");
+            assert_eq!(seen & bit, 0, "view {number} shares a bit");
+            seen |= bit;
+        }
+    }
+
+    #[test]
+    fn the_sole_view_is_view_zero() {
+        assert_eq!(Scope::SOLE.bit(), 1);
+        assert_eq!(Scope::SOLE, Scope::of_view(0).unwrap());
+    }
+
+    #[test]
+    fn holds_is_the_bit_test_on_one_variable() {
+        let view_two = Scope::of_view(2).unwrap();
+        assert_eq!(view_two.holds("s"), "(s.views & 4) <> 0");
+        assert_eq!(Scope::SOLE.holds("r"), "(r.views & 1) <> 0");
+    }
+
+    #[test]
+    fn holds_all_joins_with_and() {
+        let view_two = Scope::of_view(2).unwrap();
+        assert_eq!(
+            view_two.holds_all(&["a", "r"]),
+            "(a.views & 4) <> 0 AND (r.views & 4) <> 0"
+        );
+        assert_eq!(view_two.holds_all(&["a"]), view_two.holds("a"));
+    }
+
+    #[test]
+    fn a_backend_without_the_column_gets_predicates_that_filter_nothing() {
+        assert_eq!(Scope::UNSCOPED.holds("s"), "true");
+        assert_eq!(Scope::UNSCOPED.holds_all(&["a", "r"]), "true AND true");
+        assert_eq!(Scope::UNSCOPED.each_hop(), "");
+        assert_ne!(Scope::UNSCOPED, Scope::SOLE);
+    }
+
+    #[test]
+    fn each_hop_filters_the_edge_of_every_hop() {
+        let view_two = Scope::of_view(2).unwrap();
+        assert_eq!(view_two.each_hop(), "(r, n | WHERE (r.views & 4) <> 0)");
+    }
+
+    #[test]
+    fn a_caller_query_without_the_token_runs_as_written_at_one_view() {
+        let cypher = "MATCH (s:Symbol) RETURN s.name";
+        assert_eq!(
+            prepare_caller_cypher(cypher, Scope::SOLE, 1).unwrap(),
+            cypher
+        );
+        assert_eq!(
+            prepare_caller_cypher(cypher, Scope::SOLE, 0).unwrap(),
+            cypher
+        );
+    }
+
+    #[test]
+    fn a_caller_query_gets_the_bit_where_it_wrote_the_token() {
+        let view_two = Scope::of_view(2).unwrap();
+        let cypher = "MATCH (a:Symbol)-[r:CALLS]->(b) \
+                      WHERE (a.views & $view_bit) <> 0 AND (r.views & $view_bit) <> 0 RETURN b.id";
+        assert_eq!(
+            prepare_caller_cypher(cypher, view_two, 3).unwrap(),
+            "MATCH (a:Symbol)-[r:CALLS]->(b) \
+             WHERE (a.views & 4) <> 0 AND (r.views & 4) <> 0 RETURN b.id"
+        );
+    }
+
+    #[test]
+    fn a_caller_query_without_the_token_is_refused_at_two_views() {
+        let err = prepare_caller_cypher("MATCH (s:Symbol) RETURN s.name", Scope::SOLE, 2)
+            .expect_err("two views and no token");
+        let message = err.to_string();
+        assert!(message.contains("$view_bit"), "{message}");
+        assert!(message.contains("2 worktree views"), "{message}");
+        assert!(
+            message.contains("MATCH (s:Symbol) WHERE (s.views & $view_bit) <> 0"),
+            "the message shows an example: {message}"
+        );
+    }
+
+    #[test]
+    fn holds_by_token_is_what_prepare_turns_into_holds_all() {
+        let view_two = Scope::of_view(2).unwrap();
+        let text = format!("MATCH (t)<-[r]-(s) WHERE {}", holds_by_token(&["t", "r"]));
+        assert_eq!(
+            prepare_caller_cypher(&text, view_two, 2).unwrap(),
+            format!(
+                "MATCH (t)<-[r]-(s) WHERE {}",
+                view_two.holds_all(&["t", "r"])
+            )
+        );
+    }
+
+    #[test]
+    fn on_a_graph_without_the_column_a_token_test_becomes_true() {
+        let text = format!(
+            "MATCH (t)<-[r]-(s) WHERE t.name = 'x' AND {} RETURN s.id",
+            holds_by_token(&["t", "r"])
+        );
+        assert_eq!(
+            prepare_caller_cypher(&text, Scope::UNSCOPED, 1).unwrap(),
+            "MATCH (t)<-[r]-(s) WHERE t.name = 'x' AND true AND true RETURN s.id"
+        );
+        // A token used some other way still gets a number, never a dangling `$view_bit`.
+        assert_eq!(
+            prepare_caller_cypher("RETURN $view_bit", Scope::UNSCOPED, 1).unwrap(),
+            "RETURN 1"
+        );
+    }
+}

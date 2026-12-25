@@ -21,7 +21,7 @@ pub fn tool_query_graph(args: &Value) -> Result<String> {
 
     let backend = prism.backend().context("not initialized")?;
 
-    let rows = backend.raw_query(cypher)?;
+    let rows = backend.caller_query(cypher)?;
     let mut out = String::new();
     for row in &rows {
         out.push_str(&row.join(" | "));

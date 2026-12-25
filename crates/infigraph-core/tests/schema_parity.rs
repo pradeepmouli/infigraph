@@ -261,6 +261,11 @@ fn cozo_relation_name(ddl: &str) -> Option<String> {
     None
 }
 
+/// Columns only the embedded engine's schema has. `views` is the worktree scope
+/// (`graph::scope`): the embedded engine can hold several views of a repository in one
+/// graph, the Cozo backend holds one and needs no column to say so.
+const ENGINE_ONLY_COLUMNS: &[&str] = &["views"];
+
 /// Mapping from Kuzu node table names to their CozoDB equivalents.
 fn kuzu_to_cozo_table_name(kuzu: &str) -> &str {
     match kuzu {
@@ -302,6 +307,9 @@ fn test_node_table_column_parity() {
         };
 
         for col in &kuzu_columns {
+            if ENGINE_ONLY_COLUMNS.contains(&col.as_str()) {
+                continue;
+            }
             assert!(
                 cozo_columns.contains(col),
                 "Kuzu table '{kuzu_name}' has column '{col}' missing from CozoDB '{cozo_name}'. \
@@ -363,6 +371,9 @@ fn test_edge_column_parity() {
                 if col_lower == "from" || col_lower == "to" {
                     return None;
                 }
+                if ENGINE_ONLY_COLUMNS.contains(&col_lower.as_str()) {
+                    return None;
+                }
                 Some(col_lower)
             })
             .collect();
@@ -422,6 +433,9 @@ fn test_migrations_covered_in_cozo_base_schema() {
                 let table = parts[2].to_lowercase();
                 let column = parts[4].to_lowercase();
                 let cozo_table = kuzu_to_cozo_table_name(&table);
+                if ENGINE_ONLY_COLUMNS.contains(&column.as_str()) {
+                    continue;
+                }
                 if let Some(cols) = cozo_cols.get(cozo_table) {
                     assert!(
                         cols.contains(&column),

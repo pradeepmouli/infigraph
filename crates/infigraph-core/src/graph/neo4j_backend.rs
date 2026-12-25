@@ -647,6 +647,10 @@ fn replace_resolves_to_cypher() -> String {
 }
 
 impl GraphBackend for Neo4jBackend {
+    fn scope(&self) -> super::scope::Scope {
+        super::scope::Scope::UNSCOPED
+    }
+
     fn repo_filter(&self) -> Option<&str> {
         self.repo_filter.as_deref()
     }

@@ -632,7 +632,7 @@ mod tests {
                 .unwrap();
         }
         let store = crate::graph::GraphStore::open(&names::live(dir.path())).unwrap();
-        let rows = store.get_all_symbols().unwrap();
+        let rows = store.get_all_symbols(crate::graph::Scope::SOLE).unwrap();
         assert_eq!(rows.len(), 1, "the symbol came across the rename");
         assert!(!old.exists());
     }

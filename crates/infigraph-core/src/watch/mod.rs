@@ -406,8 +406,9 @@ fn get_cross_file_dependents(
     let escaped = rel_path.replace('\'', "\\'");
     let mut dependents = std::collections::HashSet::new();
 
+    let in_view_out = backend.scope().holds_all(&["a", "r"]);
     let q1 = format!(
-        "MATCH (a:Symbol)-[:CALLS]->(b:Symbol) WHERE a.file = '{escaped}' AND b.file <> '{escaped}' RETURN DISTINCT b.file"
+        "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE a.file = '{escaped}' AND b.file <> '{escaped}' AND {in_view_out} RETURN DISTINCT b.file"
     );
     if let Ok(result) = backend.raw_query(&q1) {
         for row in result {
@@ -417,8 +418,9 @@ fn get_cross_file_dependents(
         }
     }
 
+    let in_view_in = backend.scope().holds_all(&["b", "r"]);
     let q2 = format!(
-        "MATCH (a:Symbol)-[:CALLS]->(b:Symbol) WHERE b.file = '{escaped}' AND a.file <> '{escaped}' RETURN DISTINCT a.file"
+        "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE b.file = '{escaped}' AND a.file <> '{escaped}' AND {in_view_in} RETURN DISTINCT a.file"
     );
     if let Ok(result) = backend.raw_query(&q2) {
         for row in result {

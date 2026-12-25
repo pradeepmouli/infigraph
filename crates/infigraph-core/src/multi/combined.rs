@@ -15,6 +15,7 @@ use arrow::datatypes::DataType;
 use crate::graph::parquet_loader;
 use crate::graph::store::GraphStore;
 use crate::graph::GraphQuery;
+use crate::graph::Scope;
 use crate::ops::{begin_index_op, IndexOpOutcome};
 
 use super::Registry;
@@ -161,7 +162,10 @@ pub fn build_combined_graph(registry: &Registry, group_name: &str) -> Result<Com
         let _ = std::fs::remove_file(&mod_export);
 
         combined_conn
-            .query(&format!("COPY Module FROM '{}'", fwd(&mod_out)))
+            .query(&format!(
+                "COPY Module (id, name, file, language, content_hash, summary) FROM '{}'",
+                fwd(&mod_out)
+            ))
             .map_err(|e| anyhow::anyhow!("COPY Module FROM failed: {e}"))?;
         let _ = std::fs::remove_file(&mod_out);
 
@@ -187,7 +191,10 @@ pub fn build_combined_graph(registry: &Registry, group_name: &str) -> Result<Com
         let _ = std::fs::remove_file(&file_export);
 
         combined_conn
-            .query(&format!("COPY File FROM '{}'", fwd(&file_out)))
+            .query(&format!(
+                "COPY File (id, name, path, language, symbol_count) FROM '{}'",
+                fwd(&file_out)
+            ))
             .map_err(|e| anyhow::anyhow!("COPY File FROM failed: {e}"))?;
         let _ = std::fs::remove_file(&file_out);
 
@@ -231,7 +238,7 @@ pub fn build_combined_graph(registry: &Registry, group_name: &str) -> Result<Com
 
             if edge_count > 0 {
                 if let Err(e) =
-                    combined_conn.query(&format!("COPY {} FROM '{}'", edge_name, fwd(&edge_out)))
+                    combined_conn.query(&format!("COPY {} () FROM '{}'", edge_name, fwd(&edge_out)))
                 {
                     eprintln!("  warn: COPY {} FROM failed: {}", edge_name, e);
                 } else {
@@ -254,7 +261,10 @@ pub fn build_combined_graph(registry: &Registry, group_name: &str) -> Result<Com
                 let _ = std::fs::remove_file(&cs_export);
                 if cs_count > 0 {
                     if let Err(e) =
-                        combined_conn.query(&format!("COPY CALLS_SERVICE FROM '{}'", fwd(&cs_out)))
+                        combined_conn.query(&format!(
+                        "COPY CALLS_SERVICE (method, path, target_service, protocol, qualifier) FROM '{}'",
+                        fwd(&cs_out)
+                    ))
                     {
                         eprintln!("  warn: COPY CALLS_SERVICE FROM failed: {}", e);
                     } else {
@@ -451,7 +461,7 @@ pub fn prefix_edge_parquet(
 /// Run cross-repo call and inheritance resolution on the combined graph.
 fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Result<usize> {
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn);
+    let gq = GraphQuery::new(&conn, Scope::SOLE);
 
     // Build symbol map: qualified_key → [(id, file, kind)]
     // Key by module_stem::name to avoid false matches on bare names like "Settings"
@@ -526,8 +536,14 @@ fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Resu
             }
         }
         heritage_pairs.extend(pairs.iter().cloned());
-        let pairs =
-            crate::graph::store_util::absent_edges(&conn, table, "Symbol", "Symbol", pairs)?;
+        let pairs = crate::graph::store_util::absent_edges(
+            &conn,
+            table,
+            "Symbol",
+            "Symbol",
+            pairs,
+            Scope::SOLE,
+        )?;
         new_heritage += pairs.len();
         if !pairs.is_empty() {
             crate::graph::store_util::copy_edges_with_bad_record_retry(
@@ -537,6 +553,7 @@ fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Resu
                 "Symbol",
                 "Symbol",
                 &crate::graph::store_util::staging_parquet("infigraph_combined_heritage"),
+                Scope::SOLE,
             )?;
         }
     }
@@ -654,7 +671,7 @@ fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Resu
         let pq = std::env::temp_dir().join("ig_combined_cross_calls.parquet");
         parquet_loader::write_edge_parquet(&pq, &refs)?;
         if let Err(e) = conn.query(&format!(
-            "COPY CALLS FROM '{}'",
+            "COPY CALLS () FROM '{}'",
             pq.to_string_lossy().replace('\\', "/")
         )) {
             eprintln!("  warn: COPY cross-repo CALLS failed ({e}), using UNWIND");
@@ -778,7 +795,7 @@ fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Resu
             let pq = std::env::temp_dir().join("ig_combined_xsvc_calls.parquet");
             parquet_loader::write_edge_parquet(&pq, &refs)?;
             if let Err(e) = conn.query(&format!(
-                "COPY CALLS FROM '{}'",
+                "COPY CALLS () FROM '{}'",
                 pq.to_string_lossy().replace('\\', "/")
             )) {
                 eprintln!("  warn: COPY xsvc CALLS failed ({e}), using UNWIND");
@@ -901,7 +918,7 @@ fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Resu
                 let pq = std::env::temp_dir().join("ig_combined_pkg_calls.parquet");
                 parquet_loader::write_edge_parquet(&pq, &refs)?;
                 if let Err(e) = conn.query(&format!(
-                    "COPY CALLS FROM '{}'",
+                    "COPY CALLS () FROM '{}'",
                     pq.to_string_lossy().replace('\\', "/")
                 )) {
                     eprintln!("  warn: COPY pkg CALLS failed ({e}), using UNWIND");
@@ -1001,7 +1018,7 @@ fn wipe_combined_graph(group_name: &str) {
 pub fn combined_query(group_name: &str, cypher: &str) -> Result<Vec<Vec<String>>> {
     let store = open_combined_graph(group_name)?;
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn);
+    let gq = GraphQuery::new(&conn, Scope::SOLE);
     gq.raw_query(cypher)
 }
 
@@ -1096,7 +1113,7 @@ pub fn combined_search(
 
     let store = open_combined_graph(group_name)?;
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn);
+    let gq = GraphQuery::new(&conn, Scope::SOLE);
 
     let rows = gq.raw_query(
         "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.category",
@@ -1489,7 +1506,7 @@ pub fn combined_search_deep(
 
     let store = open_combined_graph(group_name)?;
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn);
+    let gq = GraphQuery::new(&conn, Scope::SOLE);
 
     let mut out = format!(
         "Deep search for '{}' in group '{}' ({} hits):\n\n",

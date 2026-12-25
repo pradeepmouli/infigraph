@@ -178,13 +178,14 @@ pub fn analyze(
 }
 
 fn load_symbols(backend: &dyn GraphBackend, target: Option<&str>) -> Result<Vec<SymbolInfo>> {
+    let in_view = backend.scope().holds("s");
     let query = if let Some(t) = target {
         format!(
-            "MATCH (s:Symbol) WHERE s.file CONTAINS '{}' RETURN s.id, s.name, s.kind, s.file, s.complexity, s.start_line, s.end_line ORDER BY s.file, s.start_line",
+            "MATCH (s:Symbol) WHERE s.file CONTAINS '{}' AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.complexity, s.start_line, s.end_line ORDER BY s.file, s.start_line",
             t.replace('\'', "\\'")
         )
     } else {
-        "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Class', 'Struct', 'Interface', 'Test'] RETURN s.id, s.name, s.kind, s.file, s.complexity, s.start_line, s.end_line ORDER BY s.file, s.start_line".to_string()
+        format!("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Class', 'Struct', 'Interface', 'Test'] AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.complexity, s.start_line, s.end_line ORDER BY s.file, s.start_line")
     };
 
     let rows = backend.raw_query(&query)?;
@@ -295,11 +296,12 @@ fn analyze_coupling(
         return Ok(());
     }
 
-    let fan_out_query = "MATCH (s:Symbol)-[:CALLS]->(t:Symbol) WHERE s.kind IN ['Function', 'Method'] RETURN s.id, count(DISTINCT t) ORDER BY count(DISTINCT t) DESC";
-    let fan_out_rows = backend.raw_query(fan_out_query)?;
+    let in_view = backend.scope().holds_all(&["s", "r"]);
+    let fan_out_query = format!("MATCH (s:Symbol)-[r:CALLS]->(t:Symbol) WHERE s.kind IN ['Function', 'Method'] AND {in_view} RETURN s.id, count(DISTINCT t) ORDER BY count(DISTINCT t) DESC");
+    let fan_out_rows = backend.raw_query(&fan_out_query)?;
 
-    let fan_in_query = "MATCH (s:Symbol)<-[:CALLS]-(t:Symbol) WHERE s.kind IN ['Function', 'Method'] RETURN s.id, count(DISTINCT t) ORDER BY count(DISTINCT t) DESC";
-    let fan_in_rows = backend.raw_query(fan_in_query)?;
+    let fan_in_query = format!("MATCH (s:Symbol)<-[r:CALLS]-(t:Symbol) WHERE s.kind IN ['Function', 'Method'] AND {in_view} RETURN s.id, count(DISTINCT t) ORDER BY count(DISTINCT t) DESC");
+    let fan_in_rows = backend.raw_query(&fan_in_query)?;
 
     let sym_lookup: HashMap<&str, &SymbolInfo> =
         symbols.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -432,9 +434,11 @@ fn analyze_dead_code(
     symbols: &[SymbolInfo],
     recs: &mut Vec<Recommendation>,
 ) -> Result<()> {
-    let rows = backend.raw_query(
-        "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND NOT EXISTS { MATCH ()-[:CALLS]->(s) } RETURN s.id, s.name, s.file",
-    )?;
+    let in_view = backend.scope().holds("s");
+    let in_view_inbound = backend.scope().holds("inbound");
+    let rows = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND {in_view} AND NOT EXISTS {{ MATCH ()-[inbound:CALLS]->(s) WHERE {in_view_inbound} }} RETURN s.id, s.name, s.file"
+    ))?;
 
     let entry_points = ["main", "__init__", "setUp", "tearDown", "setup", "teardown"];
     let target_files: HashMap<&str, bool> =

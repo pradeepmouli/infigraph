@@ -22,7 +22,7 @@ use super::normalize::{normalize, normalized_text};
 use super::sketch::sketch;
 use crate::degraded::{live, DegradedMode, CLONE_BODIES_PARTIAL};
 use crate::embed::{fnv1a64, EmbedProvider};
-use crate::graph::GraphBackend;
+use crate::graph::{GraphBackend, Scope};
 
 /// Cap on the text one body hands the embedder: a model embeds a bounded
 /// window anyway, and the sketch covers the whole body.
@@ -30,8 +30,13 @@ const MAX_EMBED_CHARS: usize = 4000;
 
 const BATCH: usize = 256;
 
-const SYMBOLS: &str = "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] \
-     RETURN s.id, s.file, s.start_line, s.end_line, s.language, s.signature_hash";
+fn symbols_query(scope: Scope) -> String {
+    let in_view = scope.holds("s");
+    format!(
+        "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND {in_view} \
+         RETURN s.id, s.file, s.start_line, s.end_line, s.language, s.signature_hash"
+    )
+}
 
 /// What one update did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -138,7 +143,7 @@ pub fn update_bodies(
     make_embedder: &dyn Fn() -> Box<dyn EmbedProvider>,
 ) -> Result<BuildReport> {
     let sidecar = root.join(".infigraph").join(BODIES_FILE);
-    let wanted = parse(backend.raw_query(SYMBOLS)?);
+    let wanted = parse(backend.raw_query(&symbols_query(backend.scope()))?);
     // Symbols with no body span are not described, and not counted missing.
     let (wanted, spanless): (Vec<Wanted>, Vec<Wanted>) = wanted
         .into_iter()

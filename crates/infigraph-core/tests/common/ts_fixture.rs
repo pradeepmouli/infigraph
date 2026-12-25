@@ -84,9 +84,17 @@ impl TsFixture {
         let pack = registry.for_extension(".ts").unwrap();
         let extracted = extract_file(file, &source, pack).unwrap();
         let store = GraphStore::open(&dir.path().join(names::STEM)).unwrap();
-        store.upsert_file(&extracted).unwrap();
+        store
+            .upsert_file(&extracted, infigraph_core::graph::Scope::SOLE)
+            .unwrap();
         if let Some(scip) = scip {
-            import_scip_index(&self.path(scip), &store, Some(dir.path())).unwrap();
+            import_scip_index(
+                &self.path(scip),
+                &store,
+                Some(dir.path()),
+                infigraph_core::graph::Scope::SOLE,
+            )
+            .unwrap();
         }
         let conn = store.connection().unwrap();
         let mut rows: Vec<(String, String)> = conn

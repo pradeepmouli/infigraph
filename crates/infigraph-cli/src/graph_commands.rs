@@ -17,7 +17,7 @@ pub(crate) fn cmd_query(root: &Path, cypher: &str) -> Result<()> {
     prism.init_read_only()?;
 
     let backend = prism.backend().context("graph not initialized")?;
-    let rows = backend.raw_query(cypher)?;
+    let rows = backend.caller_query(cypher)?;
     for row in &rows {
         println!("{}", row.join(" | "));
     }

@@ -1,4 +1,5 @@
 use crate::graph::gated::GatedConnection;
+use crate::graph::Scope;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -21,6 +22,7 @@ pub fn resolve_calls_incremental(
     store: &GraphStore,
     extractions: &[FileExtraction],
     learned_store: Option<&LearnedStore>,
+    scope: Scope,
 ) -> Result<ResolveStats> {
     if extractions.is_empty() {
         return Ok(ResolveStats {
@@ -49,14 +51,21 @@ pub fn resolve_calls_incremental(
 
     // Build global symbol table from full graph: name -> [(id, file, kind)]
     let mut symbol_map: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-    for (name, id, file, kind) in store.get_all_symbols()? {
+    for (name, id, file, kind) in store.get_all_symbols(scope)? {
         symbol_map.entry(name).or_default().push((id, file, kind));
     }
 
-    let mut stats =
-        write_resolved_calls(store, &conn, extractions, &symbol_map, learned_store, &lock)?;
-    stats.inherits_resolved = resolve_inherits(store, extractions, &symbol_map, &lock)?;
-    resolve_custom_edges(&conn, extractions, &symbol_map, &lock)?;
+    let mut stats = write_resolved_calls(
+        store,
+        &conn,
+        extractions,
+        &symbol_map,
+        learned_store,
+        &lock,
+        scope,
+    )?;
+    stats.inherits_resolved = resolve_inherits(store, extractions, &symbol_map, &lock, scope)?;
+    resolve_custom_edges(&conn, extractions, &symbol_map, &lock, scope)?;
     // R3.3.3: bump once per completed write, so sidecars built from a
     // now-stale generation can be detected rather than served.
     store.bump_ast_generation_conn(&conn, &lock)?;
@@ -78,6 +87,7 @@ pub fn resolve_calls(
     store: &GraphStore,
     extractions: &[FileExtraction],
     learned_store: Option<&LearnedStore>,
+    scope: Scope,
 ) -> Result<ResolveStats> {
     // Lock scope is intentionally wide: the symbol-map read below must be
     // snapshotted under the same lock as the edge writes that use it, or a
@@ -97,10 +107,17 @@ pub fn resolve_calls(
         }
     }
 
-    let mut stats =
-        write_resolved_calls(store, &conn, extractions, &symbol_map, learned_store, &lock)?;
-    stats.inherits_resolved = resolve_inherits(store, extractions, &symbol_map, &lock)?;
-    resolve_custom_edges(&conn, extractions, &symbol_map, &lock)?;
+    let mut stats = write_resolved_calls(
+        store,
+        &conn,
+        extractions,
+        &symbol_map,
+        learned_store,
+        &lock,
+        scope,
+    )?;
+    stats.inherits_resolved = resolve_inherits(store, extractions, &symbol_map, &lock, scope)?;
+    resolve_custom_edges(&conn, extractions, &symbol_map, &lock, scope)?;
     Ok(stats)
 }
 
@@ -121,6 +138,7 @@ fn resolve_custom_edges(
     extractions: &[FileExtraction],
     symbol_map: &HashMap<String, Vec<(String, String, String)>>,
     _witness: &WriteLock,
+    scope: Scope,
 ) -> Result<()> {
     let known_ids: std::collections::HashSet<&str> = symbol_map
         .values()
@@ -189,6 +207,7 @@ fn resolve_custom_edges(
                 "Symbol",
                 edge_name,
                 &pair_list.join(", "),
+                scope,
             ));
         }
     }
@@ -205,7 +224,10 @@ fn write_external_calls(
     external_calls: &[(String, String, String)],
     symbol_map: &HashMap<String, Vec<(String, String, String)>>,
     extractions: &[FileExtraction],
+    scope: Scope,
 ) {
+    let views = scope.bit();
+    let in_view = scope.holds("a");
     let mut known_ids: std::collections::HashSet<&str> = symbol_map
         .values()
         .flat_map(|v| v.iter().map(|(id, _, _)| id.as_str()))
@@ -245,10 +267,10 @@ fn write_external_calls(
         let _ = conn.query(&format!(
             "UNWIND [{}] AS r \
              MERGE (e:ExternalRef {{id: r.ref_id}}) \
-             ON CREATE SET e.qualifier = r.qualifier, e.method = r.method \
+             ON CREATE SET e.qualifier = r.qualifier, e.method = r.method, e.views = {views} \
              WITH r, e \
-             MATCH (a:Symbol) WHERE a.id = r.caller \
-             CREATE (a)-[:EXTERNAL_CALL]->(e)",
+             MATCH (a:Symbol) WHERE a.id = r.caller AND {in_view} \
+             CREATE (a)-[:EXTERNAL_CALL {{views: {views}}}]->(e)",
             rows.join(", ")
         ));
     }
@@ -860,6 +882,7 @@ fn write_resolved_calls(
     symbol_map: &HashMap<String, Vec<(String, String, String)>>,
     learned_store: Option<&LearnedStore>,
     _witness: &WriteLock,
+    scope: Scope,
 ) -> Result<ResolveStats> {
     let ResolvedCalls {
         pairs,
@@ -869,14 +892,17 @@ fn write_resolved_calls(
 
     // Only the edges the graph does not hold yet: a re-resolution of a file
     // whose edges were not deleted first would append every one again.
-    let pairs = crate::graph::store_util::absent_edges(conn, "CALLS", "Symbol", "Symbol", pairs)?;
+    let pairs =
+        crate::graph::store_util::absent_edges(conn, "CALLS", "Symbol", "Symbol", pairs, scope)?;
     if !pairs.is_empty() {
         let pq_path = staging_parquet("infigraph_resolve_calls");
-        copy_edges_with_bad_record_retry(store, "CALLS", pairs, "Symbol", "Symbol", &pq_path)?;
+        copy_edges_with_bad_record_retry(
+            store, "CALLS", pairs, "Symbol", "Symbol", &pq_path, scope,
+        )?;
     }
 
     if !external_calls.is_empty() {
-        write_external_calls(conn, &external_calls, symbol_map, extractions);
+        write_external_calls(conn, &external_calls, symbol_map, extractions, scope);
     }
 
     Ok(stats)
@@ -888,6 +914,7 @@ pub fn re_resolve_for_files(
     files: &[String],
     extractions: &[FileExtraction],
     learned_store: Option<&LearnedStore>,
+    scope: Scope,
 ) -> Result<ResolveStats> {
     if files.is_empty() || extractions.is_empty() {
         return Ok(ResolveStats {
@@ -923,10 +950,11 @@ pub fn re_resolve_for_files(
         }
     }
 
+    let in_view = scope.holds_all(&["a", "r"]);
     for file in files {
         for table in ["CALLS", "INHERITS", "IMPLEMENTS"] {
             conn.query(&format!(
-                "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) WHERE a.file = '{}' DELETE r",
+                "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) WHERE a.file = '{}' AND {in_view} DELETE r",
                 escape(file)
             ))
             .map_err(|e| anyhow::anyhow!("clearing {table} before resolution: {e}"))?;
@@ -934,7 +962,7 @@ pub fn re_resolve_for_files(
     }
 
     let mut symbol_map: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
-    for (name, id, file, kind) in store.get_all_symbols()? {
+    for (name, id, file, kind) in store.get_all_symbols(scope)? {
         symbol_map.entry(name).or_default().push((id, file, kind));
     }
 
@@ -945,8 +973,9 @@ pub fn re_resolve_for_files(
         &symbol_map,
         learned_store,
         &lock,
+        scope,
     )?;
-    stats.inherits_resolved = resolve_inherits(store, &filtered_owned, &symbol_map, &lock)?;
+    stats.inherits_resolved = resolve_inherits(store, &filtered_owned, &symbol_map, &lock, scope)?;
     // R3.3.3: bump once per completed write, so sidecars built from a
     // now-stale generation can be detected rather than served.
     store.bump_ast_generation_conn(&conn, &lock)?;

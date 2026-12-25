@@ -151,6 +151,7 @@ pub fn detect_cross_service_deps(
             Some(b) => b,
             None => continue,
         };
+        let in_view = backend.scope().holds("s");
 
         // Scope this repo's raw Cypher scans to its own namespace when running
         // against a shared (remote/Neo4j) graph — same org/repo stamp `index_group`
@@ -165,7 +166,7 @@ pub fn detect_cross_service_deps(
         // Find symbols with URL-like strings in docstrings or search source files
         let rows = backend.raw_query(
             &format!(
-                "MATCH (s:Symbol) WHERE s.docstring IS NOT NULL AND (s.docstring CONTAINS '/api/' OR s.docstring CONTAINS '/v1/' OR s.docstring CONTAINS '/v2/' OR s.docstring CONTAINS '/v3/' OR s.docstring CONTAINS 'http://' OR s.docstring CONTAINS 'https://'){} RETURN s.id, s.name, s.file, s.docstring",
+                "MATCH (s:Symbol) WHERE s.docstring IS NOT NULL AND (s.docstring CONTAINS '/api/' OR s.docstring CONTAINS '/v1/' OR s.docstring CONTAINS '/v2/' OR s.docstring CONTAINS '/v3/' OR s.docstring CONTAINS 'http://' OR s.docstring CONTAINS 'https://'){} AND {in_view} RETURN s.id, s.name, s.file, s.docstring",
                 ns_clause
             ),
         ).unwrap_or_default();
@@ -225,7 +226,7 @@ pub fn detect_cross_service_deps(
                         };
                         let escaped_file = lookup_file.replace('\'', "\\'");
                         let q = format!(
-                            "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
+                            "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} AND {in_view} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
                             escaped_file, line_num, line_num
                         );
                         backend
@@ -268,7 +269,7 @@ pub fn detect_cross_service_deps(
                 };
                 let escaped_file = lookup_file.replace('\'', "\\'");
                 let q = format!(
-                    "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
+                    "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} AND {in_view} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
                     escaped_file, line_num, line_num
                 );
                 backend
@@ -320,13 +321,14 @@ pub fn detect_cross_service_deps(
                     if let Ok(mut prism) = CodeIndex::open(&entry.path, LanguageRegistry::new()) {
                         if prism.init().is_ok() {
                             if let Some(backend) = prism.backend() {
+                                let in_view = backend.scope().holds("s");
                                 let lookup_file = match &ns {
                                     Some(n) => format!("{}/{}", n, file),
                                     None => file.clone(),
                                 };
                                 let escaped_file = lookup_file.replace('\'', "\\'");
                                 let q = format!(
-                                    "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
+                                    "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} AND {in_view} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
                                     escaped_file, line_num, line_num
                                 );
                                 backend
@@ -569,6 +571,7 @@ pub fn detect_cross_service_deps(
                     Some(b) => b,
                     None => continue,
                 };
+                let in_view = backend.scope().holds("s");
                 let ns = crate::multi::remote_namespace(&group.org, repo_name);
 
                 for (file, line_hint, svc_name) in stub_hits {
@@ -584,7 +587,7 @@ pub fn detect_cross_service_deps(
                         };
                         let escaped_file = lookup_file.replace('\'', "\\'");
                         let q = format!(
-                            "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
+                            "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} AND {in_view} RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
                             escaped_file, line_num, line_num
                         );
                         backend
@@ -601,7 +604,7 @@ pub fn detect_cross_service_deps(
                             // the CALLS_SERVICE edge at link time.
                             .or_else(|| {
                                 let fq = format!(
-                                    "MATCH (s:Symbol) WHERE s.file = '{}' RETURN s.id ORDER BY s.start_line ASC LIMIT 1",
+                                    "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view} RETURN s.id ORDER BY s.start_line ASC LIMIT 1",
                                     escaped_file
                                 );
                                 backend
@@ -755,6 +758,7 @@ pub fn link_cross_service_calls(
                 Some(b) => b,
                 None => continue,
             };
+            let in_view = backend.scope().holds("s");
 
             // Scan source files for import statements matching the package
             let import_hits =
@@ -763,7 +767,7 @@ pub fn link_cross_service_calls(
             for (file, line_num, _import_text) in &import_hits {
                 let escaped_file = file.replace('\'', "\\'");
                 let q = format!(
-                    "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} \
+                    "MATCH (s:Symbol) WHERE s.file = '{}' AND s.start_line <= {} AND s.end_line >= {} AND {in_view} \
                      RETURN s.id ORDER BY (s.end_line - s.start_line) ASC LIMIT 1",
                     escaped_file, line_num, line_num
                 );
@@ -775,7 +779,7 @@ pub fn link_cross_service_calls(
                     .or_else(|| {
                         // Fallback: find any symbol in the same file (module-level import)
                         let fallback_q = format!(
-                            "MATCH (s:Symbol) WHERE s.file = '{}' RETURN s.id ORDER BY s.start_line ASC LIMIT 1",
+                            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view} RETURN s.id ORDER BY s.start_line ASC LIMIT 1",
                             escaped_file
                         );
                         backend.raw_query(&fallback_q)

@@ -6,6 +6,7 @@ use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::DataType;
 
 use super::parquet_loader;
+use super::scope::Scope;
 use super::store::{GraphStore, WriteLock};
 use super::store_util::{
     copy_edges_with_bad_record_retry, escape, fwd_slash_path, staging_parquet,
@@ -16,10 +17,10 @@ use crate::model::{FileExtraction, RelationKind};
 impl GraphStore {
     /// Create Folder nodes and edges for a set of file paths in bulk.
     /// More efficient than per-file upsert_folder_hierarchy calls.
-    pub fn upsert_folders_bulk(&self, file_paths: &[&str]) -> Result<()> {
+    pub fn upsert_folders_bulk(&self, file_paths: &[&str], scope: Scope) -> Result<()> {
         let lock = self.write_lock()?;
         let conn = self.connection()?;
-        self.upsert_folders_bulk_conn(&conn, file_paths, &lock)
+        self.upsert_folders_bulk_conn(&conn, file_paths, &lock, scope)
     }
 
     pub fn upsert_folders_bulk_conn(
@@ -27,7 +28,9 @@ impl GraphStore {
         conn: &GatedConnection<'_>,
         file_paths: &[&str],
         _witness: &WriteLock,
+        scope: Scope,
     ) -> Result<()> {
+        let views = scope.bit();
         let mut all_folders: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for file_path in file_paths {
             let parts: Vec<&str> = file_path.rsplitn(2, '/').collect();
@@ -60,11 +63,13 @@ impl GraphStore {
                     ("id", DataType::Utf8),
                     ("name", DataType::Utf8),
                     ("path", DataType::Utf8),
+                    ("views", DataType::Int64),
                 ],
                 vec![
                     Arc::new(StringArray::from(ids)),
                     Arc::new(StringArray::from(names)),
                     Arc::new(StringArray::from(paths)),
+                    Arc::new(Int64Array::from(vec![views; all_folders.len()])),
                 ],
             )?;
         }
@@ -108,6 +113,7 @@ impl GraphStore {
         // fails while the table holds rows not yet checkpointed loses keys and leaves
         // rolled-back rows behind (lbug #1524/#1650, heap corruption): the incremental
         // path is the MERGE one, never a COPY that is expected to fail.
+        // Any view's folders: the COPY fails on a key another view already wrote.
         let folders_exist = conn
             .query("MATCH (f:Folder) RETURN f.id LIMIT 1")
             .map(|mut r| r.next().is_some())
@@ -115,7 +121,7 @@ impl GraphStore {
         let copy_ok = !folders_exist
             && conn
                 .query(&format!(
-                    "COPY Folder FROM '{}'",
+                    "COPY Folder (id, name, path, views) FROM '{}'",
                     fwd_slash_path(&folder_pq)
                 ))
                 .is_ok();
@@ -127,10 +133,10 @@ impl GraphStore {
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            parquet_loader::write_edge_parquet(&cf_pq, &cf_refs)?;
+            parquet_loader::write_scoped_edge_parquet(&cf_pq, &cf_refs, views)?;
             gate.tick()?;
             if let Err(e) = conn.query(&format!(
-                "COPY CONTAINS_FOLDER FROM '{}'",
+                "COPY CONTAINS_FOLDER (views) FROM '{}'",
                 fwd_slash_path(&cf_pq)
             )) {
                 eprintln!("warn: COPY CONTAINS_FOLDER failed ({e}), using UNWIND fallback");
@@ -141,6 +147,7 @@ impl GraphStore {
                     "CONTAINS_FOLDER",
                     "Folder",
                     "Folder",
+                    scope,
                 )?;
             }
             let _ = std::fs::remove_file(&cf_pq);
@@ -150,10 +157,10 @@ impl GraphStore {
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            parquet_loader::write_edge_parquet(&cfile_pq, &cfile_refs)?;
+            parquet_loader::write_scoped_edge_parquet(&cfile_pq, &cfile_refs, views)?;
             gate.tick()?;
             if let Err(e) = conn.query(&format!(
-                "COPY CONTAINS_FILE FROM '{}'",
+                "COPY CONTAINS_FILE (views) FROM '{}'",
                 fwd_slash_path(&cfile_pq)
             )) {
                 eprintln!("warn: COPY CONTAINS_FILE failed ({e}), using UNWIND fallback");
@@ -164,6 +171,7 @@ impl GraphStore {
                     "CONTAINS_FILE",
                     "Folder",
                     "File",
+                    scope,
                 )?;
             }
             let _ = std::fs::remove_file(&cfile_pq);
@@ -184,7 +192,7 @@ impl GraphStore {
                     })
                     .collect();
                 let _ = conn.query(&format!(
-                    "UNWIND [{}] AS f MERGE (d:Folder {{id: f.id}}) ON CREATE SET d.name = f.name, d.path = f.path ON MATCH SET d.name = f.name, d.path = f.path",
+                    "UNWIND [{}] AS f MERGE (d:Folder {{id: f.id}}) ON CREATE SET d.name = f.name, d.path = f.path, d.views = {views} ON MATCH SET d.name = f.name, d.path = f.path",
                     items.join(", ")
                 ));
             }
@@ -192,12 +200,28 @@ impl GraphStore {
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            unwind_edges_from_pairs(self, conn, &cf_refs, "CONTAINS_FOLDER", "Folder", "Folder")?;
+            unwind_edges_from_pairs(
+                self,
+                conn,
+                &cf_refs,
+                "CONTAINS_FOLDER",
+                "Folder",
+                "Folder",
+                scope,
+            )?;
             let cfile_refs: Vec<(&str, &str)> = cfile_pairs
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            unwind_edges_from_pairs(self, conn, &cfile_refs, "CONTAINS_FILE", "Folder", "File")?;
+            unwind_edges_from_pairs(
+                self,
+                conn,
+                &cfile_refs,
+                "CONTAINS_FILE",
+                "Folder",
+                "File",
+                scope,
+            )?;
         }
 
         let _ = std::fs::remove_file(&folder_pq);
@@ -206,13 +230,13 @@ impl GraphStore {
 
     /// Bulk write all extractions using COPY FROM Parquet -- binary format eliminates escaping issues.
     /// Used for --full index. Incremental index still uses upsert_file_conn_no_delete.
-    pub fn upsert_all_parquet(&self, extractions: &[FileExtraction]) -> Result<()> {
+    pub fn upsert_all_parquet(&self, extractions: &[FileExtraction], scope: Scope) -> Result<()> {
         if extractions.is_empty() {
             return Ok(());
         }
         let lock = self.write_lock()?;
         let conn = self.connection()?;
-        self.upsert_all_parquet_conn(&conn, extractions, &lock)
+        self.upsert_all_parquet_conn(&conn, extractions, &lock, scope)
     }
 
     pub fn upsert_all_parquet_conn(
@@ -220,10 +244,12 @@ impl GraphStore {
         conn: &GatedConnection<'_>,
         extractions: &[FileExtraction],
         _witness: &WriteLock,
+        scope: Scope,
     ) -> Result<()> {
         if extractions.is_empty() {
             return Ok(());
         }
+        let views = scope.bit();
 
         let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for e in extractions {
@@ -452,6 +478,7 @@ impl GraphStore {
                 ("language", DataType::Utf8),
                 ("content_hash", DataType::Utf8),
                 ("summary", DataType::Utf8),
+                ("views", DataType::Int64),
             ],
             vec![
                 Arc::new(StringArray::from(mod_ids)),
@@ -460,6 +487,7 @@ impl GraphStore {
                 Arc::new(StringArray::from(mod_langs)),
                 Arc::new(StringArray::from(mod_hashes)),
                 Arc::new(StringArray::from(mod_summaries)),
+                Arc::new(Int64Array::from(vec![views; extractions.len()])),
             ],
         )?;
 
@@ -472,6 +500,7 @@ impl GraphStore {
                 ("path", DataType::Utf8),
                 ("language", DataType::Utf8),
                 ("symbol_count", DataType::Int64),
+                ("views", DataType::Int64),
             ],
             vec![
                 Arc::new(StringArray::from(file_ids)),
@@ -479,10 +508,13 @@ impl GraphStore {
                 Arc::new(StringArray::from(file_paths)),
                 Arc::new(StringArray::from(file_langs)),
                 Arc::new(Int64Array::from(file_symcounts)),
+                Arc::new(Int64Array::from(vec![views; extractions.len()])),
             ],
         )?;
 
         let sym_pq = staging_parquet("infigraph_index_symbols");
+        let sym_views: Arc<dyn arrow::array::Array> =
+            Arc::new(Int64Array::from(vec![views; sym_ids.len()]));
         parquet_loader::write_node_parquet(
             &sym_pq,
             &[
@@ -502,6 +534,7 @@ impl GraphStore {
                 ("return_type", DataType::Utf8),
                 ("category", DataType::Utf8),
                 ("scip_id", DataType::Utf8),
+                ("views", DataType::Int64),
             ],
             vec![
                 Arc::new(StringArray::from(sym_ids)),
@@ -520,6 +553,7 @@ impl GraphStore {
                 Arc::new(StringArray::from(sym_return_types)),
                 Arc::new(StringArray::from(sym_categories)),
                 Arc::new(StringArray::from(sym_scip_ids)),
+                sym_views,
             ],
         )?;
 
@@ -538,19 +572,27 @@ impl GraphStore {
         // transaction that could roll them back.
         let mut gate = self.growth_gate(1);
         gate.tick()?;
-        conn.query(&format!("COPY Module FROM '{}'", fwd_slash_path(&mod_pq)))
-            .map_err(|e| anyhow::anyhow!("COPY Module failed: {e}"))?;
-        gate.tick()?;
-        conn.query(&format!("COPY File FROM '{}'", fwd_slash_path(&file_pq)))
-            .map_err(|e| anyhow::anyhow!("COPY File failed: {e}"))?;
+        conn.query(&format!(
+            "COPY Module (id, name, file, language, content_hash, summary, views) FROM '{}'",
+            fwd_slash_path(&mod_pq)
+        ))
+        .map_err(|e| anyhow::anyhow!("COPY Module failed: {e}"))?;
         gate.tick()?;
         conn.query(&format!(
-            "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, category, scip_id) FROM '{}'",
+            "COPY File (id, name, path, language, symbol_count, views) FROM '{}'",
+            fwd_slash_path(&file_pq)
+        ))
+        .map_err(|e| anyhow::anyhow!("COPY File failed: {e}"))?;
+        gate.tick()?;
+        conn.query(&format!(
+            "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, category, scip_id, views) FROM '{}'",
             fwd_slash_path(&sym_pq)
         )).map_err(|e| anyhow::anyhow!("COPY Symbol failed: {e}"))?;
 
         let stmt_pq = staging_parquet("infigraph_index_statements");
         if !stmt_ids.is_empty() {
+            let stmt_views: Arc<dyn arrow::array::Array> =
+                Arc::new(Int64Array::from(vec![views; stmt_ids.len()]));
             parquet_loader::write_node_parquet(
                 &stmt_pq,
                 &[
@@ -561,6 +603,7 @@ impl GraphStore {
                     ("end_line", DataType::Int64),
                     ("depth", DataType::Int64),
                     ("parent_symbol", DataType::Utf8),
+                    ("views", DataType::Int64),
                 ],
                 vec![
                     Arc::new(StringArray::from(stmt_ids)),
@@ -570,11 +613,12 @@ impl GraphStore {
                     Arc::new(Int64Array::from(stmt_elines)),
                     Arc::new(Int64Array::from(stmt_depths)),
                     Arc::new(StringArray::from(stmt_parents_sym)),
+                    stmt_views,
                 ],
             )?;
             gate.tick()?;
             conn.query(&format!(
-                "COPY Statement FROM '{}'",
+                "COPY Statement (id, kind, condition, start_line, end_line, depth, parent_symbol, views) FROM '{}'",
                 fwd_slash_path(&stmt_pq)
             ))
             .map_err(|e| anyhow::anyhow!("COPY Statement failed: {e}"))?;
@@ -607,6 +651,7 @@ impl GraphStore {
                 src_label,
                 dst_label,
                 &edge_pq,
+                scope,
             )?;
         }
 
@@ -624,6 +669,7 @@ impl GraphStore {
                 "Symbol",
                 "Symbol",
                 &edge_pq,
+                scope,
             )?;
         }
 

@@ -89,8 +89,11 @@ pub(crate) fn api_graph_data(params: &Value) -> Value {
                 None => return json!({"error": "not initialized"}),
             };
 
+            let in_view = backend.scope().holds("s");
             let nodes = backend
-                .raw_query("MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file")
+                .raw_query(&format!(
+                    "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.name, s.kind, s.file"
+                ))
                 .unwrap_or_default();
             let relationships = match backend.symbol_relationships() {
                 Ok(edges) => edges,

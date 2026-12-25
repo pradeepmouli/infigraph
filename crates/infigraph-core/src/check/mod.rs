@@ -282,8 +282,9 @@ fn run_security_check(root: &Path, cfg: &SecurityConfig) -> CheckResult {
 }
 
 fn run_complexity_check(backend: &dyn GraphBackend, cfg: &ComplexityConfig) -> CheckResult {
+    let in_view = backend.scope().holds("s");
     let query = format!(
-        "MATCH (s:Symbol) WHERE s.complexity >= {} \
+        "MATCH (s:Symbol) WHERE s.complexity >= {} AND {in_view} \
          AND (s.kind = 'Function' OR s.kind = 'Method') \
          RETURN s.name, s.file, s.complexity ORDER BY s.complexity DESC",
         cfg.threshold,
@@ -335,12 +336,18 @@ fn run_complexity_check(backend: &dyn GraphBackend, cfg: &ComplexityConfig) -> C
 }
 
 fn run_dead_code_check(backend: &dyn GraphBackend, cfg: &DeadCodeConfig) -> CheckResult {
-    let query = "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] \
-                 AND NOT EXISTS { MATCH ()-[:CALLS]->(s) } \
-                 AND NOT EXISTS { MATCH (p:Symbol)<-[:INHERITS|IMPLEMENTS]-() WHERE p.file = s.file AND p.kind IN ['Class', 'Interface', 'Trait'] } \
-                 RETURN s.name, s.kind, s.file ORDER BY s.file, s.name";
+    let scope = backend.scope();
+    let in_view = scope.holds("s");
+    let in_view_inbound = scope.holds("inbound");
+    let in_view_parent = scope.holds_all(&["p", "i"]);
+    let query = format!(
+        "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND {in_view} \
+         AND NOT EXISTS {{ MATCH ()-[inbound:CALLS]->(s) WHERE {in_view_inbound} }} \
+         AND NOT EXISTS {{ MATCH (p:Symbol)<-[i:INHERITS|IMPLEMENTS]-() WHERE p.file = s.file AND p.kind IN ['Class', 'Interface', 'Trait'] AND {in_view_parent} }} \
+         RETURN s.name, s.kind, s.file ORDER BY s.file, s.name"
+    );
 
-    let rows = match backend.raw_query(query) {
+    let rows = match backend.raw_query(&query) {
         Ok(r) => r,
         Err(e) => {
             return CheckResult {

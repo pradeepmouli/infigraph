@@ -94,7 +94,13 @@ fn import_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
     };
     let path = dir.path().join("index.scip");
     std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
-    import_scip_index(&path, &store, Some(dir.path())).unwrap();
+    import_scip_index(
+        &path,
+        &store,
+        Some(dir.path()),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     drop(store);
     (dir, graph)
 }
@@ -171,7 +177,13 @@ fn a_tree_sitter_call_edge_survives_a_replay() {
             "MATCH (a:Symbol {{id: '{MAKE}'}}), (b:Symbol {{id: '{POINT}'}}) CREATE (a)-[:CALLS]->(b)"
         ))
         .unwrap();
-    import_scip_index(&dir.path().join("index.scip"), &store, Some(dir.path())).unwrap();
+    import_scip_index(
+        &dir.path().join("index.scip"),
+        &store,
+        Some(dir.path()),
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
     drop(store);
 
     let backend = KuzuBackend::open(&graph).unwrap();

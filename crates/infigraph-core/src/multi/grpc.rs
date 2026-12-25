@@ -9,8 +9,11 @@ use crate::graph::GraphBackend;
 /// per RPC endpoint with kind=GrpcService.
 pub fn extract_grpc_contracts(backend: &dyn GraphBackend) -> Vec<super::Contract> {
     // Find services in .proto files
-    let query = "MATCH (s:Symbol) WHERE s.kind = 'Class' AND s.file ENDS WITH '.proto' RETURN s.name, s.file, s.id";
-    let services = match backend.raw_query(query) {
+    let in_view = backend.scope().holds("s");
+    let query = format!(
+        "MATCH (s:Symbol) WHERE s.kind = 'Class' AND s.file ENDS WITH '.proto' AND {in_view} RETURN s.name, s.file, s.id"
+    );
+    let services = match backend.raw_query(&query) {
         Ok(r) => r,
         Err(_) => return vec![],
     };
@@ -28,7 +31,7 @@ pub fn extract_grpc_contracts(backend: &dyn GraphBackend) -> Vec<super::Contract
         // service's qualified id ("{file}::{ServiceName}", set via find_parent_class),
         // NOT the bare service name — match on the id.
         let rpc_query = format!(
-            "MATCH (s:Symbol) WHERE s.kind = 'Method' AND s.file = '{}' AND s.parent = '{}' RETURN s.name, s.id",
+            "MATCH (s:Symbol) WHERE s.kind = 'Method' AND s.file = '{}' AND s.parent = '{}' AND {in_view} RETURN s.name, s.id",
             svc_file.replace('\'', "\\'"),
             svc_id.replace('\'', "\\'"),
         );
@@ -73,6 +76,7 @@ pub fn detect_grpc_clients(
         .map(|c| c.service.as_str())
         .collect();
 
+    let in_view = backend.scope().holds("s");
     let mut deps = Vec::new();
 
     for svc_name in &svc_names {
@@ -86,7 +90,7 @@ pub fn detect_grpc_clients(
 
         for pattern in &patterns {
             let query = format!(
-                "MATCH (s:Symbol) WHERE s.name CONTAINS '{}' AND NOT s.file ENDS WITH '.proto' RETURN s.name, s.file, s.id",
+                "MATCH (s:Symbol) WHERE s.name CONTAINS '{}' AND NOT s.file ENDS WITH '.proto' AND {in_view} RETURN s.name, s.file, s.id",
                 pattern.replace('\'', "\\'"),
             );
             if let Ok(rows) = backend.raw_query(&query) {

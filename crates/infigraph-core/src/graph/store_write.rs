@@ -5,6 +5,7 @@ use super::scip_carry::ScipCarry;
 use anyhow::{Context, Result};
 
 use super::schema::ensure_custom_edge_table;
+use super::scope::Scope;
 use super::store::{GraphStore, WriteLock};
 use super::store_util::{escape, IncomingEdges};
 use crate::model::{FileExtraction, RelationKind};
@@ -12,7 +13,9 @@ use crate::model::{FileExtraction, RelationKind};
 impl GraphStore {
     /// Insert a file extraction into the graph.
     /// Removes old data for the file first (incremental update).
-    pub fn upsert_file(&self, extraction: &FileExtraction) -> Result<()> {
+    ///
+    /// The rows it removes are `scope`'s, and the rows it writes carry `scope`'s bit.
+    pub fn upsert_file(&self, extraction: &FileExtraction, scope: Scope) -> Result<()> {
         let lock = self.write_lock()?;
 
         // Preflight disk headroom before any COPY/UNWIND write (see
@@ -39,7 +42,7 @@ impl GraphStore {
 
         let _phase = crate::write_phase::enter(&"index-file: upsert", 1);
         let conn = self.connection()?;
-        self.upsert_file_conn(&conn, extraction, &lock)?;
+        self.upsert_file_conn(&conn, extraction, &lock, scope)?;
         self.bump_ast_generation_conn(&conn, &lock)?;
         if let Some(dir) = self.db_dir() {
             super::store_util::stamp_healthy_graph_size_if_unset(
@@ -55,25 +58,29 @@ impl GraphStore {
         conn: &GatedConnection<'_>,
         extraction: &FileExtraction,
         witness: &WriteLock,
+        scope: Scope,
     ) -> Result<()> {
         // Edges into this file's symbols from other files die with the
         // DETACH DELETE below and are not re-extracted, so read them first.
-        let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()])?;
-        let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction))?;
+        let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()], scope)?;
+        let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction), scope)?;
         // Remove old symbols for this file
+        let in_view = scope.holds("s");
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' DETACH DELETE s",
+            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view} DETACH DELETE s",
             escape(&extraction.file)
         ));
+        let in_view = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file = '{}' DETACH DELETE m",
+            "MATCH (m:Module) WHERE m.file = '{}' AND {in_view} DETACH DELETE m",
             escape(&extraction.file)
         ));
+        let in_view = scope.holds("f");
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.id = '{}' DETACH DELETE f",
+            "MATCH (f:File) WHERE f.id = '{}' AND {in_view} DETACH DELETE f",
             escape(&extraction.file)
         ));
-        self.upsert_file_conn_no_delete(conn, extraction, witness)?;
+        self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
         scip.restore(conn)?;
         incoming.restore(conn)
     }
@@ -83,7 +90,9 @@ impl GraphStore {
         conn: &GatedConnection<'_>,
         extraction: &FileExtraction,
         _witness: &WriteLock,
+        scope: Scope,
     ) -> Result<()> {
+        let views = scope.bit();
         // Insert module node
         let module_id = &extraction.file;
         let module_name = extraction
@@ -92,7 +101,7 @@ impl GraphStore {
             .map(|(_, f)| f)
             .unwrap_or(&extraction.file);
         let insert_module = format!(
-            "CREATE (m:Module {{id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}'}})",
+            "CREATE (m:Module {{id: '{}', name: '{}', file: '{}', language: '{}', content_hash: '{}', views: {views}}})",
             escape(module_id),
             escape(module_name),
             escape(&extraction.file),
@@ -110,7 +119,7 @@ impl GraphStore {
             .unwrap_or(&extraction.file);
         let symbol_count = extraction.symbols.len() as i32;
         let insert_file = format!(
-            "CREATE (f:File {{id: '{}', name: '{}', path: '{}', language: '{}', symbol_count: {}}})",
+            "CREATE (f:File {{id: '{}', name: '{}', path: '{}', language: '{}', symbol_count: {}, views: {views}}})",
             escape(&extraction.file),
             escape(file_name),
             escape(&extraction.file),
@@ -146,7 +155,7 @@ impl GraphStore {
                 )
             }).collect();
             let batch_insert = format!(
-                "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category}})",
+                "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.start_line, end_line: s.end_line, signature_hash: s.signature_hash, language: s.language, visibility: s.visibility, parent: s.parent, docstring: s.docstring, complexity: s.complexity, parameters: s.parameters, return_type: s.return_type, category: s.category, views: {views}}})",
                 sym_rows.join(", ")
             );
             conn.query(&batch_insert)
@@ -164,6 +173,7 @@ impl GraphStore {
                 "CONTAINS",
                 &escape(module_id),
                 &sym_ids.join(", "),
+                scope,
             );
             let _ = conn.query(&contains_batch);
 
@@ -174,6 +184,7 @@ impl GraphStore {
                 "DEFINES",
                 &escape(&extraction.file),
                 &sym_ids.join(", "),
+                scope,
             );
             let _ = conn.query(&defines_batch);
         }
@@ -223,12 +234,23 @@ impl GraphStore {
             ("READS", &reads_pairs),
             ("WRITES", &writes_pairs),
         ] {
-            super::store_util::write_absent_edges(conn, "Symbol", "Symbol", rel_type, pairs)?;
+            super::store_util::write_absent_edges(
+                conn, "Symbol", "Symbol", rel_type, pairs, scope,
+            )?;
         }
-        super::store_util::write_absent_edges(conn, "Module", "Module", "IMPORTS", &imports_pairs)?;
+        super::store_util::write_absent_edges(
+            conn,
+            "Module",
+            "Module",
+            "IMPORTS",
+            &imports_pairs,
+            scope,
+        )?;
         for (edge_name, pairs) in &custom_pairs {
             let _ = ensure_custom_edge_table(conn, edge_name);
-            super::store_util::write_absent_edges(conn, "Symbol", "Symbol", edge_name, pairs)?;
+            super::store_util::write_absent_edges(
+                conn, "Symbol", "Symbol", edge_name, pairs, scope,
+            )?;
         }
 
         // Insert Statement nodes + HAS_STATEMENT edges
@@ -241,7 +263,7 @@ impl GraphStore {
                 )
             }).collect();
             let _ = conn.query(&format!(
-                "UNWIND [{}] AS s CREATE (:Statement {{id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol}})",
+                "UNWIND [{}] AS s CREATE (:Statement {{id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol, views: {views}}})",
                 stmt_rows.join(", ")
             ));
 
@@ -261,6 +283,7 @@ impl GraphStore {
                 "Statement",
                 "HAS_STATEMENT",
                 &edge_rows.join(", "),
+                scope,
             ));
         }
 
@@ -270,7 +293,17 @@ impl GraphStore {
     /// Create Folder nodes for each ancestor directory and wire up
     /// CONTAINS_FOLDER (parent -> child) and CONTAINS_FILE (leaf folder -> file) edges.
     #[allow(dead_code)]
-    fn upsert_folder_hierarchy(&self, conn: &GatedConnection<'_>, file_path: &str) -> Result<()> {
+    fn upsert_folder_hierarchy(
+        &self,
+        conn: &GatedConnection<'_>,
+        file_path: &str,
+        scope: Scope,
+    ) -> Result<()> {
+        let views = scope.bit();
+        let in_view_d = scope.holds("d");
+        let in_view_p = scope.holds("p");
+        let in_view_c = scope.holds("c");
+        let in_view_f = scope.holds("f");
         // Split the file path into components: "src/graph/store.rs" -> ["src", "graph"]
         let parts: Vec<&str> = file_path.rsplitn(2, '/').collect();
         let dir_path = if parts.len() == 2 {
@@ -293,12 +326,15 @@ impl GraphStore {
                 .rsplit_once('/')
                 .map(|(_, n)| n)
                 .unwrap_or(folder_path);
-            let merge_folder = format!("MERGE (d:Folder {{id: '{}'}})", escape(folder_path),);
+            let merge_folder = format!(
+                "MERGE (d:Folder {{id: '{}'}}) ON CREATE SET d.views = {views}",
+                escape(folder_path),
+            );
             // Try MERGE first; if Kuzu doesn't support MERGE, fall back to conditional create
             if conn.query(&merge_folder).is_err() {
                 // Check if it already exists
                 let check = format!(
-                    "MATCH (d:Folder) WHERE d.id = '{}' RETURN d.id",
+                    "MATCH (d:Folder) WHERE d.id = '{}' AND {in_view_d} RETURN d.id",
                     escape(folder_path)
                 );
                 let mut result = conn
@@ -306,7 +342,7 @@ impl GraphStore {
                     .map_err(|e| anyhow::anyhow!("folder check failed: {e}"))?;
                 if result.next().is_none() {
                     let create = format!(
-                        "CREATE (d:Folder {{id: '{}', name: '{}', path: '{}'}})",
+                        "CREATE (d:Folder {{id: '{}', name: '{}', path: '{}', views: {views}}})",
                         escape(folder_path),
                         escape(folder_name),
                         escape(folder_path),
@@ -316,7 +352,7 @@ impl GraphStore {
             } else {
                 // MERGE succeeded but may not have set name/path; update them
                 let update = format!(
-                    "MATCH (d:Folder) WHERE d.id = '{}' SET d.name = '{}', d.path = '{}'",
+                    "MATCH (d:Folder) WHERE d.id = '{}' AND {in_view_d} SET d.name = '{}', d.path = '{}'",
                     escape(folder_path),
                     escape(folder_name),
                     escape(folder_path),
@@ -331,7 +367,7 @@ impl GraphStore {
             let child = &folder_paths[i];
             // Check if edge already exists
             let check_edge = format!(
-                "MATCH (p:Folder)-[:CONTAINS_FOLDER]->(c:Folder) WHERE p.id = '{}' AND c.id = '{}' RETURN p.id",
+                "MATCH (p:Folder)-[:CONTAINS_FOLDER]->(c:Folder) WHERE p.id = '{}' AND c.id = '{}' AND {in_view_p} RETURN p.id",
                 escape(parent),
                 escape(child),
             );
@@ -340,7 +376,7 @@ impl GraphStore {
                 .map_err(|e| anyhow::anyhow!("edge check failed: {e}"))?;
             if result.next().is_none() {
                 let create_edge = format!(
-                    "MATCH (p:Folder), (c:Folder) WHERE p.id = '{}' AND c.id = '{}' CREATE (p)-[:CONTAINS_FOLDER]->(c)",
+                    "MATCH (p:Folder), (c:Folder) WHERE p.id = '{}' AND c.id = '{}' AND {in_view_p} AND {in_view_c} CREATE (p)-[:CONTAINS_FOLDER {{views: {views}}}]->(c)",
                     escape(parent),
                     escape(child),
                 );
@@ -351,7 +387,7 @@ impl GraphStore {
         // Create CONTAINS_FILE edge from leaf folder to File node
         if let Some(leaf_folder) = folder_paths.last() {
             let check_edge = format!(
-                "MATCH (d:Folder)-[:CONTAINS_FILE]->(f:File) WHERE d.id = '{}' AND f.id = '{}' RETURN d.id",
+                "MATCH (d:Folder)-[:CONTAINS_FILE]->(f:File) WHERE d.id = '{}' AND f.id = '{}' AND {in_view_d} RETURN d.id",
                 escape(leaf_folder),
                 escape(file_path),
             );
@@ -360,7 +396,7 @@ impl GraphStore {
                 .map_err(|e| anyhow::anyhow!("edge check failed: {e}"))?;
             if result.next().is_none() {
                 let create_edge = format!(
-                    "MATCH (d:Folder), (f:File) WHERE d.id = '{}' AND f.id = '{}' CREATE (d)-[:CONTAINS_FILE]->(f)",
+                    "MATCH (d:Folder), (f:File) WHERE d.id = '{}' AND f.id = '{}' AND {in_view_d} AND {in_view_f} CREATE (d)-[:CONTAINS_FILE {{views: {views}}}]->(f)",
                     escape(leaf_folder),
                     escape(file_path),
                 );

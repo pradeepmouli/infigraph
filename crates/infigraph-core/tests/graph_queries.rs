@@ -129,7 +129,7 @@ fn get_file_deps_keeps_a_quote_that_is_part_of_the_file_name() {
     ))
     .expect("create IMPORTS edge");
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let deps = q.get_file_deps(plain).expect("get_file_deps");
 
     assert_eq!(
@@ -317,7 +317,12 @@ fn setup() -> TestGraph {
         let conn = tg.store.connection().expect("connection");
         let lock = tg.store.write_lock().expect("lock");
         tg.store
-            .upsert_all_bulk(&conn, &fixture_extractions(), &lock)
+            .upsert_all_bulk(
+                &conn,
+                &fixture_extractions(),
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .expect("bulk insert");
     }
     tg
@@ -329,7 +334,7 @@ fn setup() -> TestGraph {
 fn test_symbols_in_file() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let rows = q.symbols_in_file("src/main.py").unwrap();
     assert_eq!(rows.len(), 2);
@@ -343,7 +348,7 @@ fn test_symbols_in_file() {
 fn test_symbols_in_file_empty() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let rows = q.symbols_in_file("nonexistent.py").unwrap();
     assert!(rows.is_empty());
@@ -353,7 +358,7 @@ fn test_symbols_in_file_empty() {
 fn test_callers_of() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let callers = q.callers_of("src/main.py::helper").unwrap();
     assert_eq!(callers.len(), 2, "main + test_helper both call helper");
@@ -365,7 +370,7 @@ fn test_callers_of() {
 fn test_callees_of() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let callees = q.callees_of("src/main.py::main").unwrap();
     assert_eq!(callees.len(), 2);
@@ -378,7 +383,7 @@ fn test_callees_of() {
 fn test_callers_callees_empty() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let callers = q.callers_of("nonexistent::sym").unwrap();
     assert!(callers.is_empty());
@@ -390,7 +395,7 @@ fn test_callers_callees_empty() {
 fn test_branches_of() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let branches = q.branches_of("src/main.py::main").unwrap();
     assert_eq!(branches.len(), 3);
@@ -405,7 +410,7 @@ fn test_branches_of() {
 fn test_branches_of_empty() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let branches = q.branches_of("src/models.py::do_work").unwrap();
     assert!(branches.is_empty());
@@ -415,7 +420,7 @@ fn test_branches_of_empty() {
 fn test_transitive_impact() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     // validate is called by process (depth 1) and process is called by main (depth 2)
     let impact = q.transitive_impact("src/lib.py::validate", 3).unwrap();
@@ -434,7 +439,7 @@ fn test_transitive_impact() {
 fn test_transitive_impact_depth_1() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let impact = q.transitive_impact("src/main.py::helper", 1).unwrap();
     let ids: Vec<&str> = impact.iter().map(|r| r.id.as_str()).collect();
@@ -448,7 +453,7 @@ fn test_transitive_impact_depth_1() {
 fn test_find_symbol_by_id() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let detail = q.find_symbol_by_id("src/lib.py::process").unwrap();
     assert!(detail.is_some());
@@ -463,7 +468,7 @@ fn test_find_symbol_by_id() {
 fn test_find_symbol_by_id_missing() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let detail = q.find_symbol_by_id("nonexistent::sym").unwrap();
     assert!(detail.is_none());
@@ -473,7 +478,7 @@ fn test_find_symbol_by_id_missing() {
 fn test_symbols_in_range() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let rows = q.symbols_in_range("src/main.py", 1, 10).unwrap();
     assert!(rows.iter().any(|r| r.name == "main"));
@@ -489,7 +494,7 @@ fn test_symbols_in_range() {
 fn test_find_all_references() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let refs = q.find_all_references("src/main.py::helper").unwrap();
     assert_eq!(refs.len(), 2, "main + test_helper both reference helper");
@@ -505,7 +510,7 @@ fn test_find_all_references() {
 fn test_get_api_surface() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let api = q.get_api_surface().unwrap();
     assert!(!api.is_empty());
@@ -583,7 +588,7 @@ fn test_get_api_surface_filtered_excludes_test_symbols() {
 fn test_get_file_deps() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let deps = q.get_file_deps("src/lib.py").unwrap();
     assert!(deps.imports.contains(&"src/main.py".to_string()));
@@ -596,7 +601,7 @@ fn test_get_file_deps() {
 fn test_get_type_hierarchy() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let hier = q.get_type_hierarchy("src/lib.py::BaseClass", 3).unwrap();
     assert_eq!(hier.root_name, "BaseClass");
@@ -613,7 +618,10 @@ fn test_derive_tested_by_and_coverage() {
     let tg = setup();
 
     // Derive edges (store-level method)
-    let count = tg.store.derive_tested_by_edges().unwrap();
+    let count = tg
+        .store
+        .derive_tested_by_edges(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     assert!(
         count >= 2,
         "expected at least 2 TESTED_BY edges, got {count}"
@@ -621,7 +629,7 @@ fn test_derive_tested_by_and_coverage() {
 
     // Query coverage
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let cov = q.get_test_coverage().unwrap();
     assert!(cov.covered_count >= 2, "main and helper should be covered");
     assert!(cov.uncovered_count > 0, "some symbols should be uncovered");
@@ -632,18 +640,26 @@ fn test_derive_tested_by_and_coverage() {
 fn test_derive_tested_by_idempotent() {
     let tg = setup();
 
-    let count1 = tg.store.derive_tested_by_edges().unwrap();
-    let count2 = tg.store.derive_tested_by_edges().unwrap();
+    let count1 = tg
+        .store
+        .derive_tested_by_edges(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
+    let count2 = tg
+        .store
+        .derive_tested_by_edges(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     assert_eq!(count1, count2, "re-deriving should produce same count");
 }
 
 #[test]
 fn test_generate_test_context() {
     let tg = setup();
-    tg.store.derive_tested_by_edges().unwrap();
+    tg.store
+        .derive_tested_by_edges(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let ctx = q.generate_test_context(None, 10, None).unwrap();
     assert!(!ctx.targets.is_empty(), "should have untested targets");
     for t in &ctx.targets {
@@ -654,10 +670,12 @@ fn test_generate_test_context() {
 #[test]
 fn test_generate_test_context_file_filter() {
     let tg = setup();
-    tg.store.derive_tested_by_edges().unwrap();
+    tg.store
+        .derive_tested_by_edges(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let ctx = q.generate_test_context(Some("models"), 10, None).unwrap();
     for t in &ctx.targets {
         assert!(
@@ -671,7 +689,7 @@ fn test_generate_test_context_file_filter() {
 fn test_detect_test_framework() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     // Our test fixtures have @pytest in docstring
     let ctx = q.generate_test_context(None, 1, None).unwrap();
@@ -685,10 +703,12 @@ fn test_detect_test_framework() {
 #[test]
 fn test_generate_test_context_templates_all_types() {
     let tg = setup();
-    tg.store.derive_tested_by_edges().unwrap();
+    tg.store
+        .derive_tested_by_edges(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let ctx = q.generate_test_context(None, 10, None).unwrap();
     assert!(
         !ctx.templates.is_empty(),
@@ -708,10 +728,12 @@ fn test_generate_test_context_templates_all_types() {
 #[test]
 fn test_generate_test_context_templates_filtered_type() {
     let tg = setup();
-    tg.store.derive_tested_by_edges().unwrap();
+    tg.store
+        .derive_tested_by_edges(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let ctx = q.generate_test_context(None, 10, Some("unit")).unwrap();
     assert_eq!(
         ctx.templates.len(),
@@ -834,7 +856,7 @@ fn test_templates_pytest_has_all_four_types() {
 #[test]
 fn test_stats() {
     let tg = setup();
-    let stats = tg.store.stats().unwrap();
+    let stats = tg.store.stats(infigraph_core::graph::Scope::SOLE).unwrap();
     assert!(
         stats.symbols >= 7,
         "expected >= 7 symbols, got {}",
@@ -861,7 +883,10 @@ fn test_stats() {
 #[test]
 fn test_get_file_hashes() {
     let tg = setup();
-    let hashes = tg.store.get_file_hashes().unwrap();
+    let hashes = tg
+        .store
+        .get_file_hashes(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     assert_eq!(hashes.len(), 4);
     assert_eq!(hashes.get("src/main.py").map(|s| s.as_str()), Some("aaa"));
     assert_eq!(hashes.get("src/lib.py").map(|s| s.as_str()), Some("bbb"));
@@ -870,7 +895,10 @@ fn test_get_file_hashes() {
 #[test]
 fn test_get_all_symbols() {
     let tg = setup();
-    let syms = tg.store.get_all_symbols().unwrap();
+    let syms = tg
+        .store
+        .get_all_symbols(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     assert!(syms.len() >= 7);
     let names: Vec<&str> = syms.iter().map(|(n, _, _, _)| n.as_str()).collect();
     assert!(names.contains(&"main"));
@@ -884,13 +912,15 @@ fn test_remove_file() {
 
     // Verify file exists
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     assert!(!q.symbols_in_file("src/main.py").unwrap().is_empty());
 
     // Remove and verify gone
-    tg.store.remove_file("src/main.py").unwrap();
+    tg.store
+        .remove_file("src/main.py", infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     let conn2 = tg.store.connection().unwrap();
-    let q2 = GraphQuery::new(&conn2);
+    let q2 = GraphQuery::new(&conn2, infigraph_core::graph::Scope::SOLE);
     assert!(q2.symbols_in_file("src/main.py").unwrap().is_empty());
 }
 
@@ -913,10 +943,12 @@ fn test_upsert_file_single() {
         relations: vec![],
         statements: vec![stmt("single.py::foo", 0, StatementKind::If, 2, 0)],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q.symbols_in_file("single.py").unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "foo");
@@ -937,7 +969,9 @@ fn test_upsert_overwrites() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file(&v1).unwrap();
+    tg.store
+        .upsert_file(&v1, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let v2 = FileExtraction {
         file: "f.py".to_string(),
@@ -950,13 +984,18 @@ fn test_upsert_overwrites() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file(&v2).unwrap();
+    tg.store
+        .upsert_file(&v2, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q.symbols_in_file("f.py").unwrap();
     assert_eq!(rows.len(), 2, "v2 should have 2 symbols");
-    let hashes = tg.store.get_file_hashes().unwrap();
+    let hashes = tg
+        .store
+        .get_file_hashes(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     assert_eq!(hashes.get("f.py").map(|s| s.as_str()), Some("v2"));
 }
 
@@ -964,7 +1003,7 @@ fn test_upsert_overwrites() {
 fn test_raw_query() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let rows = q
         .raw_query("MATCH (s:Symbol) RETURN s.name ORDER BY s.name")
@@ -978,7 +1017,7 @@ fn test_raw_query() {
 fn test_empty_graph_queries() {
     let tg = TestGraph::new();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     assert!(q.symbols_in_file("any.py").unwrap().is_empty());
     assert!(q.callers_of("any").unwrap().is_empty());
@@ -993,7 +1032,7 @@ fn test_empty_graph_queries() {
     let cov = q.get_test_coverage().unwrap();
     assert_eq!(cov.coverage_pct, 0);
 
-    let stats = tg.store.stats().unwrap();
+    let stats = tg.store.stats(infigraph_core::graph::Scope::SOLE).unwrap();
     assert_eq!(stats.symbols, 0);
 }
 
@@ -1015,10 +1054,12 @@ fn test_special_chars_in_ids() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q.symbols_in_file("src/o'malley.py").unwrap();
     assert_eq!(rows.len(), 1);
 }
@@ -1028,7 +1069,7 @@ fn test_special_chars_in_ids() {
 #[test]
 fn test_stats_display() {
     let tg = setup();
-    let stats = tg.store.stats().unwrap();
+    let stats = tg.store.stats(infigraph_core::graph::Scope::SOLE).unwrap();
     let display = format!("{stats}");
     assert!(display.contains("Symbols:"));
     assert!(display.contains("Modules:"));
@@ -1041,10 +1082,12 @@ fn test_stats_display() {
 fn test_upsert_all_parquet() {
     let tg = TestGraph::new();
     let extractions = fixture_extractions();
-    tg.store.upsert_all_parquet(&extractions).unwrap();
+    tg.store
+        .upsert_all_parquet(&extractions, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q.symbols_in_file("src/main.py").unwrap();
     assert_eq!(rows.len(), 2);
     let callees = q.callees_of("src/main.py::main").unwrap();
@@ -1062,7 +1105,12 @@ fn test_upsert_folders_bulk() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &fixture_extractions(), &lock)
+            .upsert_all_bulk(
+                &conn,
+                &fixture_extractions(),
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
     let file_paths: Vec<&str> = vec![
@@ -1071,10 +1119,12 @@ fn test_upsert_folders_bulk() {
         "src/models.py",
         "tests/test_main.py",
     ];
-    tg.store.upsert_folders_bulk(&file_paths).unwrap();
+    tg.store
+        .upsert_folders_bulk(&file_paths, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q
         .raw_query("MATCH (d:Folder) RETURN d.id ORDER BY d.id")
         .unwrap();
@@ -1127,7 +1177,9 @@ fn bulk_parquet_write_rechecks_growth_during_the_call() {
 
     // A first write with no baseline recorded yet: nothing to compare
     // against, so this must succeed and leave a real graph on disk.
-    tg.store.upsert_all_parquet(&extractions).unwrap();
+    tg.store
+        .upsert_all_parquet(&extractions, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     force_tiny_baseline(tg.store.db_dir().unwrap());
 
@@ -1137,7 +1189,10 @@ fn bulk_parquet_write_rechecks_growth_during_the_call() {
     // nothing about the gate.
     let err = tg
         .store
-        .upsert_all_parquet(&fresh_extraction("widget"))
+        .upsert_all_parquet(
+            &fresh_extraction("widget"),
+            infigraph_core::graph::Scope::SOLE,
+        )
         .expect_err("the bulk parquet write must re-check growth itself, not trust its caller");
     let msg = err.to_string();
     assert!(
@@ -1153,7 +1208,7 @@ fn bulk_parquet_write_rechecks_growth_during_the_call() {
     // (unlike the delete half in `kuzu_backend`) outside any transaction
     // that could roll them back. Assert on what actually landed.
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q
         .raw_query("MATCH (s:Symbol) WHERE s.file = 'src/widget.py' RETURN s.id")
         .unwrap();
@@ -1168,13 +1223,18 @@ fn bulk_parquet_write_rechecks_growth_during_the_call() {
 #[test]
 fn bulk_folder_write_rechecks_growth_during_the_call() {
     let tg = TestGraph::floorless();
-    tg.store.upsert_all_parquet(&fixture_extractions()).unwrap();
+    tg.store
+        .upsert_all_parquet(&fixture_extractions(), infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     force_tiny_baseline(tg.store.db_dir().unwrap());
 
     let err = tg
         .store
-        .upsert_folders_bulk(&["src/main.py", "tests/test_main.py"])
+        .upsert_folders_bulk(
+            &["src/main.py", "tests/test_main.py"],
+            infigraph_core::graph::Scope::SOLE,
+        )
         .expect_err("the bulk folder write must re-check growth itself");
     assert!(
         err.to_string().contains("refusing to index"),
@@ -1211,7 +1271,7 @@ fn a_rebuild_at_a_side_path_is_measured_against_itself_not_the_graph_it_replaces
 
     // The rebuild opens its own store beside it and writes there.
     let store = GraphStore::open(&ig.join(infigraph_core::graph::names::REBUILDING)).unwrap();
-    store.upsert_all_parquet(&fixture_extractions()).expect(
+    store.upsert_all_parquet(&fixture_extractions(), infigraph_core::graph::Scope::SOLE).expect(
         "a rebuild into a side path must be measured against that side path --          refusing it because the graph it replaces is over the cap makes the          documented remedy for a latched breaker impossible to run",
     );
 }
@@ -1250,10 +1310,12 @@ fn test_custom_edge_relations() {
         )],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q
         .raw_query("MATCH (a:Symbol)-[:DECORATED_BY]->(b:Symbol) RETURN a.name, b.name")
         .unwrap();
@@ -1274,17 +1336,31 @@ fn test_bulk_vs_single_write_equivalence() {
         let lock = tg_bulk.store.write_lock().unwrap();
         tg_bulk
             .store
-            .upsert_all_bulk(&conn, &extractions, &lock)
+            .upsert_all_bulk(
+                &conn,
+                &extractions,
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
     let tg_single = TestGraph::new();
     for e in &extractions {
-        tg_single.store.upsert_file(e).unwrap();
+        tg_single
+            .store
+            .upsert_file(e, infigraph_core::graph::Scope::SOLE)
+            .unwrap();
     }
 
-    let stats_bulk = tg_bulk.store.stats().unwrap();
-    let stats_single = tg_single.store.stats().unwrap();
+    let stats_bulk = tg_bulk
+        .store
+        .stats(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
+    let stats_single = tg_single
+        .store
+        .stats(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     assert_eq!(
         stats_bulk.symbols, stats_single.symbols,
         "symbol count mismatch"
@@ -1351,10 +1427,15 @@ fn test_upsert_file_conn_direct() {
     let conn = tg.store.connection().unwrap();
     let lock = tg.store.write_lock().unwrap();
     tg.store
-        .upsert_file_conn(&conn, &extraction, &lock)
+        .upsert_file_conn(
+            &conn,
+            &extraction,
+            &lock,
+            infigraph_core::graph::Scope::SOLE,
+        )
         .unwrap();
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q.symbols_in_file("conn_test.py").unwrap();
     assert_eq!(rows.len(), 2);
     let callees = q.callees_of("conn_test.py::alpha").unwrap();
@@ -1385,9 +1466,11 @@ fn test_upsert_file_conn_overwrites_old_data() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file_conn(&conn, &v1, &lock).unwrap();
+    tg.store
+        .upsert_file_conn(&conn, &v1, &lock, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     assert_eq!(q.symbols_in_file("evolve.py").unwrap().len(), 1);
 
     // Upsert again with different symbols — old should be deleted
@@ -1416,7 +1499,9 @@ fn test_upsert_file_conn_overwrites_old_data() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file_conn(&conn, &v2, &lock).unwrap();
+    tg.store
+        .upsert_file_conn(&conn, &v2, &lock, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let rows = q.symbols_in_file("evolve.py").unwrap();
     assert_eq!(rows.len(), 2, "should have 2 new symbols");
@@ -1448,10 +1533,10 @@ fn test_upsert_file_conn_no_delete_accumulates() {
         statements: vec![],
     };
     tg.store
-        .upsert_file_conn_no_delete(&conn, &e1, &lock)
+        .upsert_file_conn_no_delete(&conn, &e1, &lock, infigraph_core::graph::Scope::SOLE)
         .unwrap();
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     assert_eq!(q.symbols_in_file("accum.py").unwrap().len(), 1);
 
     // Insert again without delete — should fail on duplicate Module PK
@@ -1472,13 +1557,13 @@ fn test_upsert_file_conn_no_delete_accumulates() {
         statements: vec![],
     };
     tg.store
-        .upsert_file_conn_no_delete(&conn, &e2, &lock)
+        .upsert_file_conn_no_delete(&conn, &e2, &lock, infigraph_core::graph::Scope::SOLE)
         .unwrap();
 
     // Both files should have their symbols
     assert_eq!(q.symbols_in_file("accum.py").unwrap().len(), 1);
     assert_eq!(q.symbols_in_file("accum2.py").unwrap().len(), 1);
-    let stats = tg.store.stats().unwrap();
+    let stats = tg.store.stats(infigraph_core::graph::Scope::SOLE).unwrap();
     assert_eq!(stats.symbols, 2);
 }
 
@@ -1489,7 +1574,12 @@ fn test_upsert_folders_bulk_conn_direct() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &fixture_extractions(), &lock)
+            .upsert_all_bulk(
+                &conn,
+                &fixture_extractions(),
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
@@ -1503,10 +1593,10 @@ fn test_upsert_folders_bulk_conn_direct() {
         "src/deep/nested/file.py",
     ];
     tg.store
-        .upsert_folders_bulk_conn(&conn, &paths, &lock)
+        .upsert_folders_bulk_conn(&conn, &paths, &lock, infigraph_core::graph::Scope::SOLE)
         .unwrap();
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let folders = q
         .raw_query("MATCH (d:Folder) RETURN d.id ORDER BY d.id")
         .unwrap();
@@ -1533,10 +1623,12 @@ fn test_upsert_empty_extraction() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file(&empty).unwrap();
+    tg.store
+        .upsert_file(&empty, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q.symbols_in_file("empty.py").unwrap();
     assert!(
         rows.is_empty(),
@@ -1559,8 +1651,10 @@ fn test_bulk_empty_extractions() {
     let tg = TestGraph::new();
     let conn = tg.store.connection().unwrap();
     let lock = tg.store.write_lock().unwrap();
-    tg.store.upsert_all_bulk(&conn, &[], &lock).unwrap();
-    let stats = tg.store.stats().unwrap();
+    tg.store
+        .upsert_all_bulk(&conn, &[], &lock, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
+    let stats = tg.store.stats(infigraph_core::graph::Scope::SOLE).unwrap();
     assert_eq!(stats.symbols, 0);
     assert_eq!(stats.modules, 0);
 }
@@ -1581,7 +1675,7 @@ fn test_schema_creation_idempotent() {
 
     let store2 = GraphStore::open(&path).unwrap();
     let conn2 = store2.connection().unwrap();
-    let q = GraphQuery::new(&conn2);
+    let q = GraphQuery::new(&conn2, infigraph_core::graph::Scope::SOLE);
     let detail = q.find_symbol_by_id("test::sym").unwrap();
     assert!(detail.is_some(), "symbol should survive schema re-init");
 }
@@ -1621,7 +1715,9 @@ fn test_ensure_custom_edge_table_idempotent() {
         )],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction1).unwrap();
+    tg.store
+        .upsert_file(&extraction1, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     // Second upsert with same custom edge type — should not error (idempotent table creation)
     let extraction2 = FileExtraction {
@@ -1653,9 +1749,11 @@ fn test_ensure_custom_edge_table_idempotent() {
         )],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction2).unwrap();
+    tg.store
+        .upsert_file(&extraction2, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q
         .raw_query("MATCH (a:Symbol)-[:MY_CUSTOM_EDGE]->(b:Symbol) RETURN a.name, b.name")
         .unwrap();
@@ -1692,12 +1790,23 @@ fn test_callers_of_surfaces_middleware_and_dependency_registrations() {
     let conn = tg.store.connection().unwrap();
     let lock = tg.store.write_lock().unwrap();
     tg.store
-        .upsert_all_bulk(&conn, &extractions, &lock)
+        .upsert_all_bulk(
+            &conn,
+            &extractions,
+            &lock,
+            infigraph_core::graph::Scope::SOLE,
+        )
         .unwrap();
     drop(lock);
-    infigraph_core::resolve::resolve_calls(&tg.store, &extractions, None).unwrap();
+    infigraph_core::resolve::resolve_calls(
+        &tg.store,
+        &extractions,
+        None,
+        infigraph_core::graph::Scope::SOLE,
+    )
+    .unwrap();
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     let middleware_callers = q
         .callers_of("app/middleware.py::v3_logging_context_middleware")
@@ -1795,11 +1904,12 @@ fn test_callers_of_no_error_when_custom_edge_tables_unpopulated() {
                 statements: vec![],
             }],
             &lock,
+            infigraph_core::graph::Scope::SOLE,
         )
         .unwrap();
     drop(lock);
 
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let callers = q.callers_of("main.rs::main").unwrap();
     assert!(callers.is_empty());
 }
@@ -1829,10 +1939,12 @@ fn test_special_chars_newlines_and_quotes() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let detail = q.find_symbol_by_id("special.py::func").unwrap().unwrap();
     assert_eq!(detail.name, "func");
 }
@@ -1869,10 +1981,12 @@ fn test_unicode_in_symbol_names() {
         )],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let rows = q.symbols_in_file("unicode.py").unwrap();
     assert_eq!(rows.len(), 2);
     let callees = q.callees_of("unicode.py::café").unwrap();
@@ -1904,10 +2018,12 @@ fn test_transitive_impact_depth_limit() {
         ],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
 
     // Depth 1: changing e should only show d
     let impact1 = q.transitive_impact("chain.py::e", 1).unwrap();
@@ -1960,10 +2076,12 @@ fn test_null_optional_fields() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let detail = q.find_symbol_by_id("nulls.py::func").unwrap().unwrap();
     assert_eq!(detail.name, "func");
 
@@ -1996,14 +2114,18 @@ fn test_folders_root_level_files() {
         relations: vec![],
         statements: vec![],
     };
-    tg.store.upsert_file(&extraction).unwrap();
+    tg.store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     // Root-level file has no directory — should not create folders
     let paths: Vec<&str> = vec!["main.py"];
-    tg.store.upsert_folders_bulk(&paths).unwrap();
+    tg.store
+        .upsert_folders_bulk(&paths, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let folders = q.raw_query("MATCH (f:Folder) RETURN f.id").unwrap();
     assert!(
         folders.is_empty(),
@@ -2043,12 +2165,17 @@ fn test_skeleton_output_format() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &[extraction], &lock)
+            .upsert_all_bulk(
+                &conn,
+                &[extraction],
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let out = q.skeleton("skel.py").unwrap();
 
     assert!(out.contains("# skel.py"), "should have file header");
@@ -2092,12 +2219,17 @@ fn test_skeleton_nesting_from_statements() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &[extraction], &lock)
+            .upsert_all_bulk(
+                &conn,
+                &[extraction],
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let out = q.skeleton("nest.py").unwrap();
     assert!(
         out.contains("nesting: 3"),
@@ -2152,12 +2284,17 @@ fn test_skeleton_fan_in_count() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &[extraction], &lock)
+            .upsert_all_bulk(
+                &conn,
+                &[extraction],
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let out = q.skeleton("fanin.py").unwrap();
 
     let target_section: &str = out.split("target").nth(1).unwrap_or("");
@@ -2206,12 +2343,17 @@ fn test_skeleton_class_members_indented() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &[extraction], &lock)
+            .upsert_all_bulk(
+                &conn,
+                &[extraction],
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let out = q.skeleton("cls.py").unwrap();
 
     let lines: Vec<&str> = out.lines().collect();
@@ -2248,12 +2390,17 @@ fn test_skeleton_no_annotations_on_class() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &[extraction], &lock)
+            .upsert_all_bulk(
+                &conn,
+                &[extraction],
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let out = q.skeleton("noann.py").unwrap();
 
     let lines: Vec<&str> = out.lines().collect();
@@ -2269,7 +2416,7 @@ fn test_skeleton_no_annotations_on_class() {
 fn test_skeleton_empty_file() {
     let tg = setup();
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let out = q.skeleton("nonexistent_file.py").unwrap();
     assert!(
         out.contains("No symbols found"),
@@ -2302,12 +2449,17 @@ fn test_skeleton_visibility_prefix() {
         let conn = tg.store.connection().unwrap();
         let lock = tg.store.write_lock().unwrap();
         tg.store
-            .upsert_all_bulk(&conn, &[extraction], &lock)
+            .upsert_all_bulk(
+                &conn,
+                &[extraction],
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
     let conn = tg.store.connection().unwrap();
-    let q = GraphQuery::new(&conn);
+    let q = GraphQuery::new(&conn, infigraph_core::graph::Scope::SOLE);
     let out = q.skeleton("vis.py").unwrap();
     assert!(
         out.contains("Function vis.py::_internal  L1-10  private ()\n"),
@@ -2322,7 +2474,10 @@ fn test_parquet_vs_bulk_write_equivalence() {
     let extractions = fixture_extractions();
 
     let tg_parquet = TestGraph::new();
-    tg_parquet.store.upsert_all_parquet(&extractions).unwrap();
+    tg_parquet
+        .store
+        .upsert_all_parquet(&extractions, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let tg_bulk = TestGraph::new();
     {
@@ -2330,12 +2485,23 @@ fn test_parquet_vs_bulk_write_equivalence() {
         let lock = tg_bulk.store.write_lock().unwrap();
         tg_bulk
             .store
-            .upsert_all_bulk(&conn, &extractions, &lock)
+            .upsert_all_bulk(
+                &conn,
+                &extractions,
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
             .unwrap();
     }
 
-    let stats_pq = tg_parquet.store.stats().unwrap();
-    let stats_bulk = tg_bulk.store.stats().unwrap();
+    let stats_pq = tg_parquet
+        .store
+        .stats(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
+    let stats_bulk = tg_bulk
+        .store
+        .stats(infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     assert_eq!(
         stats_pq.symbols, stats_bulk.symbols,
         "symbol count mismatch"

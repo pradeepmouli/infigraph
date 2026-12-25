@@ -111,8 +111,12 @@ pub fn run_verify(root: &Path) -> Vec<CheckResult> {
 /// NOT-EXISTS subquery to push this down.
 fn check_symbol_file_references<E: QueryExec>(backend: &GraphQuery<E>) -> CheckResult {
     let label = "graph: symbol->file references";
-    let distinct_symbol_files = backend.raw_query("MATCH (s:Symbol) RETURN DISTINCT s.file");
-    let file_ids = backend.raw_query("MATCH (f:File) RETURN f.id");
+    let in_view_symbol = backend.scope().holds("s");
+    let in_view_file = backend.scope().holds("f");
+    let distinct_symbol_files = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view_symbol} RETURN DISTINCT s.file"
+    ));
+    let file_ids = backend.raw_query(&format!("MATCH (f:File) WHERE {in_view_file} RETURN f.id"));
     match (distinct_symbol_files, file_ids) {
         (Ok(sym_files), Ok(files)) => {
             let known: std::collections::HashSet<&str> = files
@@ -200,8 +204,9 @@ fn check_embeddings_sidecar<E: QueryExec>(backend: &GraphQuery<E>, ig: &Path) ->
         return results;
     }
 
+    let in_view = backend.scope().holds("s");
     let symbol_count = backend
-        .raw_query("MATCH (s:Symbol) RETURN count(s)")
+        .raw_query(&format!("MATCH (s:Symbol) WHERE {in_view} RETURN count(s)"))
         .ok()
         .and_then(|rows| rows.first().and_then(|r| r.first()).cloned())
         .and_then(|v| v.parse::<u64>().ok())

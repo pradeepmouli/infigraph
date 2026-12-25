@@ -227,7 +227,14 @@ fn test_upsert_all_bulk_throughput() {
 
     let lock = store.write_lock().unwrap();
     let start = Instant::now();
-    store.upsert_all_bulk(&conn, &extractions, &lock).unwrap();
+    store
+        .upsert_all_bulk(
+            &conn,
+            &extractions,
+            &lock,
+            infigraph_core::graph::Scope::SOLE,
+        )
+        .unwrap();
     let elapsed = start.elapsed();
 
     let per_file = elapsed / 50;
@@ -245,7 +252,9 @@ fn test_upsert_all_parquet_throughput() {
     let (_dir, store) = make_store();
 
     let start = Instant::now();
-    store.upsert_all_parquet(&extractions).unwrap();
+    store
+        .upsert_all_parquet(&extractions, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
     let elapsed = start.elapsed();
 
     let per_file = elapsed / 150;

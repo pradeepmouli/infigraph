@@ -1,4 +1,5 @@
 use crate::graph::gated::GatedConnection;
+use crate::graph::Scope;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,10 +110,15 @@ type SymbolEdges = HashMap<String, std::collections::HashSet<String>>;
 /// query failure propagates rather than reading as "no edges" -- that would
 /// duplicate every edge, and for CALLS also make every SCIP resolution look
 /// like a correction to learn.
-fn preload_symbol_edges(conn: &GatedConnection<'_>, table: &str) -> Result<SymbolEdges> {
+fn preload_symbol_edges(
+    conn: &GatedConnection<'_>,
+    table: &str,
+    scope: Scope,
+) -> Result<SymbolEdges> {
+    let in_view = scope.holds_all(&["a", "r"]);
     let rows = conn
         .query(&format!(
-            "MATCH (a:Symbol)-[:{table}]->(b:Symbol) RETURN a.id, b.id"
+            "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) WHERE {in_view} RETURN a.id, b.id"
         ))
         .with_context(|| format!("SCIP import: failed to preload existing {table} edges"))?;
     let mut edges = SymbolEdges::new();
@@ -613,10 +619,15 @@ fn sort_for_containment<'a>(
 /// the 31 s of a 163,358-row import, and not the lookup (the same ids as a literal list of
 /// strings cost a tenth of that, and the key lookup about 1 ms for 2,000). It also needs no
 /// escaping of the ids.
-fn write_scope_metadata(conn: &GatedConnection<'_>, rows: &[(String, String, bool)]) -> Result<()> {
+fn write_scope_metadata(
+    conn: &GatedConnection<'_>,
+    rows: &[(String, String, bool)],
+    scope: Scope,
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let in_view = scope.holds("s");
     let _phase = crate::write_phase::enter(&"scip-import: scope metadata", rows.len() as u64);
     let column = |value: &dyn Fn(&(String, String, bool)) -> &str| -> Arc<dyn arrow::array::Array> {
         Arc::new(StringArray::from(
@@ -643,7 +654,7 @@ fn write_scope_metadata(conn: &GatedConnection<'_>, rows: &[(String, String, boo
     // holds one, so the graph did not move.
     let result = written.and_then(|()| {
         conn.query(&format!(
-            "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.id = id \
+            "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.id = id AND {in_view} \
              SET s.parent = parent, s.visibility = visibility",
             crate::graph::store_util::fwd_slash_path(&path)
         ))
@@ -695,8 +706,9 @@ pub fn import_scip_index(
     index_path: &Path,
     store: &GraphStore,
     project_root: Option<&Path>,
+    scope: Scope,
 ) -> Result<ImportStats> {
-    import_scip_index_enriched_at(index_path, store, project_root, None)
+    import_scip_index_enriched_at(index_path, store, project_root, None, scope)
 }
 
 /// `import_scip_index`, stamping `scip_generation` to
@@ -709,9 +721,16 @@ pub fn import_scip_index_enriched_at(
     store: &GraphStore,
     project_root: Option<&Path>,
     enriched_ast_generation: Option<i64>,
+    scope: Scope,
 ) -> Result<ImportStats> {
     with_import_losses(|| {
-        import_scip_index_unrecorded(index_path, store, project_root, enriched_ast_generation)
+        import_scip_index_unrecorded(
+            index_path,
+            store,
+            project_root,
+            enriched_ast_generation,
+            scope,
+        )
     })
 }
 
@@ -734,7 +753,9 @@ fn import_scip_index_unrecorded(
     store: &GraphStore,
     project_root: Option<&Path>,
     enriched_ast_generation: Option<i64>,
+    scope: Scope,
 ) -> Result<ImportStats> {
+    let views = scope.bit();
     let mut clock = crate::phase_clock::PhaseClock::start();
     let bytes = std::fs::read(index_path)
         .with_context(|| format!("failed to read {}", index_path.display()))?;
@@ -778,8 +799,8 @@ fn import_scip_index_unrecorded(
     // resolves a call differently from tree-sitter (= a correction to learn
     // from). See the sibling Symbol preload below for why a failure here must
     // propagate.
-    let existing_calls = preload_symbol_edges(&conn, "CALLS")?;
-    let existing_implementations = preload_symbol_edges(&conn, "IMPLEMENTS")?;
+    let existing_calls = preload_symbol_edges(&conn, "CALLS", scope)?;
+    let existing_implementations = preload_symbol_edges(&conn, "IMPLEMENTS", scope)?;
     clock.lap("lock+preload edges");
 
     // Pre-load all symbols from graph into memory: (file, name) -> Vec<(start_line,
@@ -804,11 +825,14 @@ fn import_scip_index_unrecorded(
     // contention with the daemon's own concurrent watcher writes), and
     // `if let Ok(rows) = ...` was treating that failure identically to "this
     // is a brand-new project with no symbols yet".
-    let q = "MATCH (s:Symbol) RETURN s.id, s.file, s.name, s.start_line, s.end_line, \
-             s.docstring, s.scip_id, s.kind";
+    let in_view = scope.holds("s");
+    let q = format!(
+        "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.file, s.name, s.start_line, s.end_line, \
+         s.docstring, s.scip_id, s.kind"
+    );
     let rows = {
         let _phase = crate::write_phase::enter(&"scip-import: preload symbols", 0);
-        conn.query(q)
+        conn.query(&q)
             .context("SCIP import: failed to preload existing symbols")?
     };
     // Every id already in the graph, gathered from the preload rows this
@@ -862,8 +886,9 @@ fn import_scip_index_unrecorded(
     // become a Symbol with no File node: see `ImportStats::files_skipped`.
     // Propagated on failure for the same reason as the preloads above: an
     // empty set would silently skip every document.
+    let in_view_f = scope.holds("f");
     let known_files: std::collections::HashSet<String> = conn
-        .query("MATCH (f:File) RETURN f.id")
+        .query(&format!("MATCH (f:File) WHERE {in_view_f} RETURN f.id"))
         .context("SCIP import: failed to preload File nodes")?
         .filter_map(|row| row.first().map(|v| raw_string(v).to_string()))
         .collect();
@@ -1438,6 +1463,7 @@ fn import_scip_index_unrecorded(
                     ("parameters", DataType::Utf8),
                     ("return_type", DataType::Utf8),
                     ("scip_id", DataType::Utf8),
+                    ("views", DataType::Int64),
                 ],
                 vec![
                     Arc::new(StringArray::from(ids)),
@@ -1455,6 +1481,7 @@ fn import_scip_index_unrecorded(
                     Arc::new(StringArray::from(empty_str2.clone())),
                     Arc::new(StringArray::from(empty_str2)),
                     Arc::new(StringArray::from(scip_ids)),
+                    Arc::new(Int64Array::from(vec![views; n])),
                 ],
             )
             .is_ok();
@@ -1475,7 +1502,7 @@ fn import_scip_index_unrecorded(
             }
 
             match conn.query(&format!(
-                "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, scip_id) FROM '{}'",
+                "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, scip_id, views) FROM '{}'",
                 fwd_slash_path(&sym_pq)
             )) {
                 Ok(_) => {
@@ -1533,7 +1560,7 @@ fn import_scip_index_unrecorded(
                     })
                     .collect();
                 let _ = conn.query(&format!(
-                    "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.sl, end_line: s.el, signature_hash: '', language: s.lang, visibility: 'public', parent: '', docstring: s.doc, complexity: 0, parameters: '', return_type: '', scip_id: s.scip}})",
+                    "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.sl, end_line: s.el, signature_hash: '', language: s.lang, visibility: 'public', parent: '', docstring: s.doc, complexity: 0, parameters: '', return_type: '', scip_id: s.scip, views: {views}}})",
                     rows.join(", ")
                 ));
             }
@@ -1563,7 +1590,7 @@ fn import_scip_index_unrecorded(
             })
             .collect();
         let _ = conn.query(&format!(
-            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.id = e.id SET s.docstring = e.doc, s.scip_id = e.scip",
+            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.id = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
             rows.join(", ")
         ));
     }
@@ -1612,7 +1639,7 @@ fn import_scip_index_unrecorded(
     clock.lap("scope metadata");
     let mut gate = store.growth_gate(1);
     gate.tick()?;
-    write_scope_metadata(&conn, &parent_updates)
+    write_scope_metadata(&conn, &parent_updates, scope)
         .context("SCIP import: writing enclosing symbols")?;
     clock.lap("parent writes");
 
@@ -1711,6 +1738,7 @@ fn import_scip_index_unrecorded(
             "Symbol",
             "Symbol",
             edges.into_iter().collect(),
+            scope,
         )?;
         stats.references_added += pairs.len();
         if pairs.is_empty() {
@@ -1724,6 +1752,7 @@ fn import_scip_index_unrecorded(
             "Symbol",
             "Symbol",
             &staging_parquet("infigraph_scip_references"),
+            scope,
         )?;
     }
 
@@ -1784,7 +1813,8 @@ fn import_scip_index_unrecorded(
                     format!("{{a: '{}', b: '{}'}}", escape(source), escape(target))
                 })
                 .collect();
-            conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.id = p.a AND b.id = p.b DELETE r", rows.join(", ")))
+            let in_view_edge = scope.holds_all(&["a", "r"]);
+            conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.id = p.a AND b.id = p.b AND {in_view_edge} DELETE r", rows.join(", ")))
                 .context("SCIP import: correcting implementation edges")?;
         }
     }
@@ -1795,6 +1825,7 @@ fn import_scip_index_unrecorded(
             "Symbol",
             "Symbol",
             edges.into_iter().collect(),
+            scope,
         )?;
         stats.relations_added += pairs.len();
         if pairs.is_empty() {
@@ -1809,6 +1840,7 @@ fn import_scip_index_unrecorded(
             "Symbol",
             "Symbol",
             &staging_parquet("infigraph_scip_implementations"),
+            scope,
         )?;
     }
 
@@ -1831,7 +1863,7 @@ fn import_scip_index_unrecorded(
     // Still under the write lock, so what is digested is what this import left.
     // A failure costs the record and with it one more run, never the import.
     if let (Some(root), Some(label)) = (project_root, scratch_indexer_label(index_path)) {
-        match crate::graph::GraphQuery::new(&conn).scip_inputs() {
+        match crate::graph::GraphQuery::new(&conn, scope).scip_inputs() {
             Ok(inputs) => {
                 stats.input_digest =
                     freshness::digest_after_import(label, &inputs, root, index_path);
@@ -3371,7 +3403,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, index.write_to_bytes().unwrap()).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(stats.files_processed, 1, "only the known file is imported");
         assert_eq!(
             stats.files_skipped, 1,
@@ -3411,7 +3444,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(stats.relations_added, 1);
 
         let pairs = edge_pairs(&env, "INHERITS", "name");
@@ -3468,7 +3502,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(stats.relations_added, 0);
 
         let conn = env.store.connection().unwrap();
@@ -3527,16 +3562,19 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, widen_index("Widens a \"quoted\"\nvalue.")).unwrap();
 
-        let first = import_scip_index(&index_path, &env.store, None).unwrap();
+        let first =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(first.symbols_enriched, 1);
-        let second = import_scip_index(&index_path, &env.store, None).unwrap();
+        let second =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             second.symbols_enriched, 0,
             "nothing changed, so nothing is rewritten"
         );
 
         std::fs::write(&index_path, widen_index("Widens a value, differently.")).unwrap();
-        let third = import_scip_index(&index_path, &env.store, None).unwrap();
+        let third =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             third.symbols_enriched, 1,
             "a changed docstring is still written"
@@ -3564,7 +3602,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, widen_index("Widens a value.")).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(stats.symbols_enriched, 1, "enrichment path must have run");
 
         let rows = conn
@@ -3638,7 +3677,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             stats.symbols_added, 1,
             "only the method itself should become a new symbol -- the parameter must be suppressed"
@@ -3712,7 +3752,7 @@ mod tests {
                     };
                     let path = env._dir.path().join("index.scip");
                     std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
-                    import_scip_index(&path, &env.store, None).unwrap();
+                    import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
                 });
             }
         });
@@ -3828,7 +3868,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             stats.symbols_added, 0,
             "both mintFn and helper already exist -- only enrichment, and the \
@@ -4009,7 +4050,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, index.write_to_bytes().unwrap()).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(stats.references_without_container, 1, "{stats:?}");
         assert_eq!(stats.references_added, 0, "{stats:?}");
         assert!(
@@ -4092,7 +4134,7 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, index.write_to_bytes().unwrap()).unwrap();
 
-        import_scip_index(&index_path, &env.store, None).unwrap();
+        import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         let conn = env.store.connection().unwrap();
         conn.query(&format!(
             "MATCH (s:Symbol) WHERE s.file = '{file}' RETURN s.id, s.kind, s.scip_id ORDER BY s.id"
@@ -4218,7 +4260,7 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, index.write_to_bytes().unwrap()).unwrap();
 
-        import_scip_index(&index_path, &env.store, None).unwrap();
+        import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         let conn = env.store.connection().unwrap();
         let kinds: Vec<(String, String)> = conn
             .query("MATCH (s:Symbol) WHERE s.file = 'a.ts' RETURN s.id, s.kind ORDER BY s.id")
@@ -4256,7 +4298,7 @@ mod tests {
     fn calls_edge_resolves_to_the_specific_same_named_target_not_first_in_file() {
         let (env, index_path) = caller_of_b_foo_fixture();
 
-        import_scip_index(&index_path, &env.store, None).unwrap();
+        import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
 
         let pairs = edge_pairs(&env, "CALLS", "id");
         assert_eq!(
@@ -4274,7 +4316,7 @@ mod tests {
     fn a_typed_range_only_occurrence_resolves_to_the_enclosing_symbol() {
         let (env, index_path) = caller_of_b_foo_fixture_in(RangeForm::Typed);
 
-        import_scip_index(&index_path, &env.store, None).unwrap();
+        import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
 
         assert_eq!(
             edge_pairs(&env, "CALLS", "id"),
@@ -4288,7 +4330,7 @@ mod tests {
     fn the_typed_range_wins_over_a_legacy_range() {
         let (env, index_path) = caller_of_b_foo_fixture_in(RangeForm::TypedWithStaleLegacy);
 
-        import_scip_index(&index_path, &env.store, None).unwrap();
+        import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
 
         assert_eq!(
             edge_pairs(&env, "CALLS", "id"),
@@ -4344,7 +4386,7 @@ mod tests {
         let path = env._dir.path().join("index.scip");
         std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
 
-        import_scip_index(&path, &env.store, None).unwrap();
+        import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
 
         let conn = env.store.connection().unwrap();
         let mut lines: Vec<(String, String, String)> = conn
@@ -4376,9 +4418,11 @@ mod tests {
         let (env, index_path) = caller_of_b_foo_fixture();
         let expected = vec![("test.ts::caller".to_string(), "test.ts::B::foo".to_string())];
 
-        let first = import_scip_index(&index_path, &env.store, None).unwrap();
+        let first =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(first.references_added, 1);
-        let second = import_scip_index(&index_path, &env.store, None).unwrap();
+        let second =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(edge_pairs(&env, "CALLS", "id"), expected);
         assert_eq!(
             second.references_added, 0,
@@ -4441,7 +4485,7 @@ mod tests {
         };
         let path = env._dir.path().join("index.scip");
         std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
-        import_scip_index(&path, &env.store, None).unwrap();
+        import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         edge_pairs(&env, "CALLS", "id").into_iter().collect()
     }
 
@@ -4554,14 +4598,15 @@ mod tests {
             raw_string(&r.next().unwrap()[0]).to_string()
         };
 
-        let first = import_scip_index(&path, &env.store, None).unwrap();
+        let first = import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         let after_first = scip_id(&env);
         assert_eq!(
             first.symbols_enriched, 1,
             "one row, enriched once: {first:?}"
         );
         for replay in 1..=3 {
-            let stats = import_scip_index(&path, &env.store, None).unwrap();
+            let stats =
+                import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
             assert_eq!(
                 scip_id(&env),
                 after_first,
@@ -4610,7 +4655,7 @@ mod tests {
         };
         let path = env._dir.path().join("index.scip");
         std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
-        import_scip_index(&path, &env.store, None).unwrap();
+        import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         let conn = env.store.connection().unwrap();
         let mut ids: Vec<String> = conn
             .query("MATCH (s:Symbol) WHERE s.scip_id <> '' RETURN s.id")
@@ -4645,7 +4690,8 @@ mod tests {
             )
             .unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(edge_pairs(&env, "CALLS", "id").len(), 1);
         assert_eq!(stats.references_added, 0);
     }
@@ -4678,7 +4724,7 @@ mod tests {
         ))
         .unwrap();
 
-        let edges = preload_symbol_edges(&conn, "CALLS").unwrap();
+        let edges = preload_symbol_edges(&conn, "CALLS", crate::graph::Scope::SOLE).unwrap();
         assert!(
             edges.get(a).is_some_and(|targets| targets.contains(b)),
             "the preload must hold the ids exactly: {edges:?}"
@@ -4704,7 +4750,7 @@ mod tests {
         env.add_file("a.ts");
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/scip_ts_namespace/scip.bin");
-        import_scip_index(&fixture, &env.store, None).unwrap();
+        import_scip_index(&fixture, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         for (id, want) in [
             ("a.ts::Pattern", "Module"),
             ("a.ts::Pattern::Map", "Class"),
@@ -4724,13 +4770,13 @@ mod tests {
         env.add_file("a.ts");
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/scip_ts_namespace/scip.bin");
-        import_scip_index(&fixture, &env.store, None).unwrap();
+        import_scip_index(&fixture, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         {
             let conn = env.store.connection().unwrap();
             conn.query("MATCH (s:Symbol) WHERE s.id = 'a.ts::Pattern' SET s.kind = 'Function'")
                 .unwrap();
         }
-        import_scip_index(&fixture, &env.store, None).unwrap();
+        import_scip_index(&fixture, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(kind_of(&env, "a.ts::Pattern"), "Function");
     }
 
@@ -4784,8 +4830,9 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, make_scip_index("test.ts", "Dog", "Animal")).unwrap();
 
-        import_scip_index(&index_path, &env.store, None).unwrap();
-        let second = import_scip_index(&index_path, &env.store, None).unwrap();
+        import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
+        let second =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             edge_pairs(&env, "INHERITS", "name"),
             vec![("Dog".to_string(), "Animal".to_string())]
@@ -4812,7 +4859,12 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let result = import_scip_index(&index_path, &env.store, Some(env._dir.path()));
+        let result = import_scip_index(
+            &index_path,
+            &env.store,
+            Some(env._dir.path()),
+            crate::graph::Scope::SOLE,
+        );
         assert!(
             result.is_err(),
             "a failed CALLS preload must propagate as an error, not silently \
@@ -4843,7 +4895,7 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let result = import_scip_index(&index_path, &env.store, None);
+        let result = import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE);
         assert!(
             result.is_err(),
             "a failed Symbol preload must propagate as an error, not silently \
@@ -4911,7 +4963,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             stats.symbols_added, 2,
             "both distinct symbols must be counted as added"
@@ -5003,7 +5056,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, bytes).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(stats.symbols_added, 1);
         assert_eq!(stats.symbols_enriched, 0);
 
@@ -5084,7 +5138,8 @@ mod tests {
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, index.write_to_bytes().unwrap()).unwrap();
 
-        let stats = import_scip_index(&index_path, &env.store, None).unwrap();
+        let stats =
+            import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
 
         let rows = conn
             .query("MATCH (s:Symbol) WHERE s.name = 'foo' RETURN count(*)")
@@ -5235,7 +5290,7 @@ mod tests {
             .unwrap();
         let good = env._dir.path().join("good.scip");
         std::fs::write(&good, widen_index("Widens a value.")).unwrap();
-        import_scip_index(&good, &env.store, None).unwrap();
+        import_scip_index(&good, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         let stamped = env.store.current_scip_generation().unwrap();
         assert!(stamped > 0);
 
@@ -5248,7 +5303,8 @@ mod tests {
 
         let empty = env._dir.path().join("scip-python.1-2.scip");
         std::fs::write(&empty, metadata_only_index()).unwrap();
-        let err = import_scip_index(&empty, &env.store, None).unwrap_err();
+        let err =
+            import_scip_index(&empty, &env.store, None, crate::graph::Scope::SOLE).unwrap_err();
         let rejected = err
             .downcast_ref::<ScipRejected>()
             .unwrap_or_else(|| panic!("not a typed rejection: {err:#}"));
@@ -5273,7 +5329,8 @@ mod tests {
         let env = TestEnv::new();
         let empty = env._dir.path().join("empty.scip");
         std::fs::write(&empty, b"").unwrap();
-        let err = import_scip_index(&empty, &env.store, None).unwrap_err();
+        let err =
+            import_scip_index(&empty, &env.store, None, crate::graph::Scope::SOLE).unwrap_err();
         let rejected = err.downcast_ref::<ScipRejected>().expect("typed");
         assert_eq!(rejected.reason, Rejection::ZeroBytes);
         assert_eq!(env.store.current_scip_generation().unwrap(), 0);
@@ -5584,7 +5641,7 @@ mod tests {
         };
         let index_path = env._dir.path().join("index.scip");
         std::fs::write(&index_path, index.write_to_bytes().unwrap()).unwrap();
-        import_scip_index(&index_path, &env.store, None).unwrap()
+        import_scip_index(&index_path, &env.store, None, crate::graph::Scope::SOLE).unwrap()
     }
 
     fn ids_in_line_order(env: &TestEnv) -> Vec<String> {
@@ -5858,7 +5915,7 @@ mod tests {
         };
         let path = env._dir.path().join("index.scip");
         std::fs::write(&path, index.write_to_bytes().unwrap()).unwrap();
-        import_scip_index(&path, &env.store, None).unwrap();
+        import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             edge_pairs(&env, "READS", "id"),
             vec![
@@ -5898,7 +5955,7 @@ mod tests {
             .collect();
         assert!(raw_string(&prose[0][0])
             .contains("Computes a result.\n\n```TypeScript\nfunction one(): number\n```"));
-        let query = crate::graph::GraphQuery::new(&conn);
+        let query = crate::graph::GraphQuery::new(&conn, crate::graph::Scope::SOLE);
         let hierarchy = query.get_type_hierarchy("a.ts::Widget", 4).unwrap();
         assert_eq!(hierarchy.ancestors.len(), 3);
         assert_eq!(
@@ -5906,7 +5963,7 @@ mod tests {
             1
         );
         drop(conn);
-        let stats = import_scip_index(&path, &env.store, None).unwrap();
+        let stats = import_scip_index(&path, &env.store, None, crate::graph::Scope::SOLE).unwrap();
         assert_eq!(stats.symbols_added, 0);
         assert_eq!(stats.references_added, 0);
         assert_eq!(stats.relations_added, 0);
@@ -5963,7 +6020,7 @@ mod scope_metadata_tests {
             .enumerate()
             .map(|(n, id)| (id.to_string(), format!("owner'{n}\\"), n % 2 == 0))
             .collect();
-        write_scope_metadata(&conn, &rows).unwrap();
+        write_scope_metadata(&conn, &rows, crate::graph::Scope::SOLE).unwrap();
         for (id, parent, private) in &rows {
             assert_eq!(
                 scope_of(&conn, id),
@@ -5982,7 +6039,7 @@ mod scope_metadata_tests {
         let _lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
         seed(&conn, "f.ts::here");
-        write_scope_metadata(&conn, &[]).unwrap();
+        write_scope_metadata(&conn, &[], crate::graph::Scope::SOLE).unwrap();
         assert_eq!(
             scope_of(&conn, "f.ts::here"),
             Some(("old".into(), "old".into()))
@@ -5993,6 +6050,7 @@ mod scope_metadata_tests {
                 ("f.ts::absent".into(), "x".into(), true),
                 ("f.ts::here".into(), "P".into(), false),
             ],
+            crate::graph::Scope::SOLE,
         )
         .unwrap();
         assert_eq!(scope_of(&conn, "f.ts::absent"), None);
@@ -6013,7 +6071,7 @@ mod scope_metadata_tests {
         for (id, _, _) in &rows {
             seed(&conn, id);
         }
-        write_scope_metadata(&conn, &rows).unwrap();
+        write_scope_metadata(&conn, &rows, crate::graph::Scope::SOLE).unwrap();
         for n in [0usize, 1, 1999, 2000, 2001, 4499] {
             let (id, parent, private) = &rows[n];
             assert_eq!(

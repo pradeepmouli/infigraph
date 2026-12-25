@@ -126,7 +126,10 @@ pub fn detect_interprocedural_taint_with_cache(
 }
 
 fn load_call_adjacency(backend: &dyn GraphBackend) -> Result<HashMap<String, Vec<String>>> {
-    let result = backend.raw_query("MATCH (a:Symbol)-[:CALLS]->(b:Symbol) RETURN a.id, b.id")?;
+    let in_view = backend.scope().holds_all(&["a", "r"]);
+    let result = backend.raw_query(&format!(
+        "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE {in_view} RETURN a.id, b.id"
+    ))?;
     let mut adj: HashMap<String, Vec<String>> = HashMap::new();
     for row in result {
         if row.len() >= 2 {
@@ -207,8 +210,9 @@ fn find_sources_and_sinks_from_cache(
 }
 
 fn find_source_functions(backend: &dyn GraphBackend, root: &Path) -> Result<Vec<(String, String)>> {
+    let in_view = backend.scope().holds("s");
     let result = backend
-        .raw_query("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND s.file IS NOT NULL RETURN s.id, s.file, s.start_line, s.end_line")?;
+        .raw_query(&format!("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND s.file IS NOT NULL AND {in_view} RETURN s.id, s.file, s.start_line, s.end_line"))?;
 
     let mut sources = Vec::new();
     let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
@@ -266,8 +270,9 @@ fn find_sink_functions(
     backend: &dyn GraphBackend,
     root: &Path,
 ) -> Result<HashMap<String, (String, String)>> {
+    let in_view = backend.scope().holds("s");
     let result = backend
-        .raw_query("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND s.file IS NOT NULL RETURN s.id, s.file, s.start_line, s.end_line")?;
+        .raw_query(&format!("MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND s.file IS NOT NULL AND {in_view} RETURN s.id, s.file, s.start_line, s.end_line"))?;
 
     let mut sinks: HashMap<String, (String, String)> = HashMap::new();
     let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();

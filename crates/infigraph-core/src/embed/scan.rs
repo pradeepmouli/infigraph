@@ -73,7 +73,10 @@ pub fn symbols(
 
     let mut wanted: HashSet<String> = changed_files.iter().map(|f| f.to_string()).collect();
     let mut live = HashSet::new();
-    for row in backend.raw_query("MATCH (s:Symbol) RETURN s.id, s.file")? {
+    let in_view = backend.scope().holds("s");
+    for row in backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view} RETURN s.id, s.file"
+    ))? {
         let Ok([id, file]) = <[String; 2]>::try_from(row) else {
             continue;
         };
@@ -99,7 +102,7 @@ pub fn symbols(
         .collect::<Vec<_>>()
         .join(", ");
     let mut texts = backend.raw_query(&format!(
-        "MATCH (s:Symbol) WHERE s.file IN [{files}] RETURN {TEXT_COLUMNS}"
+        "MATCH (s:Symbol) WHERE s.file IN [{files}] AND {in_view} RETURN {TEXT_COLUMNS}"
     ))?;
     let changed: HashSet<&str> = changed_files.iter().copied().collect();
     texts.retain(|row| {
@@ -112,7 +115,10 @@ pub fn symbols(
 }
 
 fn everything(backend: &dyn GraphBackend, ignored: &mut Ignored) -> Result<Symbols> {
-    let mut texts = backend.raw_query(&format!("MATCH (s:Symbol) RETURN {TEXT_COLUMNS}"))?;
+    let in_view = backend.scope().holds("s");
+    let mut texts = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view} RETURN {TEXT_COLUMNS}"
+    ))?;
     texts.retain(|row| !ignored.skips(file_of(row)));
     let live = texts.iter().map(|row| row[0].clone()).collect();
     Ok(Symbols { live, texts })

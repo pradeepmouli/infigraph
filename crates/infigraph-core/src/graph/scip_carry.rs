@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 
 use super::gated::GatedConnection;
+use super::scope::Scope;
 use super::store_util::{
     escape, literal_round_trip, pair_edge_statement, pair_literals, raw_string,
 };
@@ -126,6 +127,7 @@ pub(crate) struct ScipCarry {
     symbols: Vec<Stored>,
     /// By table. None of them is one the write itself makes.
     edges: BTreeMap<String, Vec<(String, String)>>,
+    scope: Option<Scope>,
 }
 
 impl ScipCarry {
@@ -134,6 +136,7 @@ impl ScipCarry {
     pub(crate) fn capture(
         conn: &GatedConnection<'_>,
         extractions: &[FileExtraction],
+        scope: Scope,
     ) -> Result<Self> {
         let list = |files: &mut dyn Iterator<Item = &str>| -> String {
             files
@@ -141,9 +144,10 @@ impl ScipCarry {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let (in_view, in_view_edge) = (scope.holds("s"), scope.holds_all(&["a", "r", "b"]));
         let mut stored: Vec<Stored> = conn
             .query(&format!(
-                "MATCH (s:Symbol) WHERE s.file IN [{}] RETURN {COLUMNS}",
+                "MATCH (s:Symbol) WHERE s.file IN [{}] AND {in_view} RETURN {COLUMNS}",
                 list(&mut extractions.iter().map(|e| e.file.as_str()))
             ))
             .map_err(|e| anyhow::anyhow!("reading the SCIP data of the replaced symbols: {e}"))?
@@ -175,7 +179,10 @@ impl ScipCarry {
             })
             .collect();
 
-        let mut carry = Self::default();
+        let mut carry = Self {
+            scope: Some(scope),
+            ..Self::default()
+        };
         for s in &stored {
             match new.get(s.id.as_str()) {
                 Some(now) => {
@@ -209,7 +216,7 @@ impl ScipCarry {
         // One statement for all the tables: each costs a scan of its own.
         let rows = conn
             .query(&format!(
-                "MATCH (a:Symbol)-[r:{}]->(b:Symbol) WHERE a.file IN [{}] \
+                "MATCH (a:Symbol)-[r:{}]->(b:Symbol) WHERE a.file IN [{}] AND {in_view_edge} \
                  RETURN DISTINCT label(r), a.id, b.id",
                 SCIP_EDGE_TABLES.join("|"),
                 list(&mut enriched.iter().map(String::as_str))
@@ -232,8 +239,11 @@ impl ScipCarry {
 
     /// Puts it back. Call after the new rows are written.
     pub(crate) fn restore(&self, conn: &GatedConnection<'_>) -> Result<()> {
+        let Some(scope) = self.scope else {
+            return Ok(());
+        };
         for chunk in self.attributes.chunks(ROWS_PER_WRITE) {
-            write_attributes(conn, chunk)?;
+            write_attributes(conn, chunk, scope)?;
         }
         for chunk in self.symbols.chunks(ROWS_PER_WRITE) {
             let rows: Vec<String> = chunk.iter().map(symbol_literal).collect();
@@ -241,8 +251,10 @@ impl ScipCarry {
                 "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, \
                  file: s.file, start_line: s.sl, end_line: s.el, signature_hash: s.hash, \
                  language: s.lang, visibility: s.vis, parent: s.parent, docstring: s.doc, \
-                 complexity: 0, parameters: s.params, return_type: s.ret, scip_id: s.scip}})",
-                rows.join(", ")
+                 complexity: 0, parameters: s.params, return_type: s.ret, scip_id: s.scip, \
+                 views: {}}})",
+                rows.join(", "),
+                scope.bit()
             ))
             .map_err(|e| anyhow::anyhow!("putting the SCIP symbols back: {e}"))?;
         }
@@ -255,6 +267,7 @@ impl ScipCarry {
                     "Symbol",
                     table,
                     &pair_literals(chunk),
+                    scope,
                 ))
                 .map_err(|e| anyhow::anyhow!("putting the {table} edges back: {e}"))?;
             }
@@ -381,13 +394,14 @@ impl<'a> NewEdges<'a> {
     }
 }
 
-fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes]) -> Result<()> {
+fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes], scope: Scope) -> Result<()> {
+    let in_view = scope.holds("s");
     let set = |assignments: &str, rows: Vec<String>| -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         conn.query(&format!(
-            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.id = e.id SET {assignments}",
+            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.id = e.id AND {in_view} SET {assignments}",
             rows.join(", ")
         ))
         .map(|_| ())

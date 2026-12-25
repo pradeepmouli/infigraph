@@ -53,23 +53,29 @@ impl std::fmt::Display for ClusterStats {
 pub fn detect_clusters(backend: &dyn GraphBackend) -> Result<ClusterStats> {
     // Scope CALLS edges + symbols to the repo in shared-graph mode; otherwise clusters
     // mix symbols from every repo. Edges are kept only when the source File is in-repo.
+    let in_view = backend.scope().holds("s");
+    let in_view_calls = backend.scope().holds_all(&["a", "r"]);
     let (edge_q, sym_q) = if let Some(repo) = backend.repo_filter() {
         let r = crate::escape_str(repo);
         (
             format!(
-                "MATCH (fa:File {{repo: '{r}'}})-[:DEFINES]->(a:Symbol)-[:CALLS]->(b:Symbol) \
-                 RETURN a.id, b.id"
+                "MATCH (fa:File {{repo: '{r}'}})-[:DEFINES]->(a:Symbol)-[r:CALLS]->(b:Symbol) \
+                 WHERE {in_view_calls} RETURN a.id, b.id"
             ),
             format!(
                 "MATCH (f:File {{repo: '{r}'}})-[:DEFINES]->(s:Symbol) \
-                 WHERE s.kind IN ['Function', 'Method', 'Class'] RETURN s.id"
+                 WHERE s.kind IN ['Function', 'Method', 'Class'] AND {in_view} RETURN s.id"
             ),
         )
     } else {
         (
-            "MATCH (a:Symbol)-[:CALLS]->(b:Symbol) RETURN a.id, b.id".to_string(),
-            "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Class'] RETURN s.id"
-                .to_string(),
+            format!(
+                "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE {in_view_calls} RETURN a.id, b.id"
+            ),
+            format!(
+                "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method', 'Class'] \
+                 AND {in_view} RETURN s.id"
+            ),
         )
     };
     // Step 1: Fetch CALLS edges as (source_id, target_id) pairs.

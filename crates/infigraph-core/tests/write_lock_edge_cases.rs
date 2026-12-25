@@ -228,12 +228,14 @@ fn test_write_during_read_query() {
         relations: vec![],
         statements: vec![],
     };
-    store.upsert_file(&extraction).unwrap();
+    store
+        .upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+        .unwrap();
 
     let s1 = std::sync::Arc::clone(&store);
     let reader = std::thread::spawn(move || {
         for _ in 0..20 {
-            let _ = s1.stats().unwrap();
+            let _ = s1.stats(infigraph_core::graph::Scope::SOLE).unwrap();
             std::thread::sleep(Duration::from_millis(5));
         }
     });
@@ -269,7 +271,8 @@ fn test_write_during_read_query() {
                 relations: vec![],
                 statements: vec![],
             };
-            s2.upsert_file(&ext).unwrap();
+            s2.upsert_file(&ext, infigraph_core::graph::Scope::SOLE)
+                .unwrap();
         }
     });
 

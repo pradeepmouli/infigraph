@@ -4857,8 +4857,10 @@ fn has_cross_file_calls(prism: &CodeIndex, rel_path: &str) -> bool {
     let Ok(rel) = crate::graph::schema::dependency_rel_types(|q| backend.raw_query(q)) else {
         return false;
     };
+    let in_view_out = backend.scope().holds_all(&["a", "r"]);
+    let in_view_in = backend.scope().holds_all(&["b", "r"]);
     let q = format!(
-        "MATCH (a:Symbol)-[:{rel}]->(b:Symbol) WHERE a.file = '{escaped}' AND b.file <> '{escaped}' RETURN count(*) LIMIT 1"
+        "MATCH (a:Symbol)-[r:{rel}]->(b:Symbol) WHERE a.file = '{escaped}' AND b.file <> '{escaped}' AND {in_view_out} RETURN count(*) LIMIT 1"
     );
     if let Ok(result) = backend.raw_query(&q) {
         if let Some(row) = result.first() {
@@ -4870,7 +4872,7 @@ fn has_cross_file_calls(prism: &CodeIndex, rel_path: &str) -> bool {
         }
     }
     let q2 = format!(
-        "MATCH (a:Symbol)-[:{rel}]->(b:Symbol) WHERE b.file = '{escaped}' AND a.file <> '{escaped}' RETURN count(*) LIMIT 1"
+        "MATCH (a:Symbol)-[r:{rel}]->(b:Symbol) WHERE b.file = '{escaped}' AND a.file <> '{escaped}' AND {in_view_in} RETURN count(*) LIMIT 1"
     );
     if let Ok(result) = backend.raw_query(&q2) {
         if let Some(row) = result.first() {

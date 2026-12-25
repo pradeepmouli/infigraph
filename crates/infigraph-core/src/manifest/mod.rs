@@ -68,12 +68,17 @@ pub fn query_deps(backend: &dyn GraphBackend) -> Result<Vec<DepEntry>> {
     // `file` ids are namespaced (`org/repo/...`), which is how we isolate the repo.
     let q = if let Some(repo) = backend.repo_filter() {
         let r = crate::escape_str(repo);
+        let in_view = backend.scope().holds_all(&["m", "e"]);
         format!(
-            "MATCH (m:Module)-[:DEPENDS_ON]->(d:Dependency) WHERE m.file STARTS WITH '{r}/' \
+            "MATCH (m:Module)-[e:DEPENDS_ON]->(d:Dependency) WHERE m.file STARTS WITH '{r}/' AND {in_view} \
              RETURN DISTINCT d.name, d.version, d.ecosystem, d.is_dev ORDER BY d.ecosystem, d.name"
         )
     } else {
-        "MATCH (d:Dependency) RETURN d.name, d.version, d.ecosystem, d.is_dev ORDER BY d.ecosystem, d.name".to_string()
+        let in_view = backend.scope().holds("d");
+        format!(
+            "MATCH (d:Dependency) WHERE {in_view} \
+             RETURN d.name, d.version, d.ecosystem, d.is_dev ORDER BY d.ecosystem, d.name"
+        )
     };
     let rows = backend.raw_query(&q)?;
 
@@ -806,7 +811,7 @@ mod tests {
         store_manifest(&backend, &result1).unwrap();
 
         let conn = backend.inner().connection().unwrap();
-        let gq = crate::graph::GraphQuery::new(&conn);
+        let gq = crate::graph::GraphQuery::new(&conn, crate::graph::Scope::SOLE);
         let rows = gq
             .raw_query("MATCH (d:Dependency) WHERE d.id = 'pypi::requests' RETURN d.version")
             .unwrap();

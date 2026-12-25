@@ -30,16 +30,33 @@ pub struct QualityBaseline {
 impl QualityMetrics {
     /// Capture current quality metrics from the graph store and security scanner.
     pub fn capture(root: &Path, backend: &dyn GraphBackend) -> Result<Self> {
-        let symbols = count_query(backend, "MATCH (s:Symbol) RETURN count(s)");
-        let modules = count_query(backend, "MATCH (m:Module) RETURN count(m)");
-        let calls_edges = count_query(backend, "MATCH ()-[r:CALLS]->() RETURN count(r)");
-        let inherits_edges = count_query(backend, "MATCH ()-[r:INHERITS]->() RETURN count(r)");
+        let scope = backend.scope();
+        let in_view = scope.holds("s");
+        let in_view_module = scope.holds("m");
+        let in_view_edge = scope.holds("r");
+        let symbols = count_query(
+            backend,
+            &format!("MATCH (s:Symbol) WHERE {in_view} RETURN count(s)"),
+        );
+        let modules = count_query(
+            backend,
+            &format!("MATCH (m:Module) WHERE {in_view_module} RETURN count(m)"),
+        );
+        let calls_edges = count_query(
+            backend,
+            &format!("MATCH ()-[r:CALLS]->() WHERE {in_view_edge} RETURN count(r)"),
+        );
+        let inherits_edges = count_query(
+            backend,
+            &format!("MATCH ()-[r:INHERITS]->() WHERE {in_view_edge} RETURN count(r)"),
+        );
 
         let dead_rows = backend
-            .raw_query(
-                "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] \
-                 AND NOT EXISTS { MATCH ()-[:CALLS]->(s) } RETURN count(s)",
-            )
+            .raw_query(&format!(
+                "MATCH (s:Symbol) WHERE s.kind IN ['Function', 'Method'] AND {in_view} \
+                 AND NOT EXISTS {{ MATCH ()-[r:CALLS]->(s) WHERE {in_view_edge} }} \
+                 RETURN count(s)"
+            ))
             .unwrap_or_default();
         let dead_code_count = dead_rows
             .first()

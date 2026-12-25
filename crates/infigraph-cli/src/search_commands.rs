@@ -12,10 +12,11 @@ pub(crate) fn cmd_search(root: &Path, query: &str, limit: usize, alpha: f32) -> 
     prism.init_read_only()?;
 
     let backend = prism.backend().context("graph not initialized")?;
-    let rows = backend.raw_query(
-        "MATCH (s:Symbol) \
-             RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line",
-    )?;
+    let in_view = backend.scope().holds("s");
+    let rows = backend.raw_query(&format!(
+        "MATCH (s:Symbol) WHERE {in_view} \
+             RETURN s.id, s.name, s.kind, s.file, s.docstring, s.start_line, s.end_line"
+    ))?;
 
     if rows.is_empty() {
         println!("No symbols found. Run 'infigraph index' first.");

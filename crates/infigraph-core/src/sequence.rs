@@ -22,12 +22,15 @@ pub fn generate_sequence_mermaid(
     queue.push_back((entry_symbol_id.to_string(), 0));
     visited.insert(entry_symbol_id.to_string());
 
+    let in_view = backend.scope().holds_all(&["a", "r"]);
     while let Some((id, hop)) = queue.pop_front() {
         if hop >= depth {
             continue;
         }
         let esc = id.replace('\'', "\\'");
-        let q = format!("MATCH (a:Symbol)-[:CALLS]->(b:Symbol) WHERE a.id = '{esc}' RETURN b.id");
+        let q = format!(
+            "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE a.id = '{esc}' AND {in_view} RETURN b.id"
+        );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
                 if let Some(callee_id) = row.first() {
@@ -49,9 +52,11 @@ pub fn generate_sequence_mermaid(
 
     // Fetch name + file for all visited symbols
     let mut sym_info: HashMap<String, (String, String)> = HashMap::new(); // id -> (name, file)
+    let in_view = backend.scope().holds("s");
     for id in &visited {
         let esc = id.replace('\'', "\\'");
-        let q = format!("MATCH (s:Symbol) WHERE s.id = '{esc}' RETURN s.name, s.file");
+        let q =
+            format!("MATCH (s:Symbol) WHERE s.id = '{esc}' AND {in_view} RETURN s.name, s.file");
         if let Ok(rows) = backend.raw_query(&q) {
             if let Some(row) = rows.first() {
                 if row.len() >= 2 {

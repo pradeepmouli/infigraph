@@ -55,7 +55,8 @@ fn test_upsert_file_concurrent_correctness() {
             std::thread::spawn(move || {
                 let file = format!("file{i}.py");
                 let extraction = make_extraction(&file);
-                s.upsert_file(&extraction).unwrap();
+                s.upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+                    .unwrap();
             })
         })
         .collect();
@@ -86,11 +87,13 @@ fn test_remove_file_concurrent_correctness() {
     // Insert 4 files sequentially
     for i in 0..4 {
         let file = format!("file{i}.py");
-        store.upsert_file(&make_extraction(&file)).unwrap();
+        store
+            .upsert_file(&make_extraction(&file), infigraph_core::graph::Scope::SOLE)
+            .unwrap();
     }
 
     // Verify all 4 exist
-    let stats = store.stats().unwrap();
+    let stats = store.stats(infigraph_core::graph::Scope::SOLE).unwrap();
     assert_eq!(stats.files, 4);
 
     // Remove concurrently
@@ -98,7 +101,8 @@ fn test_remove_file_concurrent_correctness() {
         .map(|i| {
             let s = Arc::clone(&store);
             std::thread::spawn(move || {
-                s.remove_file(&format!("file{i}.py")).unwrap();
+                s.remove_file(&format!("file{i}.py"), infigraph_core::graph::Scope::SOLE)
+                    .unwrap();
             })
         })
         .collect();
@@ -133,7 +137,8 @@ fn test_upsert_file_blocks_when_locked() {
     let handle = std::thread::spawn(move || {
         let start = Instant::now();
         let extraction = make_extraction("blocked.py");
-        s.upsert_file(&extraction).unwrap();
+        s.upsert_file(&extraction, infigraph_core::graph::Scope::SOLE)
+            .unwrap();
         start.elapsed()
     });
 
@@ -167,8 +172,18 @@ fn test_mixed_read_write_concurrent() {
     let store = Arc::new(store);
 
     // Seed 2 files so readers have something to read
-    store.upsert_file(&make_extraction("seed0.py")).unwrap();
-    store.upsert_file(&make_extraction("seed1.py")).unwrap();
+    store
+        .upsert_file(
+            &make_extraction("seed0.py"),
+            infigraph_core::graph::Scope::SOLE,
+        )
+        .unwrap();
+    store
+        .upsert_file(
+            &make_extraction("seed1.py"),
+            infigraph_core::graph::Scope::SOLE,
+        )
+        .unwrap();
 
     let mut handles = Vec::new();
 
@@ -178,7 +193,8 @@ fn test_mixed_read_write_concurrent() {
         handles.push(std::thread::spawn(move || {
             for iter in 0..10 {
                 let file = format!("writer{writer_id}_iter{iter}.py");
-                s.upsert_file(&make_extraction(&file)).unwrap();
+                s.upsert_file(&make_extraction(&file), infigraph_core::graph::Scope::SOLE)
+                    .unwrap();
             }
         }));
     }
@@ -188,7 +204,7 @@ fn test_mixed_read_write_concurrent() {
         let s = Arc::clone(&store);
         handles.push(std::thread::spawn(move || {
             for _ in 0..10 {
-                let _stats = s.stats().unwrap();
+                let _stats = s.stats(infigraph_core::graph::Scope::SOLE).unwrap();
             }
         }));
     }
@@ -198,7 +214,7 @@ fn test_mixed_read_write_concurrent() {
     }
 
     // 2 seed files + 2 writers * 10 unique files = 22
-    let stats = store.stats().unwrap();
+    let stats = store.stats(infigraph_core::graph::Scope::SOLE).unwrap();
     assert_eq!(
         stats.files, 22,
         "expected 22 files (2 seed + 20 written), got {}",

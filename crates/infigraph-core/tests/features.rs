@@ -153,7 +153,14 @@ fn setup_graph() -> TestGraph {
     {
         let conn = store.connection().unwrap();
         let lock = store.write_lock().unwrap();
-        store.upsert_all_bulk(&conn, &extractions, &lock).unwrap();
+        store
+            .upsert_all_bulk(
+                &conn,
+                &extractions,
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
+            .unwrap();
     }
     TestGraph {
         _dir: dir,
@@ -243,7 +250,14 @@ fn implementation_edges_reach_patterns_checks_and_exports() {
     {
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
-        store.upsert_all_bulk(&conn, &extractions, &lock).unwrap();
+        store
+            .upsert_all_bulk(
+                &conn,
+                &extractions,
+                &lock,
+                infigraph_core::graph::Scope::SOLE,
+            )
+            .unwrap();
     }
     let backend = KuzuBackend::from_store(store);
     let patterns = infigraph_core::patterns::detect_all(&backend).unwrap();

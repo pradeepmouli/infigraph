@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use infigraph_core::extract::extract_file;
+use infigraph_core::graph::scope::Scope;
 use infigraph_core::graph::{names, GraphBackend, GraphStore, KuzuBackend};
 use infigraph_core::model::{FileExtraction, Relation, RelationKind, Span, Symbol, SymbolKind};
 use infigraph_core::scip::{freshness, import_scip_index, use_language_registry};
@@ -508,11 +509,17 @@ fn a_moved_file_keeps_its_scip_data_and_a_replay_finds_nothing_extra() {
                 let extension = &file[file.rfind('.').unwrap()..];
                 let pack = registry.for_extension(extension).unwrap();
                 let extracted = extract_file(file, text.as_bytes(), pack).unwrap();
-                store.upsert_file(&extracted).unwrap();
+                store.upsert_file(&extracted, Scope::SOLE).unwrap();
             }
         };
         let import = || {
-            import_scip_index(&from.join("scip.bin"), &store, Some(dir.path())).unwrap();
+            import_scip_index(
+                &from.join("scip.bin"),
+                &store,
+                Some(dir.path()),
+                Scope::SOLE,
+            )
+            .unwrap();
             everything(&store)
         };
         write("");

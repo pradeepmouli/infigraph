@@ -28,6 +28,8 @@ use infigraph_core::git_blame::SyncState;
 use infigraph_core::graph::observe::ObservedGraph;
 use infigraph_core::graph::query_exec::{LocalExec, QueryExec};
 use infigraph_core::graph::remote_exec::RemoteExec;
+use infigraph_core::graph::scope::sole_scope_behind;
+use infigraph_core::graph::Scope;
 
 use crate::code_links::{self, CodeLinkRow, LinkKind, CODE_LINKS_VERSION};
 use crate::query::DocQuery;
@@ -101,13 +103,24 @@ impl Live {
 /// The query that reads the members of the groups `keys` name: every symbol
 /// whose id is `key#<something>`. Shared by [`resolve`] and by `linked`, which
 /// reads the same members through a backend rather than an executor.
-pub(crate) fn group_query(keys: &[&str]) -> String {
+pub(crate) fn group_query(keys: &[&str], scope: Scope) -> String {
     let filter = keys
         .iter()
         .map(|k| format!("s.id STARTS WITH '{}#'", escape_str(k)))
         .collect::<Vec<_>>()
         .join(" OR ");
-    format!("MATCH (s:Symbol) WHERE {filter} RETURN s.id, s.file, s.start_line, s.end_line")
+    let in_view = scope.holds("s");
+    format!(
+        "MATCH (s:Symbol) WHERE ({filter}) AND {in_view} \
+         RETURN s.id, s.file, s.start_line, s.end_line"
+    )
+}
+
+/// The view a read of the code graph through `exec` is for. These reads get a bare
+/// executor from `ObservedGraph`, which may be a daemon of an older build, so the graph
+/// is asked (see [`sole_scope_behind`]).
+fn scope_of(exec: &dyn QueryExec) -> Scope {
+    sole_scope_behind(exec).unwrap_or(Scope::SOLE)
 }
 
 /// The groups among `keys` from the rows [`group_query`] returned: a key whose
@@ -204,8 +217,18 @@ fn rows_of(exec: &dyn QueryExec, cypher: &str) -> Vec<Vec<String>> {
 /// keys name a file the graph has. A key with no symbol of its own resolves to
 /// the group of same-named symbols it names, if there is one ([`groups_in`]).
 fn resolve(exec: &dyn QueryExec, keys: &[&str]) -> (HashMap<String, Live>, Vec<String>) {
+    resolve_in(exec, keys, scope_of(exec))
+}
+
+fn resolve_in(
+    exec: &dyn QueryExec,
+    keys: &[&str],
+    scope: Scope,
+) -> (HashMap<String, Live>, Vec<String>) {
     let mut live = HashMap::new();
     let mut modules = Vec::new();
+    let in_view = scope.holds("s");
+    let in_view_file = scope.holds("f");
     for batch in keys.chunks(BATCH) {
         let list = batch
             .iter()
@@ -215,7 +238,7 @@ fn resolve(exec: &dyn QueryExec, keys: &[&str]) -> (HashMap<String, Live>, Vec<S
         for row in rows_of(
             exec,
             &format!(
-                "MATCH (s:Symbol) WHERE s.id IN [{list}] \
+                "MATCH (s:Symbol) WHERE s.id IN [{list}] AND {in_view} \
                  RETURN s.id, s.file, s.start_line, s.end_line"
             ),
         ) {
@@ -231,7 +254,7 @@ fn resolve(exec: &dyn QueryExec, keys: &[&str]) -> (HashMap<String, Live>, Vec<S
             .filter(|k| !live.contains_key(*k))
             .collect();
         if !unresolved.is_empty() {
-            let rows = rows_of(exec, &group_query(&unresolved));
+            let rows = rows_of(exec, &group_query(&unresolved, scope));
             live.extend(groups_in(&unresolved, &rows));
         }
         let files: Vec<String> = batch
@@ -244,7 +267,7 @@ fn resolve(exec: &dyn QueryExec, keys: &[&str]) -> (HashMap<String, Live>, Vec<S
             for row in rows_of(
                 exec,
                 &format!(
-                    "MATCH (f:File) WHERE f.path IN [{}] RETURN f.path",
+                    "MATCH (f:File) WHERE f.path IN [{}] AND {in_view_file} RETURN f.path",
                     files.join(", ")
                 ),
             ) {
@@ -255,13 +278,15 @@ fn resolve(exec: &dyn QueryExec, keys: &[&str]) -> (HashMap<String, Live>, Vec<S
     (live, modules)
 }
 
-fn classify(exec: &dyn QueryExec, key: &str) -> Miss {
+fn classify(exec: &dyn QueryExec, key: &str, scope: Scope) -> Miss {
     let (file, name) = key.split_once("::").unwrap_or((key, ""));
+    let in_view = scope.holds("s");
+    let in_view_file = scope.holds("f");
     let exists = |id: &str| {
         !rows_of(
             exec,
             &format!(
-                "MATCH (s:Symbol) WHERE s.id = '{}' RETURN s.id LIMIT 1",
+                "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.id LIMIT 1",
                 escape_str(id)
             ),
         )
@@ -285,7 +310,7 @@ fn classify(exec: &dyn QueryExec, key: &str) -> Miss {
     let numbered = rows_of(
         exec,
         &format!(
-            "MATCH (s:Symbol) WHERE s.id STARTS WITH '{}#' RETURN count(s)",
+            "MATCH (s:Symbol) WHERE s.id STARTS WITH '{}#' AND {in_view} RETURN count(s)",
             escape_str(base)
         ),
     );
@@ -300,7 +325,7 @@ fn classify(exec: &dyn QueryExec, key: &str) -> Miss {
     let file_known = !rows_of(
         exec,
         &format!(
-            "MATCH (f:File) WHERE f.path = '{}' RETURN f.path LIMIT 1",
+            "MATCH (f:File) WHERE f.path = '{}' AND {in_view_file} RETURN f.path LIMIT 1",
             escape_str(file)
         ),
     )
@@ -579,6 +604,7 @@ pub(crate) fn symbols_in_files(
     let graph_path = infigraph_core::graph::names::live_of(root);
     let observed = ObservedGraph::open(root, &graph_path)?;
     observed.with_exec(|exec| {
+        let in_view = scope_of(exec).holds("s");
         let mut out: HashMap<String, Vec<FileSymbol>> = HashMap::new();
         for batch in files.chunks(BATCH) {
             let list = batch
@@ -588,7 +614,7 @@ pub(crate) fn symbols_in_files(
                 .join(", ");
             let rows = exec
                 .query_rows(&format!(
-                    "MATCH (s:Symbol) WHERE s.file IN [{list}] \
+                    "MATCH (s:Symbol) WHERE s.file IN [{list}] AND {in_view} \
                      RETURN s.file, s.id, s.kind, s.start_line, s.end_line, s.visibility"
                 ))
                 .map_err(|e| anyhow::anyhow!("the graph could not be read: {e}"))?;
@@ -633,7 +659,8 @@ fn unresolved_keys(
     keys: &[&str],
     hint_cap: usize,
 ) -> (HashMap<String, Live>, Vec<(String, Miss)>) {
-    let (live, modules) = resolve(exec, keys);
+    let scope = scope_of(exec);
+    let (live, modules) = resolve_in(exec, keys, scope);
     let mut unresolved: Vec<(String, Miss)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for key in keys {
@@ -641,7 +668,7 @@ fn unresolved_keys(
             continue;
         }
         let miss = if unresolved.len() < hint_cap {
-            classify(exec, key)
+            classify(exec, key, scope)
         } else {
             Miss::NoSuchSymbol
         };

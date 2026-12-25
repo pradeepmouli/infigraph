@@ -81,9 +81,10 @@ pub fn detect_path_traversal(
 }
 
 fn check_chain_sanitized(backend: &dyn GraphBackend, root: &Path, chain: &[String]) -> bool {
+    let in_view = backend.scope().holds("s");
     for symbol_id in chain {
         let result = backend.raw_query(&format!(
-            "MATCH (s:Symbol) WHERE s.id = '{}' RETURN s.file, s.start_line, s.end_line",
+            "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.file, s.start_line, s.end_line",
             crate::escape_str(symbol_id)
         ));
 
