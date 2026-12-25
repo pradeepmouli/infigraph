@@ -127,11 +127,36 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "MATCH (a:{} {{id: '{}'}}), (b:{} {{id: '{}'}})",
         "rows of a structured-data schema's own tables, which this part does not scope",
     ),
+    (
+        "infigraph-core/src/structured/carry.rs",
+        "MATCH (n:{}) RETURN n.id{wanted}",
+        "rows of a structured-data schema's own tables, which this part does not scope",
+    ),
+    (
+        "infigraph-core/src/structured/carry.rs",
+        "MATCH (a:{})-[e:{}]->(b:{}) RETURN a.id, b.id{wanted}",
+        "rows of a structured-data schema's own tables, which this part does not scope",
+    ),
+    (
+        "infigraph-core/src/structured/carry.rs",
+        "MERGE (n:{} {{id: '{}'}}){}",
+        "rows of a structured-data schema's own tables, which this part does not scope",
+    ),
+    (
+        "infigraph-core/src/structured/carry.rs",
+        "MATCH (x:{table} {{id: '{}'}}) RETURN x.id",
+        "rows of a structured-data schema's own tables, which this part does not scope",
+    ),
+    (
+        "infigraph-core/src/structured/carry.rs",
+        "MATCH (a:{} {{id: '{}'}}), (b:{} {{id: '{}'}}) MERGE (a)-[e:{}]->(b){}",
+        "rows of a structured-data schema's own tables, which this part does not scope",
+    ),
 ];
 
 /// How many entries [`ALLOWED`] has. A statement added to the list is a statement that
 /// runs across views: changing this number is meant to be seen in review.
-const ALLOWED_COUNT: usize = 11;
+const ALLOWED_COUNT: usize = 16;
 
 /// A floor on the scoped statements the walk finds, well under today's count.
 const SCOPED_STATEMENTS_AT_LEAST: usize = 200;
