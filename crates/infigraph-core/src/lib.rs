@@ -460,7 +460,7 @@ impl CodeIndex {
     /// crosses into another.
     #[doc(hidden)]
     pub fn init_kuzu_in_view(&mut self, scope: graph::Scope) -> Result<()> {
-        let kb = graph::KuzuBackend::open(&self.db_path)?.in_view(scope);
+        let kb = graph::KuzuBackend::open_in_view(&self.db_path, scope)?;
         self.backend_kind = BackendKind::Kuzu(kb);
         Ok(())
     }

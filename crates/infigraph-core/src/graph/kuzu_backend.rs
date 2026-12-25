@@ -54,6 +54,28 @@ pub(crate) fn is_transaction_control(query: &str) -> bool {
 /// explicit transaction, so no-op these exactly like Neo4jBackend::raw_query
 /// already does, rather than let every multi-statement "transactional" write
 /// silently break.
+/// How many views `store` holds, by its `View` table.
+fn views_in(store: &GraphStore) -> Result<usize> {
+    let conn = store.connection()?;
+    Ok(super::views::ViewRegistry::load(&conn)?.len())
+}
+
+/// Refuses a store that holds more than one view to a handle that names none. Such a
+/// handle reads and writes as view 0, which on a shared store is one worktree's view and
+/// most likely not the caller's.
+fn sole_view_only(store: &GraphStore, path: &Path) -> Result<()> {
+    let views = views_in(store)?;
+    anyhow::ensure!(
+        views <= 1,
+        "{} holds {views} worktree views, so one checkout cannot open it by itself. Its \
+         worktrees read and write it through the daemon: run `infigraph daemon start` in \
+         the worktree, or set {}=daemon",
+        path.display(),
+        crate::BACKEND_ENV
+    );
+    Ok(())
+}
+
 pub(crate) fn raw_query_on(store: &GraphStore, query: &str) -> Result<Vec<Vec<String>>> {
     if is_transaction_control(query) {
         return Ok(Vec::new());
@@ -82,14 +104,26 @@ pub struct KuzuBackend {
 }
 
 impl KuzuBackend {
+    /// Opens the store's one view. A store that several worktrees share has no such
+    /// view, and is refused: see [`Self::open_in_view`].
     pub fn open(path: &Path) -> Result<Self> {
         let store = super::shared::open_writer(path)?;
+        sole_view_only(&store, path)?;
         let scope = store.sole_scope();
+        Ok(Self { store, scope })
+    }
+
+    /// Opens the store as `scope`, a view the caller looked up for its root
+    /// (`ViewRegistry`): the way into a store that holds more than one.
+    pub fn open_in_view(path: &Path, scope: Scope) -> Result<Self> {
+        let store = super::shared::open_writer(path)?;
+        let scope = scope.with_keys(store.has_keys());
         Ok(Self { store, scope })
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let store = GraphStore::open_read_only(path)?;
+        sole_view_only(&store, path)?;
         Ok(Self::from_store(store))
     }
 
@@ -97,10 +131,13 @@ impl KuzuBackend {
         path: &Path,
     ) -> Result<(Self, Option<super::store::DegradeReason>)> {
         let (store, reason) = GraphStore::open_read_only_or_degrade(path)?;
+        sole_view_only(&store, path)?;
         Ok((Self::from_store(store), reason))
     }
 
-    /// Wrap an already-opened GraphStore (avoids double-open).
+    /// Wrap an already-opened GraphStore (avoids double-open), as its one view. The
+    /// constructors that take a path check that the store has one; a caller that wraps a
+    /// store of several gives the handle its view with [`Self::in_view`].
     ///
     /// Still takes the store by value: all 21 call sites hand over an owned
     /// one, and sharing is this type's business, not theirs.
@@ -137,6 +174,10 @@ impl GraphBackend for KuzuBackend {
 
     fn scope(&self) -> Scope {
         self.scope
+    }
+
+    fn views_in_store(&self) -> usize {
+        views_in(&self.store).unwrap_or(1)
     }
 
     fn stats(&self) -> Result<GraphStats> {

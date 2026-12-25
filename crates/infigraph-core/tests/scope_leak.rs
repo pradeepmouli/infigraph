@@ -292,8 +292,9 @@ fn inputs(views: &TwoViews) -> Inputs {
 
 /// Every read of [`READS`], made as `scope`.
 fn read_everything(views: &TwoViews, scope: Scope, inputs: &Inputs) -> Vec<(&'static str, String)> {
-    let backend = KuzuBackend::open_read_only(&views.graph_path())
-        .unwrap()
+    // By the store, not by its path: a handle opened by path is the store's one view,
+    // and this store holds several.
+    let backend = KuzuBackend::from_store(GraphStore::open_read_only(&views.graph_path()).unwrap())
         .in_view(scope);
     READS
         .iter()

@@ -255,3 +255,85 @@ fn a_registered_views_scope_is_keyed_as_the_store_is() {
     assert_eq!(scope.keyed(), f.store.sole_scope().keyed());
     assert_eq!(scope, Scope::of_view(1).unwrap());
 }
+
+/// A store with `views` roots registered, closed. Returns its directory and graph path.
+fn store_of(views: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store").join(names::STEM);
+    let store = GraphStore::open(&path).unwrap();
+    let lock = store.write_lock().unwrap();
+    let conn = store.connection().unwrap();
+    for n in 0..views {
+        let root = dir.path().join(format!("wt-{n}"));
+        std::fs::create_dir_all(&root).unwrap();
+        store.register_view(&conn, &lock, &root).unwrap();
+    }
+    (dir, path)
+}
+
+/// A handle that names no view reads and writes as view 0. On a store several worktrees
+/// share that is some other worktree's view, so a checkout that opens the store by itself
+/// is turned away with what to do instead, before it reads a row.
+#[test]
+fn a_checkout_cannot_open_a_store_of_two_views_by_itself() {
+    use infigraph_core::graph::KuzuBackend;
+    let (_dir, path) = store_of(2);
+
+    let refusals = [
+        KuzuBackend::open(&path).map(|_| ()).unwrap_err(),
+        KuzuBackend::open_read_only(&path).map(|_| ()).unwrap_err(),
+        KuzuBackend::open_read_only_or_degrade(&path)
+            .map(|_| ())
+            .unwrap_err(),
+    ];
+    for err in refusals {
+        let text = format!("{err:#}");
+        assert!(text.contains("2 worktree views"), "{text}");
+        assert!(text.contains("daemon"), "{text}");
+    }
+}
+
+#[test]
+fn a_store_of_one_view_opens_as_it_always_did() {
+    use infigraph_core::graph::{GraphBackend, KuzuBackend};
+    let (_dir, path) = store_of(1);
+    assert_eq!(KuzuBackend::open(&path).unwrap().views_in_store(), 1);
+    assert_eq!(
+        KuzuBackend::open_read_only(&path).unwrap().views_in_store(),
+        1
+    );
+    let (backend, _) = KuzuBackend::open_read_only_or_degrade(&path).unwrap();
+    assert_eq!(backend.scope(), Scope::SOLE);
+}
+
+#[test]
+fn a_handle_that_names_its_view_opens_a_store_of_several_and_counts_them() {
+    use infigraph_core::graph::{GraphBackend, KuzuBackend};
+    let (_dir, path) = store_of(3);
+    let backend = KuzuBackend::open_in_view(&path, Scope::of_view(2).unwrap()).unwrap();
+    assert_eq!(backend.scope().view_number(), 2);
+    assert_eq!(backend.views_in_store(), 3);
+}
+
+/// The refusal has been in `prepare_caller_cypher` since the scope was added; until the
+/// store counted its views it had nothing to count.
+#[test]
+fn caller_cypher_without_the_view_bit_is_refused_at_two_views() {
+    use infigraph_core::graph::{GraphBackend, KuzuBackend};
+    let (_dir, path) = store_of(2);
+    let backend = KuzuBackend::open_in_view(&path, Scope::of_view(1).unwrap()).unwrap();
+
+    let err = backend
+        .caller_query("MATCH (s:Symbol) RETURN count(s)")
+        .expect_err("a query that names no view cannot run on a shared store");
+    let text = err.to_string();
+    assert!(text.contains("2 worktree views"), "{text}");
+    assert!(text.contains("$view_bit"), "{text}");
+
+    assert_eq!(
+        backend
+            .caller_query("MATCH (s:Symbol) WHERE (s.views & $view_bit) <> 0 RETURN count(s)")
+            .unwrap(),
+        [["0"]]
+    );
+}
