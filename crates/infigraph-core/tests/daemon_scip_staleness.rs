@@ -48,10 +48,12 @@ fn stale_project() -> tempfile::TempDir {
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
         store
-            .stamp_scip_generation_conn(&conn, &lock, None)
+            .stamp_scip_generation_conn(&conn, &lock, infigraph_core::graph::Scope::SOLE, None)
             .unwrap();
         for _ in 0..3 {
-            store.bump_ast_generation_conn(&conn, &lock).unwrap();
+            store
+                .bump_ast_generation_conn(&conn, &lock, infigraph_core::graph::Scope::SOLE)
+                .unwrap();
         }
     }
     project_dir
@@ -245,7 +247,7 @@ fn replayable_project() -> tempfile::TempDir {
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
         store
-            .stamp_scip_generation_conn(&conn, &lock, None)
+            .stamp_scip_generation_conn(&conn, &lock, infigraph_core::graph::Scope::SOLE, None)
             .unwrap();
     }
     std::fs::write(
@@ -588,10 +590,12 @@ fn two_language_project(recorded: &[&str]) -> tempfile::TempDir {
     let lock = store.write_lock().unwrap();
     let conn = store.connection().unwrap();
     store
-        .stamp_scip_generation_conn(&conn, &lock, None)
+        .stamp_scip_generation_conn(&conn, &lock, infigraph_core::graph::Scope::SOLE, None)
         .unwrap();
     for _ in 0..3 {
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, infigraph_core::graph::Scope::SOLE)
+            .unwrap();
     }
     drop(conn);
     drop(lock);
