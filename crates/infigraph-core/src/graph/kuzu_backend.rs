@@ -364,7 +364,8 @@ impl GraphBackend for KuzuBackend {
         let extractions: &[FileExtraction] = &to_write;
         if extractions.is_empty() {
             let conn = self.store.connection()?;
-            self.store.bump_ast_generation_conn(&conn, &write_lock)?;
+            self.store
+                .bump_ast_generation_conn(&conn, &write_lock, self.scope)?;
             return Ok(());
         }
 
@@ -456,7 +457,8 @@ impl GraphBackend for KuzuBackend {
 
         // R3.3.3: bump once per completed write, so sidecars built from a
         // now-stale generation can be detected rather than served.
-        self.store.bump_ast_generation_conn(&conn, &write_lock)?;
+        self.store
+            .bump_ast_generation_conn(&conn, &write_lock, self.scope)?;
 
         if let Some(dir) = self.store.db_dir() {
             crate::graph::store_util::stamp_healthy_graph_size_if_unset(
@@ -473,11 +475,11 @@ impl GraphBackend for KuzuBackend {
     }
 
     fn current_ast_generation(&self) -> Result<i64> {
-        self.store.current_ast_generation()
+        self.store.current_ast_generation_in(self.scope)
     }
 
     fn current_scip_generation(&self) -> Result<i64> {
-        self.store.current_scip_generation()
+        self.store.current_scip_generation_in(self.scope)
     }
 
     fn distinct_languages(&self) -> Result<Vec<String>> {

@@ -89,6 +89,11 @@ impl<'a> GatedConnection<'a> {
 
     /// The raw connection, for the checkpoint itself and the open path. Not
     /// `pub`: a statement on it skips the gate.
+    /// The store this connection is on.
+    pub(super) fn store(&self) -> &'a GraphStore {
+        self.store
+    }
+
     pub(super) fn raw(&self) -> &Connection<'a> {
         &self.conn
     }

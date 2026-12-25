@@ -1,0 +1,257 @@
+//! The views a store holds, by the root each was registered for.
+//!
+//! A worktree asks the store for the view of its root and gets a number: the one it had,
+//! or the lowest one free. The number is the bit its rows carry, so it must never be
+//! handed to two roots at once, and a root must never hold two.
+
+use std::path::Path;
+
+use infigraph_core::graph::query_exec::{LocalExec, QueryExec};
+use infigraph_core::graph::scope::MAX_VIEWS;
+use infigraph_core::graph::views::ViewRegistry;
+use infigraph_core::graph::{names, GraphStore, Scope};
+
+fn rows(store: &GraphStore, cypher: &str) -> Vec<Vec<String>> {
+    let conn = store.connection().unwrap();
+    LocalExec::new(&conn)
+        .query_rows(cypher)
+        .unwrap_or_else(|e| panic!("{cypher}\n{e}"))
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    store: GraphStore,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(&dir.path().join("store").join(names::STEM)).unwrap();
+        Fixture { dir, store }
+    }
+
+    /// A directory under the fixture, made, as a worktree root would be.
+    fn root(&self, name: &str) -> std::path::PathBuf {
+        let path = self.dir.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn register(&self, root: &Path) -> anyhow::Result<Scope> {
+        let lock = self.store.write_lock().unwrap();
+        let conn = self.store.connection().unwrap();
+        self.store.register_view(&conn, &lock, root)
+    }
+
+    fn forget(&self, number: u8) {
+        let lock = self.store.write_lock().unwrap();
+        let conn = self.store.connection().unwrap();
+        self.store.forget_view(&conn, &lock, number).unwrap();
+    }
+
+    fn registry(&self) -> ViewRegistry {
+        let conn = self.store.connection().unwrap();
+        ViewRegistry::load(&conn).unwrap()
+    }
+
+    fn numbers(&self) -> Vec<String> {
+        rows(
+            &self.store,
+            "MATCH (v:View) RETURN v.number ORDER BY v.number",
+        )
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+    }
+}
+
+#[test]
+fn the_first_root_takes_view_zero() {
+    let f = Fixture::new();
+    let a = f.root("a");
+
+    assert_eq!(f.register(&a).unwrap().view_number(), 0);
+
+    assert_eq!(f.numbers(), ["0"], "view 0 took the root, no row was added");
+    let registry = f.registry();
+    assert_eq!(registry.len(), 1);
+    assert_eq!(registry.roots(), [(0, a.canonicalize().unwrap())]);
+    assert_eq!(registry.scope_of(&a).unwrap().view_number(), 0);
+}
+
+#[test]
+fn a_second_root_takes_the_lowest_free_number() {
+    let f = Fixture::new();
+    let (a, b, c) = (f.root("a"), f.root("b"), f.root("c"));
+
+    assert_eq!(f.register(&a).unwrap().view_number(), 0);
+    assert_eq!(f.register(&b).unwrap().view_number(), 1);
+    assert_eq!(f.register(&c).unwrap().view_number(), 2);
+
+    let registry = f.registry();
+    assert_eq!(registry.len(), 3);
+    assert_eq!(registry.scope_of(&b).unwrap().view_number(), 1);
+    assert_eq!(
+        rows(
+            &f.store,
+            "MATCH (v:View {number: 2}) RETURN v.ast_generation, v.scip_generation"
+        ),
+        [["0", "0"]],
+        "a view starts with nothing counted"
+    );
+}
+
+#[test]
+fn a_root_no_view_was_registered_for_has_no_scope() {
+    let f = Fixture::new();
+    let (a, b) = (f.root("a"), f.root("b"));
+    f.register(&a).unwrap();
+    assert!(f.registry().scope_of(&b).is_none());
+}
+
+#[test]
+fn the_same_root_twice_is_one_view() {
+    let f = Fixture::new();
+    let (a, b) = (f.root("a"), f.root("b"));
+    f.register(&a).unwrap();
+    assert_eq!(f.register(&b).unwrap().view_number(), 1);
+
+    assert_eq!(f.register(&b).unwrap().view_number(), 1);
+    // The same directory under another spelling.
+    assert_eq!(
+        f.register(&f.dir.path().join("a").join("..").join("b"))
+            .unwrap()
+            .view_number(),
+        1
+    );
+    #[cfg(unix)]
+    {
+        let link = f.dir.path().join("link-to-b");
+        std::os::unix::fs::symlink(&b, &link).unwrap();
+        assert_eq!(f.register(&link).unwrap().view_number(), 1);
+        assert_eq!(f.registry().scope_of(&link).unwrap().view_number(), 1);
+    }
+    assert_eq!(f.numbers(), ["0", "1"]);
+}
+
+#[test]
+fn a_freed_number_is_reused() {
+    let f = Fixture::new();
+    let (a, b, c, d) = (f.root("a"), f.root("b"), f.root("c"), f.root("d"));
+    f.register(&a).unwrap();
+    f.register(&b).unwrap();
+    f.register(&c).unwrap();
+
+    f.forget(1);
+    assert!(f.registry().scope_of(&b).is_none());
+    assert_eq!(f.numbers(), ["0", "2"]);
+
+    assert_eq!(f.register(&d).unwrap().view_number(), 1);
+    assert_eq!(f.numbers(), ["0", "1", "2"]);
+}
+
+/// The store makes view 0 for a graph that has no view at all. One that still has views
+/// has given 0 up on purpose: a row grown back would be a view of no root, holding a
+/// number the next worktree should get.
+#[test]
+fn forgetting_view_zero_lasts_through_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store").join(names::STEM);
+    let (a, b, c) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("c"),
+    );
+    for root in [&a, &b, &c] {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    {
+        let store = GraphStore::open(&path).unwrap();
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        store.register_view(&conn, &lock, &a).unwrap();
+        store.register_view(&conn, &lock, &b).unwrap();
+        store.forget_view(&conn, &lock, 0).unwrap();
+    }
+    let store = GraphStore::open(&path).unwrap();
+    assert_eq!(
+        rows(&store, "MATCH (v:View) RETURN v.number ORDER BY v.number"),
+        [["1"]]
+    );
+    let lock = store.write_lock().unwrap();
+    let conn = store.connection().unwrap();
+    assert_eq!(
+        store.register_view(&conn, &lock, &c).unwrap().view_number(),
+        0
+    );
+}
+
+#[test]
+fn the_sixty_third_view_is_refused_by_name() {
+    let f = Fixture::new();
+    for n in 0..MAX_VIEWS {
+        let root = f.root(&format!("wt-{n}"));
+        assert_eq!(f.register(&root).unwrap().view_number(), n);
+    }
+    let one_too_many = f.root("one-too-many");
+    let err = f
+        .register(&one_too_many)
+        .expect_err("a store holds at most 62 views");
+    let text = err.to_string();
+    assert!(text.contains("62 views"), "{text}");
+    assert!(text.contains("one-too-many"), "{text}");
+    assert_eq!(
+        f.registry().len(),
+        usize::from(MAX_VIEWS),
+        "nothing was added"
+    );
+}
+
+#[test]
+fn a_root_with_a_quote_and_a_backslash_in_its_name_is_found_again() {
+    let f = Fixture::new();
+    let plain = f.root("plain");
+    let odd = f.root("it's a \\ root");
+    f.register(&plain).unwrap();
+
+    assert_eq!(f.register(&odd).unwrap().view_number(), 1);
+    assert_eq!(f.register(&odd).unwrap().view_number(), 1);
+    assert_eq!(f.registry().roots()[1], (1, odd.canonicalize().unwrap()));
+}
+
+/// A read-only open of a graph no writer of this schema has opened: it has no `View`
+/// table, and it holds the one view every graph held before.
+#[test]
+fn a_graph_from_before_the_table_loads_as_one_view_of_no_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(names::STEM);
+    {
+        let store = GraphStore::open(&path).unwrap();
+        let conn = store.connection().unwrap();
+        for statement in [
+            "MATCH (v:View) DELETE v",
+            "DROP TABLE View",
+            "MATCH (g:GraphMeta {id: 'singleton'}) SET g.schema_version = 3",
+        ] {
+            conn.query(statement)
+                .unwrap_or_else(|e| panic!("{statement}\n{e}"));
+        }
+    }
+    let store = GraphStore::open_read_only(&path).unwrap();
+    let conn = store.connection().unwrap();
+    let registry = ViewRegistry::load(&conn).unwrap();
+    assert_eq!(registry.len(), 1);
+    assert_eq!(registry.roots(), [(0, std::path::PathBuf::new())]);
+}
+
+/// A view's scope keys rows the way the graph does (`Scope::keyed`), as the store's own
+/// sole scope does.
+#[test]
+fn a_registered_views_scope_is_keyed_as_the_store_is() {
+    let f = Fixture::new();
+    let (a, b) = (f.root("a"), f.root("b"));
+    f.register(&a).unwrap();
+    let scope = f.register(&b).unwrap();
+    assert_eq!(scope.keyed(), f.store.sole_scope().keyed());
+    assert_eq!(scope, Scope::of_view(1).unwrap());
+}

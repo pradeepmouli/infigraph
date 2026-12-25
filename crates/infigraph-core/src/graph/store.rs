@@ -1983,6 +1983,10 @@ impl GraphStore {
         // Before the stamp: a graph stamped with this version has `views` on every
         // table of the code graph, plugin edge tables included, or this open fails.
         super::schema::add_views_where_missing(&conn)?;
+        // Before the stamp as well: a graph stamped with this version counts its
+        // generations on `View` rows, and the first view of a graph from before them
+        // takes the counters `GraphMeta` had. The stamp is what says the graph was.
+        super::views::ensure_first_view(&conn)?;
         // R8.1 (#85): stamp the schema version this binary just ensured.
         // ON CREATE initializes BOTH generation counters explicitly --
         // Kuzu's NULL+1=NULL arithmetic on a never-initialized column bit
@@ -2015,8 +2019,9 @@ impl GraphStore {
         &self,
         conn: &GatedConnection<'_>,
         _witness: &WriteLock,
+        scope: Scope,
     ) -> Result<i64> {
-        let generation = bump_ast_generation(conn)?;
+        let generation = bump_ast_generation(conn, scope)?;
         // #75: whatever was last concluded about the embeddings was about
         // the generation before this one. Only for the project's own graph:
         // a rebuild at `graph.rebuilding` counts from 1 in a file that is
@@ -2063,9 +2068,10 @@ impl GraphStore {
         &self,
         conn: &GatedConnection<'_>,
         _witness: &WriteLock,
+        scope: Scope,
         enriched_ast_generation: Option<i64>,
     ) -> Result<i64> {
-        stamp_scip_generation(conn, enriched_ast_generation)
+        stamp_scip_generation(conn, scope, enriched_ast_generation)
     }
 
     /// Read the graph's current AST generation without bumping it. Returns 0
@@ -2074,7 +2080,13 @@ impl GraphStore {
     /// sidecar's recorded generation against this should treat 0 as "no
     /// generation recorded yet", not a real generation value.
     pub fn current_ast_generation(&self) -> Result<i64> {
-        read_generation_field(self, "ast_generation")
+        self.current_ast_generation_in(self.sole_scope())
+    }
+
+    /// [`Self::current_ast_generation`] of one view. Each view counts its own writes: a
+    /// view with no row yet reads 0.
+    pub fn current_ast_generation_in(&self, scope: Scope) -> Result<i64> {
+        read_generation_field(self, scope, "ast_generation")
     }
 
     /// Read the graph's current SCIP-enrichment generation without bumping
@@ -2084,7 +2096,12 @@ impl GraphStore {
     /// staleness on its own; see `doctor::check_scip_staleness` for the
     /// actual "meaningfully behind" comparison.
     pub fn current_scip_generation(&self) -> Result<i64> {
-        read_generation_field(self, "scip_generation")
+        self.current_scip_generation_in(self.sole_scope())
+    }
+
+    /// [`Self::current_scip_generation`] of one view.
+    pub fn current_scip_generation_in(&self, scope: Scope) -> Result<i64> {
+        read_generation_field(self, scope, "scip_generation")
     }
 
     /// The only route to a connection on the code graph: every statement on it goes
@@ -2258,12 +2275,13 @@ impl std::fmt::Display for GraphStats {
 /// before this shipped: two ast bumps created the row with only
 /// ast_generation set, then the scip write found scip_generation NULL).
 /// `stamp_scip_generation` below initializes both for the same reason.
-fn bump_ast_generation(conn: &GatedConnection) -> Result<i64> {
+fn bump_ast_generation(conn: &GatedConnection, scope: Scope) -> Result<i64> {
     write_generation_field(
         conn,
+        scope,
         "ast_generation",
-        "ON CREATE SET g.ast_generation = 1, g.scip_generation = 0 \
-         ON MATCH SET g.ast_generation = g.ast_generation + 1",
+        "ON CREATE SET v.root = '', v.ast_generation = 1, v.scip_generation = 0 \
+         ON MATCH SET v.ast_generation = v.ast_generation + 1",
     )
 }
 
@@ -2273,10 +2291,11 @@ fn bump_ast_generation(conn: &GatedConnection) -> Result<i64> {
 /// as one expression.
 fn stamp_scip_generation(
     conn: &GatedConnection,
+    scope: Scope,
     enriched_ast_generation: Option<i64>,
 ) -> Result<i64> {
-    let ast = read_generation_field_conn(conn, "ast_generation")?;
-    let scip = read_generation_field_conn(conn, "scip_generation")?;
+    let ast = read_generation_field_conn(conn, scope, "ast_generation")?;
+    let scip = read_generation_field_conn(conn, scope, "scip_generation")?;
     let target = enriched_ast_generation
         .unwrap_or(ast)
         .min(ast)
@@ -2284,34 +2303,35 @@ fn stamp_scip_generation(
         .max(1);
     write_generation_field(
         conn,
+        scope,
         "scip_generation",
         &format!(
-            "ON CREATE SET g.ast_generation = 0, g.scip_generation = {target} \
-             ON MATCH SET g.scip_generation = {target}"
+            "ON CREATE SET v.root = '', v.ast_generation = 0, v.scip_generation = {target} \
+             ON MATCH SET v.scip_generation = {target}"
         ),
     )
 }
 
-/// Runs `MERGE (g:GraphMeta {id: 'singleton'}) <set_clauses>` and reads
-/// back `g.<field>`. `field` is always a literal from the two callers
+/// Runs `MERGE (v:View {number: <the scope's>}) <set_clauses>` and reads
+/// back `v.<field>`. `field` is always a literal from the two callers
 /// above, never external input, so interpolating it is safe.
 fn write_generation_field(
     conn: &GatedConnection,
+    scope: Scope,
     field: &'static str,
     set_clauses: &str,
 ) -> Result<i64> {
-    conn.query(&format!(
-        "MERGE (g:GraphMeta {{id: 'singleton'}}) {set_clauses}"
-    ))
-    .map_err(|e| anyhow::anyhow!("failed to write graph {field}: {e}"))?;
+    let view = scope.view_number();
+    conn.query(&format!("MERGE (v:View {{number: {view}}}) {set_clauses}"))
+        .map_err(|e| anyhow::anyhow!("failed to write graph {field}: {e}"))?;
     let mut result = conn
         .query(&format!(
-            "MATCH (g:GraphMeta {{id: 'singleton'}}) RETURN g.{field}"
+            "MATCH (v:View {{number: {view}}}) RETURN v.{field}"
         ))
         .map_err(|e| anyhow::anyhow!("failed to read graph {field} after write: {e}"))?;
     let row = result
         .next()
-        .context("GraphMeta singleton missing immediately after MERGE")?;
+        .context("the view's row is missing immediately after MERGE")?;
     let val = row
         .first()
         .with_context(|| format!("graph {field} query returned an empty row"))?;
@@ -2325,16 +2345,19 @@ fn write_generation_field(
 /// Returns 0 (see both callers' doc comments for what 0 means for each
 /// field) when the singleton row doesn't exist or the field can't be
 /// parsed.
-fn read_generation_field(store: &GraphStore, field: &'static str) -> Result<i64> {
+fn read_generation_field(store: &GraphStore, scope: Scope, field: &'static str) -> Result<i64> {
     let conn = store.connection()?;
-    read_generation_field_conn(&conn, field)
+    read_generation_field_conn(&conn, scope, field)
 }
 
 /// `read_generation_field` on an already-open connection (the stamp path
 /// reads both counters on the write connection it is about to write with).
-fn read_generation_field_conn(conn: &GatedConnection, field: &'static str) -> Result<i64> {
-    // `GraphMeta` is the store's own row: the scope is not used to read it.
-    Ok(super::queries::GraphQuery::new(conn, Scope::SOLE).generation(field))
+fn read_generation_field_conn(
+    conn: &GatedConnection,
+    scope: Scope,
+    field: &'static str,
+) -> Result<i64> {
+    Ok(super::queries::GraphQuery::new(conn, scope).generation(field))
 }
 
 #[cfg(test)]
@@ -3706,14 +3729,14 @@ mod tests {
         drop(GraphStore::open(&db_path).unwrap());
 
         let db = Database::new(&db_path, SystemConfig::default()).unwrap();
-        assert_eq!(read_stored_schema_version(&db), 3);
+        assert_eq!(read_stored_schema_version(&db), 4);
         let err = refuse_schema_newer_than(&db, &db_path, 1)
             .expect_err("a binary of schema 1 must refuse a graph of a later schema");
         let text = err.to_string();
         assert!(text.contains("newer infigraph"), "{text}");
-        assert!(text.contains("schema v3"), "{text}");
+        assert!(text.contains("schema v4"), "{text}");
         assert!(text.contains("up to v1"), "{text}");
-        refuse_schema_newer_than(&db, &db_path, 3).expect("this build opens it");
+        refuse_schema_newer_than(&db, &db_path, 4).expect("this build opens it");
     }
 
     /// Schema 3 keys the file rows by `vkey`. A binary that knows schema 2 creates those
@@ -3727,10 +3750,27 @@ mod tests {
 
         let db = Database::new(&db_path, SystemConfig::default()).unwrap();
         let err = refuse_schema_newer_than(&db, &db_path, 2)
-            .expect_err("a binary of schema 2 must refuse a graph of schema 3");
+            .expect_err("a binary of schema 2 must refuse a graph of a later schema");
         let text = err.to_string();
-        assert!(text.contains("schema v3"), "{text}");
+        assert!(text.contains("schema v4"), "{text}");
         assert!(text.contains("up to v2"), "{text}");
+    }
+
+    /// Schema 4 moved the generation counters to `View` rows. A binary that knows only
+    /// schema 3 would count its writes on `GraphMeta`, where nothing reads them any more,
+    /// and every cache keyed by a generation would look current after its write.
+    #[test]
+    fn a_binary_that_knows_schema_three_refuses_schema_four() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(crate::graph::names::STEM);
+        drop(GraphStore::open(&db_path).unwrap());
+
+        let db = Database::new(&db_path, SystemConfig::default()).unwrap();
+        let err = refuse_schema_newer_than(&db, &db_path, 3)
+            .expect_err("a binary of schema 3 must refuse a graph of schema 4");
+        let text = err.to_string();
+        assert!(text.contains("schema v4"), "{text}");
+        assert!(text.contains("up to v3"), "{text}");
     }
 
     /// The epoch check on a view's map: rows read before a commit say less than the
@@ -3900,11 +3940,15 @@ mod tests {
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
 
-        let first = store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        let first = store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
         assert_eq!(first, 1, "the first bump creates the counter at 1");
         assert_eq!(store.current_ast_generation().unwrap(), 1);
 
-        let second = store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        let second = store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
         assert_eq!(second, 2, "each subsequent bump increments by 1");
         assert_eq!(store.current_ast_generation().unwrap(), 2);
     }
@@ -3920,8 +3964,12 @@ mod tests {
 
         // AST-only writes (watcher batches, ordinary reindexes) must never
         // move scip_generation -- that's the entire point of R3.3.4's split.
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
         assert_eq!(store.current_ast_generation().unwrap(), 2);
         assert_eq!(
             store.current_scip_generation().unwrap(),
@@ -3934,7 +3982,7 @@ mod tests {
         // enrichment" (what doctor and the daemon's R3.3.4a trigger compare)
         // -- not a running count of imports, which could never catch up.
         let stamped = store
-            .stamp_scip_generation_conn(&conn, &lock, None)
+            .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, None)
             .unwrap();
         assert_eq!(stamped, 2);
         assert_eq!(store.current_scip_generation().unwrap(), 2);
@@ -3942,12 +3990,16 @@ mod tests {
         assert_eq!(store.current_ast_generation().unwrap(), 2);
 
         // Two more AST writes: 2 behind. Re-enrich: caught up again.
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
         assert_eq!(store.current_scip_generation().unwrap(), 2);
         assert_eq!(
             store
-                .stamp_scip_generation_conn(&conn, &lock, None)
+                .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, None)
                 .unwrap(),
             4
         );
@@ -3964,13 +4016,15 @@ mod tests {
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
         for _ in 0..5 {
-            store.bump_ast_generation_conn(&conn, &lock).unwrap();
+            store
+                .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+                .unwrap();
         }
 
         // Started at 3, five writes exist now: 2 of them are still stale.
         assert_eq!(
             store
-                .stamp_scip_generation_conn(&conn, &lock, Some(3))
+                .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, Some(3))
                 .unwrap(),
             3
         );
@@ -3978,14 +4032,14 @@ mod tests {
         // counters underneath) is capped at what the graph actually has.
         assert_eq!(
             store
-                .stamp_scip_generation_conn(&conn, &lock, Some(10))
+                .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, Some(10))
                 .unwrap(),
             5
         );
         // Never backwards: a late-landing older import must not un-enrich.
         assert_eq!(
             store
-                .stamp_scip_generation_conn(&conn, &lock, Some(2))
+                .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, Some(2))
                 .unwrap(),
             5
         );
@@ -3995,7 +4049,7 @@ mod tests {
         let fresh_conn = fresh.connection().unwrap();
         assert_eq!(
             fresh
-                .stamp_scip_generation_conn(&fresh_conn, &fresh_lock, Some(0))
+                .stamp_scip_generation_conn(&fresh_conn, &fresh_lock, Scope::SOLE, Some(0))
                 .unwrap(),
             1
         );
@@ -4013,7 +4067,7 @@ mod tests {
 
         assert_eq!(
             store
-                .stamp_scip_generation_conn(&conn, &lock, None)
+                .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, None)
                 .unwrap(),
             1
         );

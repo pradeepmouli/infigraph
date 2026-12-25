@@ -4,7 +4,7 @@
 //! unparseable embeddings sidecar, and a stale generation marker.
 
 use infigraph_core::doctor::CheckStatus;
-use infigraph_core::graph::{db_lock_path, GraphStore};
+use infigraph_core::graph::{db_lock_path, GraphStore, Scope};
 use infigraph_core::verify::run_verify;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -179,7 +179,9 @@ fn stale_generation_marker_is_a_warn_and_matching_one_a_pass() {
         let store = GraphStore::open(&graph_path).unwrap();
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
         infigraph_core::embed::save_embeddings(&emb_path, &[("sym".to_string(), vec![0.1; 4])])
             .unwrap();
         infigraph_core::embed::write_generation_marker(&emb_path, 1).unwrap();
@@ -197,7 +199,9 @@ fn stale_generation_marker_is_a_warn_and_matching_one_a_pass() {
         let store = GraphStore::open(&graph_path).unwrap();
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
     }
 
     let results = run_verify(&root);

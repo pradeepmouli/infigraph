@@ -195,7 +195,15 @@ pub const MIGRATIONS: &[&str] = &[
 /// 3: a graph built from nothing keys the rows of [`KEYED_NODE_TABLES`] by `vkey`, and
 /// `id` is an ordinary column there (`graph::view_map`). A binary from before it creates
 /// those rows without a key, which the engine refuses, so it must not write this graph.
-pub const SCHEMA_VERSION: i64 = 3;
+///
+/// 4: the graph has a `View` table, and each view's generation counters are on its row
+/// there. A binary from before it counts on `GraphMeta`, so a write of its would move a
+/// counter nothing reads any more, and it must not write this graph.
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// The first [`SCHEMA_VERSION`] whose graphs count their generations on `View` rows. A
+/// graph stamped below it counts on `GraphMeta` until a writer opens it.
+pub const VIEW_TABLE_SINCE_SCHEMA: i64 = 4;
 
 /// The first [`SCHEMA_VERSION`] whose tables all carry `views`. A graph stamped below it
 /// has no such column until a writer opens it.
@@ -395,6 +403,11 @@ pub const CREATE_SCHEMA: &[&str] = &[
     // leaving INHERITS edges and other compiler-verified data silently out
     // of sync with a live-watched codebase.
     "CREATE NODE TABLE IF NOT EXISTS GraphMeta(id STRING, ast_generation INT64, scip_generation INT64, schema_version INT64, PRIMARY KEY(id))",
+    // The views this store holds: a worktree root registered with it, under a number
+    // whose bit its rows carry in `views`. The table is the store's own, as `GraphMeta`
+    // is, and has no `views` column. A view's generation counters are on its row, so a
+    // write in one worktree does not move what another worktree's caches key by.
+    "CREATE NODE TABLE IF NOT EXISTS View(number INT64, root STRING, ast_generation INT64, scip_generation INT64, PRIMARY KEY(number))",
 ];
 
 use super::gated::GatedConnection;

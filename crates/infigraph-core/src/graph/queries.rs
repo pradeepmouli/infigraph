@@ -43,17 +43,35 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         self.scope
     }
 
-    /// A `GraphMeta` generation counter (`ast_generation` or
-    /// `scip_generation`); 0 when the graph has none yet or it cannot be
+    /// A generation counter of this value's view (`ast_generation` or
+    /// `scip_generation`); 0 when the view has none yet or it cannot be
     /// read, which every caller treats as "no generation", never as a value.
+    ///
+    /// Each view counts on its own `View` row. A graph no writer of this schema has
+    /// opened has no such table and counts on `GraphMeta`, as its one view always did.
+    /// The statement on `View` fails there, and only a graph stamped before the table
+    /// answers the second one: a graph of this schema whose `View` read failed has no
+    /// generation to give, and `GraphMeta`'s counters there are the ones it stopped at.
     pub fn generation(&self, field: &'static str) -> i64 {
-        self.exec
-            .query_rows(&format!(
-                "MATCH (g:GraphMeta {{id: 'singleton'}}) RETURN g.{field}"
-            ))
-            .ok()
-            .and_then(|rows| rows.first()?.first()?.to_string().parse().ok())
-            .unwrap_or(0)
+        let first = |rows: Vec<Vec<String>>| -> Option<i64> {
+            rows.first()?.first()?.to_string().parse().ok()
+        };
+        let view = self.scope.view_number();
+        match self.exec.query_rows(&format!(
+            "MATCH (v:View {{number: {view}}}) RETURN v.{field}"
+        )) {
+            Ok(rows) => first(rows).unwrap_or(0),
+            Err(_) => self
+                .exec
+                .query_rows(&format!(
+                    "MATCH (g:GraphMeta {{id: 'singleton'}}) \
+                     WHERE g.schema_version < {since} RETURN g.{field}",
+                    since = super::schema::VIEW_TABLE_SINCE_SCHEMA
+                ))
+                .ok()
+                .and_then(first)
+                .unwrap_or(0),
+        }
     }
 
     /// Find all symbols in a file.

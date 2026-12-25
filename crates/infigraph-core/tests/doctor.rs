@@ -12,7 +12,7 @@ use infigraph_core::doctor::{
 // inspects /proc or lsof, neither of which exists on Windows.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use infigraph_core::doctor::check_graph_holders;
-use infigraph_core::graph::GraphStore;
+use infigraph_core::graph::{GraphStore, Scope};
 use infigraph_core::lockfile::LockInfo;
 use infigraph_core::multi::{Registry, RepoEntry};
 
@@ -1309,12 +1309,18 @@ fn check_scip_staleness_warns_when_scip_generation_behind_ast_generation() {
         let store = GraphStore::open(&graph_path).unwrap();
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
         store
-            .stamp_scip_generation_conn(&conn, &lock, None)
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
             .unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, None)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
         // ast_generation=3, scip_generation=1 -- 2 generations behind.
     }
 
@@ -1352,12 +1358,18 @@ fn check_scip_staleness_does_not_warn_when_every_language_is_disabled() {
             "CREATE (:Module {vkey: 'v0:a.py', id: 'a.py', name: 'a', file: 'a.py', language: 'python', content_hash: 'x'})",
         )
         .unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
         store
-            .stamp_scip_generation_conn(&conn, &lock, None)
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
             .unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, None)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
     }
 
     let ctx = ctx_for(DoctorScope::Project(project), Registry::default());
@@ -1384,12 +1396,18 @@ fn scip_check_with_a_ledger_for(recorded_hash: &str) -> infigraph_core::doctor::
             "CREATE (:Module {vkey: 'v0:a.rs', id: 'a.rs', name: 'a', file: 'a.rs', language: 'rust', content_hash: 'x'})",
         )
         .unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
         store
-            .stamp_scip_generation_conn(&conn, &lock, None)
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
             .unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, None)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
     }
     let digests = input_digests(&[ScipInput {
         file: "a.rs".to_string(),
@@ -1441,9 +1459,11 @@ fn check_scip_staleness_passes_when_caught_up() {
         let store = GraphStore::open(&graph_path).unwrap();
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
         store
-            .stamp_scip_generation_conn(&conn, &lock, None)
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
+        store
+            .stamp_scip_generation_conn(&conn, &lock, Scope::SOLE, None)
             .unwrap();
         // ast_generation=1, scip_generation=1 -- fully caught up.
     }
@@ -1466,8 +1486,12 @@ fn check_scip_staleness_is_silent_when_scip_has_never_run() {
         let store = GraphStore::open(&graph_path).unwrap();
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
-        store.bump_ast_generation_conn(&conn, &lock).unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
+        store
+            .bump_ast_generation_conn(&conn, &lock, Scope::SOLE)
+            .unwrap();
         // ast_generation=2, scip_generation=0 -- SCIP has never run, which
         // is "not yet judged," not "stale" -- must not warn (e.g. a
         // language with no applicable SCIP indexer would warn on every
