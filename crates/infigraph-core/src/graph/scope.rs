@@ -57,7 +57,13 @@ pub struct Scope {
     bit: i64,
     /// False for a graph that has no `views` column: the predicates are then `true`.
     filters: bool,
+    /// False for a graph whose rows are keyed by `id`: a row is then found by its id.
+    keyed: bool,
 }
+
+/// Whether a graph this build writes keys its rows by `vkey`. Not yet: the statements
+/// learn to name the key first, and the schema follows.
+const WRITES_KEYS: bool = false;
 
 impl Scope {
     /// The only view of a store that has one. Used wherever a second view cannot exist
@@ -65,6 +71,7 @@ impl Scope {
     pub const SOLE: Scope = Scope {
         bit: 1,
         filters: true,
+        keyed: WRITES_KEYS,
     };
 
     /// The one view of a graph that has no `views` column: Neo4j, Cozo, and an embedded
@@ -79,6 +86,7 @@ impl Scope {
     pub const UNSCOPED: Scope = Scope {
         bit: 1,
         filters: false,
+        keyed: false,
     };
 
     /// The scope of view `number`, from 0 to 61.
@@ -92,7 +100,81 @@ impl Scope {
         Ok(Scope {
             bit: 1i64 << number,
             filters: true,
+            keyed: WRITES_KEYS,
         })
+    }
+
+    /// This scope on a graph that does, or does not, key its rows by `vkey`. A handle
+    /// gets it from the graph it reads, like [`UNSCOPED`](Self::UNSCOPED); a caller does
+    /// not pick it.
+    #[doc(hidden)]
+    pub fn with_keys(self, keyed: bool) -> Scope {
+        Scope { keyed, ..self }
+    }
+
+    /// Whether the graph keys its rows by `vkey` (`graph::view_map`).
+    pub fn keyed(self) -> bool {
+        self.keyed
+    }
+
+    /// The number of the view: 0 for bit 1, 1 for bit 2.
+    pub fn view_number(self) -> u8 {
+        self.bit.trailing_zeros() as u8
+    }
+
+    /// The column a row is found by: `vkey`, or `id` on a graph without keys.
+    pub fn key_col(self) -> &'static str {
+        if self.keyed {
+            "vkey"
+        } else {
+            "id"
+        }
+    }
+
+    /// The value of [`key_col`](Self::key_col) for the row with this id, as it stands in
+    /// a statement: for a `Symbol`, `Module`, `File` or `Statement`. On a keyed graph it
+    /// is a marker that the store turns into the key (`view_map::marker`), so it can
+    /// stand wherever a literal can: a comparison, a list, a pair literal.
+    pub fn key_lit(self, id: &str) -> String {
+        if self.keyed {
+            super::view_map::marker(self.view_number(), id)
+        } else {
+            format!("'{}'", super::store_util::escape(id))
+        }
+    }
+
+    /// `s.vkey = KEY_OF(0, 'a.py::f')`: the row of a `Symbol`, `Module`, `File` or
+    /// `Statement` with this id. It finds the row through the index; `s.id = '...'` would
+    /// read the table.
+    pub fn id_is(self, var: &str, id: &str) -> String {
+        format!("{var}.{} = {}", self.key_col(), self.key_lit(id))
+    }
+
+    /// [`id_is`](Self::id_is) inside a pattern: `(s:Symbol {vkey: KEY_OF(0, 'a.py::f')})`.
+    pub fn id_prop(self, id: &str) -> String {
+        format!("{}: {}", self.key_col(), self.key_lit(id))
+    }
+
+    /// [`key_lit`](Self::key_lit) for a row that no file version owns and a view computes
+    /// for itself: a `Cluster`, `Dependency`, `Concern`, `ConfigBinding` or `ExternalRef`.
+    /// Its key is the view and the id, so it needs no map.
+    pub fn view_key_lit(self, id: &str) -> String {
+        let key = if self.keyed {
+            super::view_map::view_key(self.view_number(), id)
+        } else {
+            id.to_string()
+        };
+        format!("'{}'", super::store_util::escape(&key))
+    }
+
+    /// [`id_is`](Self::id_is) for a row a view computes for itself.
+    pub fn view_id_is(self, var: &str, id: &str) -> String {
+        format!("{var}.{} = {}", self.key_col(), self.view_key_lit(id))
+    }
+
+    /// [`id_prop`](Self::id_prop) for a row a view computes for itself.
+    pub fn view_id_prop(self, id: &str) -> String {
+        format!("{}: {}", self.key_col(), self.view_key_lit(id))
     }
 
     /// The value of `views` on a row only this view holds, and the mask that tests for it.
@@ -348,5 +430,40 @@ mod tests {
             prepare_caller_cypher("RETURN $view_bit", Scope::UNSCOPED, 1).unwrap(),
             "RETURN 1"
         );
+    }
+    #[test]
+    fn on_a_graph_keyed_by_id_a_row_is_found_by_its_id() {
+        for scope in [Scope::UNSCOPED, Scope::SOLE.with_keys(false)] {
+            assert!(!scope.keyed());
+            assert_eq!(scope.key_col(), "id");
+            assert_eq!(scope.key_lit("a.py::it's"), "'a.py::it\\'s'");
+            assert_eq!(scope.id_is("s", "a.py::f"), "s.id = 'a.py::f'");
+            assert_eq!(scope.id_prop("a.py::f"), "id: 'a.py::f'");
+            assert_eq!(scope.view_key_lit("cluster_3"), "'cluster_3'");
+            assert_eq!(scope.view_id_is("c", "cluster_3"), "c.id = 'cluster_3'");
+            assert_eq!(scope.view_id_prop("cluster_3"), "id: 'cluster_3'");
+        }
+    }
+
+    #[test]
+    fn on_a_keyed_graph_a_row_is_found_by_the_key_its_marker_stands_for() {
+        let scope = Scope::of_view(2).unwrap().with_keys(true);
+        assert!(scope.keyed());
+        assert_eq!(scope.view_number(), 2);
+        assert_eq!(scope.key_col(), "vkey");
+        assert_eq!(scope.key_lit("a.py::f"), "KEY_OF(2, 'a.py::f')");
+        assert_eq!(scope.id_is("s", "a.py::f"), "s.vkey = KEY_OF(2, 'a.py::f')");
+        assert_eq!(
+            scope.id_prop("a.py::it's"),
+            "vkey: KEY_OF(2, 'a.py::it\\'s')"
+        );
+        // A row a view computes for itself needs no map: its key is the view and the id.
+        assert_eq!(scope.view_key_lit("cluster_3"), "'v2:cluster_3'");
+        assert_eq!(
+            scope.view_id_is("c", "cluster_3"),
+            "c.vkey = 'v2:cluster_3'"
+        );
+        assert_eq!(scope.view_id_prop("npm:it's"), "vkey: 'v2:npm:it\\'s'");
+        assert_eq!(Scope::SOLE.view_number(), 0);
     }
 }
