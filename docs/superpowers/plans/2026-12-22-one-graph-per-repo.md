@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** The linked worktrees of one repository share one graph store and one daemon, with each file version stored once and every answer confined to the worktree that asked.
+**Goal:** The linked worktrees of one repository share one graph store, one document index, one set of vectors and one daemon, with each file version stored once and every answer confined to the worktree that asked.
 
-**Architecture:** Each worktree is a *view* with a bit. Every row and edge of the code graph carries `views`, and every statement keeps a row only when its view's bit is set. Rows that belong to a file are keyed by the file's content, so the same file in five worktrees is one set of rows with five bits. The work lands in four parts, each shippable alone: the scope in every query (no behavior change), versioned keys, the shared store and daemon, then shared sidecars.
+**Architecture:** Each worktree is a *view* with a bit. Every row and edge of the code graph carries `views`, and every statement keeps a row only when its view's bit is set. Rows that belong to a file are keyed by the file's content, so the same file in five worktrees is one set of rows with five bits. The work lands in five parts, each shippable alone: the scope in every query (no behavior change), versioned keys, the shared store and daemon, shared sidecars, then the shared document index.
 
 **Tech Stack:** Rust; the embedded graph engine (`kuzu` alias of `lbug` 0.23.1); Cypher as text through `GatedConnection::query` and `QueryExec::query_rows`.
 
@@ -12,12 +12,12 @@
 
 ## How to read this plan
 
-Four parts, one per phase of the spec. **Part 1 is planned to the task.** Parts 2 to 4 are planned to the decision: the types, names, file layout, tests and gates are fixed here, and each gets its steps written out against the code as the part before it left it. Part 3 does not start until the cost bars in the spec are met on a real machine.
+Five parts, one per phase of the spec. **Part 1 is planned to the task.** Parts 2 to 5 are planned to the decision: the types, names, file layout, tests and gates are fixed here, and each gets its steps written out against the code as the part before it left it. Part 3 does not start until the cost bars in the spec are met on a real machine.
 
 ## Global Constraints
 
 - Branch off `feat/hardening`; PRs target `feat/hardening`. One PR per part, Part 1 may be several.
-- Embedded engine behind the daemon only. `graph/neo4j_backend.rs`, `graph/cozo_store.rs`, `multi/combined.rs` and the docs graph (`infigraph-docs`) are not scoped and not changed, beyond what a trait signature forces.
+- Embedded engine behind the daemon only. `graph/neo4j_backend.rs`, `graph/cozo_store.rs`, `multi/combined.rs` are not scoped and not changed, beyond what a trait signature forces. The docs graph (`infigraph-docs`) is left alone by Parts 1 to 4 and is the subject of Part 5.
 - An answer for a view returns nothing from another view. A leak is a failed build, not a known limit.
 - `id` keeps its meaning and its text in every part. What a tool prints does not change.
 - At most 62 views per store (`views` is `INT64`; bits 0 to 61).
@@ -218,7 +218,7 @@ Does not start until the spec's bars are met on a real machine. Behind a setting
 **Decisions**
 
 - **Setting.** `[graph] shared_worktrees` (default `false`; env `INFIGRAPH_GRAPH_SHARED_WORKTREES`), read per repository. Turning it off rebuilds per-worktree graphs on next use.
-- **Where the store lives.** `<git common dir>/infigraph/` (`worktree::git_common_dir`). It is outside every working tree, it exists exactly once per repository, and every worktree can find it without a pointer file. Each worktree's own `.infigraph/` keeps what stays per view until Part 4 (vectors, clone bodies, BM25 cache, `dirty.log`, the docs graph).
+- **Where the store lives.** `<git common dir>/infigraph/` (`worktree::git_common_dir`). It is outside every working tree, it exists exactly once per repository, and every worktree can find it without a pointer file. Each worktree's own `.infigraph/` keeps what stays per view until Parts 4 and 5 share it (vectors, clone bodies, BM25 cache, the docs store and its files), and keeps `dirty.log` and the settings for good.
 - **Protocol.** `ReadRequest` and every write request gain `root: PathBuf` (`#[serde(default)]`; an absent root means the daemon's first view, so an older client of a single-worktree repository keeps working). The socket name comes from the store path. Bump the protocol version the stale-build self check compares.
 - **View registry.** `daemon/views.rs`: `pub struct ViewRegistry`, with `pub fn scope_for(&mut self, root: &Path) -> Result<Scope>` (an unknown root that is a worktree of this repository gets the lowest free number; the 63rd is refused with a message, and that client falls back to a private graph), `pub fn remove(&mut self, root: &Path) -> Result<()>`, `pub fn roots(&self) -> Vec<PathBuf>`. Backed by the `View` table.
 - **Adding a view.** Start from the view whose `HEAD` is the nearest ancestor of the new worktree's (fall back to view 0): one statement per table sets the new bit where the source's is set (`views = views | bit`), nodes first, then rels. Then the ordinary scan finds the files that differ and drains them. Measured in the cost program at 7.7 s for 200,000 symbols and 800,000 calls.
@@ -258,6 +258,29 @@ The spec's list, plus: `a_scip_import_moves_the_generation_of_every_view_holding
 - `a_second_view_reaching_an_embedded_version_embeds_nothing`.
 - `removing_a_view_drops_only_vectors_no_other_view_holds`.
 
+# Part 5: the shared document index
+
+Needs Part 3 (the daemon serves several roots; `ViewRegistry`) and, before any of it, the change that stops the document index growing: chunk and link ids from the heading path, `Chunk.content_hash` as the chunk's own hash, and a store write that touches only rows that changed. Part 5 builds on those ids and that write; it does not redo them.
+
+**Decisions**
+
+- **5a, scope, one view.** `views INT64 DEFAULT 1` on `Document`, `Chunk`, `Source`, `CodeLink`, `CodeLinkScan`, `DocAck`, `PipelineCore`, every `Pipeline_{plugin}` table and every rel table. `DocBackend` gains `scope(&self) -> Scope`; every statement in `store.rs`, `query.rs`, `code_link_store.rs`, `ack_store.rs` and `combined.rs` renders the predicate through the same helper as the code graph. The source guard of Part 1 gains the docs crate. No change in behavior. Can ship before Part 3.
+- **5b, keys.** `Document` keyed `{id}@{hash}` by its content hash. `Chunk` and `CodeLink` keyed `{id}@{hash of own text}`. New node tables `ChunkPlace(vkey, idx, start_offset, end_offset, page, views)` and `CodeLinkPlace(vkey, line_start, line_end, views)`, keyed `v{n}:{id}`, hold the integers; the columns leave `Chunk` and `CodeLink`. `CodeLinkScan` is keyed as its document is. `PipelineCore`, its plugin tables and `DocAck` are keyed `v{n}:{id}`. `HAS_CHUNK` is no longer written; the group export reads membership from `doc_file` and the bit. A docs schema version is added, and an older build refuses a newer store as the code graph does. One rebuild of the docs store.
+- **5c, one store.** `<git common dir>/infigraph/docs.kuzu`, opened by the repository's daemon, with the view numbers of the code store's registry. The docs watcher subscribes per root and its writes go through the one docs writer, in chunks, yielding between views as the code drain does. Prune, `clean-docs`, `reindex-docs` and the `DEPENDS_ON` rebuild act on one view. Adding a view sets the new bit where the source view's is set and indexes the documents that differ; `worktree init` stops copying the docs store and its files. Confluence: one cursor per repository; a page's rows carry the bit of every view with docs switched on; cross-reference links are written per view. Every id of a file inside the worktree is relative to its root (check the manifest stubs' ids, which are the manifest scan's paths as given). Behind the same setting as Part 3.
+- **5d, vectors and search.** One `docs_embeddings.bin`, one search index and one BM25 cache in the store directory, keyed by chunk key. A view's update embeds only keys the store does not hold. Search filters to the view's key set and oversamples as Part 4 does. Freshness is judged per store, not by one checkout's file times.
+- **Gate.** Before 5b: the growth test of the document index fix shows whether an integer column updated in place leaves dead space. If it does, `ChunkPlace` and `CodeLinkPlace` are replaced by positions relative to the heading on the shared rows, and this part is re-planned before it is built.
+
+**Tests**
+
+- The leak fixture for docs: two views with disjoint documents; every `DocBackend` read, every docs MCP tool, lexical, semantic and hybrid search.
+- `a_document_shared_by_two_views_is_one_row_and_is_embedded_once`.
+- `an_edit_to_one_entry_writes_one_chunk_row_and_changes_nothing_in_the_other_view`.
+- `an_entry_inserted_in_one_view_leaves_the_other_views_offsets_alone`.
+- `stored_rows_stay_near_live_rows_after_edits_spread_over_views` (the growth test, with views).
+- `a_confluence_page_is_stored_once_for_every_view`.
+- `an_acknowledgement_in_one_view_does_not_apply_in_another`.
+- `removing_a_view_leaves_no_docs_row_with_no_view`.
+
 ---
 
 ## What this plan does not decide
@@ -271,3 +294,5 @@ Left open in the spec and still open here; each has the default this plan builds
 5. "Same answer as today" means an index made by `worktree init`.
 6. Sharing needs the daemon backend.
 7. The wait behind another view's writes: 5 seconds.
+8. Acknowledgements of stale documents are per worktree.
+9. Where a chunk sits is a row per view and chunk, unless the growth test says integer updates leave dead space.

@@ -22,13 +22,17 @@ differed from the main checkout in 4 to 29 files; one differed in 908.
 
 After this design, the worktrees of a repository share one store and one
 daemon. A file that is the same in five worktrees is stored and embedded
-once. A new worktree costs what its differing files cost.
+once. A new worktree costs what its differing files cost. That holds for
+the code graph, for the vectors and for the document index.
 
 ## Goals
 
 - One store and one daemon per repository, serving every linked worktree.
 - A file version (a path and its content hash) is stored once, whichever
   worktrees hold it.
+- The vectors and the document index (its store, its vectors and its search
+  cache) are shared the same way. Nothing that is derived from the files
+  stays one copy per worktree.
 - An answer for a worktree is the answer that worktree's own index gives
   today: same symbols, same edges, nothing from another worktree. "Today"
   means an index made the way `worktree init` makes one: cloned from the
@@ -299,10 +303,10 @@ a message that names the daemon backend.
   import) would hold up a one-file edit in another. The writer therefore
   works in chunks of at most 100 files and lets another view's pending drain
   go between chunks.
-- The rest of what a daemon owns per root today (the docs graph and its
+- The rest of what a daemon owns per root today (the document index and its
   watcher, the search service, the sidecars) stays per view inside the one
-  process until the last phase. The docs graph is out of scope and stays per
-  worktree.
+  process until Phases 4 and 5 share it. At the end a worktree keeps only
+  what is its own: its settings, its lease and its log of pending changes.
 
 ### Sidecars
 
@@ -312,6 +316,100 @@ filtered to the view after the search. This is the last phase, because it
 is the part with the most to save in memory and the most ways to return
 another view's hit. The base-and-delta vector file (#221) is unchanged by
 it: there is one base per repository in place of one per worktree.
+
+### The document index
+
+Today each checkout has its own `docs.kuzu`, `docs_embeddings.bin`, search
+index and BM25 cache, a docs watcher in its daemon, and its own Confluence
+sync. None of it is shared, and `worktree init` copies all of it. The
+document index is shared with the same model as the code graph, in one
+`docs.kuzu` beside the code store, owned by the repository's one daemon and
+using the same view numbers.
+
+What the code as it is gives and what it does not:
+
+- No docs table has a `views` column and no docs read filters by a view.
+  The embedded store's statements are few: about 80 lines in five files,
+  with the typed reads in one file.
+- A document's id is its path. A chunk's id is its position
+  (`{file}::chunk_{n}`), and so is a code link's (`{file}#{n}`). Two
+  versions of one file collide on every id.
+- `Chunk.content_hash` holds the document's hash, so it cannot tell two
+  chunks apart.
+- Several writes act on the whole store: the prune of documents this
+  checkout no longer has, the rebuild of `DEPENDS_ON`, `clean-docs`,
+  `reindex-docs`, and the repair of a corrupt store.
+- A chunk's vector is made from its file path, its heading and its text.
+- `DocAck` is one row per symbol, and the newest commit wins.
+- Confluence pages are the same for every worktree and are synced once per
+  checkout today.
+
+The design:
+
+- **Views.** Every docs node and rel table gets `views`. Every docs
+  statement takes the scope and filters by it, under the same three
+  safeguards as the code graph (required argument, one predicate helper, a
+  leak fixture with two views).
+- **Documents.** A document row is keyed by its path and its content hash,
+  as a `Module` is. A document that is the same in five worktrees is one row
+  with five bits. The check for "unchanged" becomes a path-to-hash map per
+  view.
+- **Chunks are keyed by their own text.** A chunk's key is its id and the
+  hash of its own text, and its id comes from its heading path, not its
+  position. Both come from the change that stops the document index
+  growing (heading ids, `content_hash` as the chunk's own hash, and a write
+  that touches only rows that changed). That change lands first. With it, an
+  edit to one entry of a 2,000-chunk glossary writes one chunk row in one
+  view and leaves the other 1,999 rows shared.
+- **Where a chunk sits is per view.** `idx`, the offsets and the page say
+  where a chunk is in one version of its file, and two worktrees can
+  disagree after one of them inserts an entry above. Those columns leave the
+  shared row for a small row per view and chunk (integers only, keyed like
+  the per-view rows of the code graph). A read joins the two by key. Code
+  links keep their text shared and their line numbers per view the same way.
+- **Membership is the bit, not an edge.** Nothing reads `HAS_CHUNK` except
+  the export to a group store, so a view's chunks of a document are the
+  rows with that `doc_file` and that view's bit.
+- **Documents from outside.** Confluence pages and their source rows are
+  stored once and carry the bit of every view that has docs switched on.
+  There is one sync cursor per repository. Links from a page to a local
+  document are per view, because the local document can differ.
+- **Links into the code graph** stay strings (`CodeLink.target`,
+  `DocAck.target`) and are resolved at read time against the code graph of
+  the same view. The checks that do this get the caller's view in place of
+  the single view they assume today.
+- **Acknowledgements are per view** (open question 8).
+- **Rows computed over the whole store** (`PipelineCore`, its plugin
+  tables, `DEPENDS_ON`) are per view, keyed with the view number, as
+  clusters are in the code graph.
+- **Operations on the whole store** become operations on one view: clear
+  the view's bits, delete what is left with `views = 0`. Only the repair of
+  a corrupt store acts on the store itself.
+- **Ids are relative to the worktree root** for every file inside it, so
+  the same file in two worktrees has one id. A manifest stub's id is the
+  path the manifest scan hands over, which has to be checked for this. A
+  followed document outside the root keeps its absolute path, which already
+  names one file.
+- **Vectors and search.** One `docs_embeddings.bin`, one search index and
+  one BM25 cache per repository, keyed by chunk key. A chunk is embedded
+  once however many views hold it. A search filters to the view and asks
+  the index for more hits than wanted, as the code vectors do in Phase 4.
+- **Worktrees.** `worktree init` adds a view to the docs store in place of
+  copying it: set the new bit where the source view's is set, then index the
+  documents that differ.
+
+Not known yet, and decided by measurement before this is built:
+
+- Whether the engine reclaims the space of an integer column updated in
+  place. The growth fix measures this first. If it does not, the per-view
+  placement rows grow with every edit and the fallback is positions stored
+  relative to the chunk's heading.
+- What the join to the placement rows costs a search, and what sharing
+  saves on a real repository. On the one measured, a fresh document index
+  is about 58 MB per checkout, so the store itself is the smaller saving;
+  the larger ones are embedding a new worktree's documents (none needed
+  when they are shared), one docs watcher in place of one per worktree, and
+  one Confluence sync.
 
 ### Failure
 
@@ -373,7 +471,7 @@ What it does not say:
   is after hundreds of edits have cleared and set bits.
 - It was not run on macOS.
 
-**Bars to pass on the real machine before Phase 2 is built** (proposed):
+**Bars to pass on the real machine before Phase 3 is built** (proposed):
 with `--files`, `--symbols-per-file` and `--calls-per-symbol` set from a real
 checkout's counts, the bit column is within 2 times today or under 1 ms on
 lookups and hops, within 1.5 times on scans and on a one-file edit, within 2
@@ -409,6 +507,12 @@ the task, the later ones to the decision.
 4. **Shared sidecars.** Vectors, clone bodies and BM25 keyed by `key`, one
    set per repository. This is where the vector files' disk and memory are
    saved.
+5. **Shared document index.** One docs store per repository with `views` on
+   every table, chunks keyed by their own text, placement per view, and one
+   set of docs vectors and search files. It needs Phase 3's daemon and view
+   registry, and the growth fix for the document index before it. Its scope
+   step (the bit in every docs statement, one view) can ship earlier, as
+   Phase 1 did for the code graph.
 
 ## Left to the builder
 
@@ -439,6 +543,15 @@ the task, the later ones to the decision.
    index.
 6. **Backends.** Proposed: the embedded engine behind the daemon only.
 7. **The wait behind another worktree's writes.** Proposed bar: 5 seconds.
+8. **Acknowledgements of stale documents: per worktree or per repository.**
+   An acknowledgement names a symbol and a commit. Proposed: per worktree,
+   so one made on a branch does not silence the notice in a worktree that
+   does not have that commit. The alternative is one per repository that
+   applies wherever its commit is an ancestor of the worktree's `HEAD`.
+9. **Chunk placement.** Proposed: a row per view and chunk holding the
+   integers. The alternatives are positions relative to the heading on the
+   shared row, or keying a chunk by its position too, which stores a copy
+   of every chunk below an insertion for each worktree that made one.
 
 ## Calls made in this note
 
@@ -446,7 +559,12 @@ Not the user's decisions; each is the author's and can be reversed:
 the bit column over the join and the overlay; `key` as a new primary key
 with `id` kept as a column; parsing again in a view that reaches an existing
 file version; whole-graph rows per view; the `complete` mark; `index --full`
-as re-adding one view; four phases with the query scope first.
+as re-adding one view; four phases with the query scope first; for the
+document index, chunks keyed by their own text, placement per view,
+membership by the bit in place of `HAS_CHUNK`, acknowledgements per view.
+
+The user's decisions: one graph per repository (2026-12-21); the document
+index and the vectors are shared too (2026-12-25).
 
 ## Tests
 
@@ -467,6 +585,13 @@ as re-adding one view; four phases with the query scope first.
   views' answers.
 - The 62-view limit refuses a 63rd view with a message, and that worktree
   falls back to a private graph.
+- The document index: the leak fixture over every docs query, tool and
+  search; a document that is the same in two views is one row and is
+  embedded once; an edit to one entry in one view writes one chunk row and
+  changes no answer in the other view; an entry inserted in one view leaves
+  the other view's offsets as they were; stored rows stay within a small
+  bound of live rows after edits spread over the views; a Confluence page
+  is stored once for all views.
 
 ## Revisions
 
@@ -479,3 +604,8 @@ as re-adding one view; four phases with the query scope first.
   Each is now answered in the text or listed under Open questions.
 - 2026-12-22: plan written; one engine finding from it added to the
   constraints (bulk loads and added columns).
+- 2026-12-25: the document index is in scope. The first drafts left it per
+  worktree, which was a boundary drawn around the code graph's crate and
+  not a finding. The user decided that the document index and the vectors
+  are shared. Added "The document index", Phase 5, open questions 8 and 9.
+  Also corrected which phase the cost bars gate (Phase 3).
