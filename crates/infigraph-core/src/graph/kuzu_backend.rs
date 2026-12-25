@@ -934,32 +934,23 @@ impl KuzuBackend {
             .map(|e| format!("'{}'", crate::escape_str(&e.file)))
             .collect();
         let files_in = file_list.join(", ");
-        // A `File` is found by its key: a list of them, where the graph has keys.
-        let file_key = self.scope.key_col_for("File");
-        let file_keys_in = extractions
-            .iter()
-            .map(|e| self.scope.key_lit_for("File", &e.file))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // Every row is found by the file's path, never by a key, so that a row the view's
+        // map has lost is still replaced (see `GraphStore::remove_file_conn`).
         let in_view_f = self.scope.holds("f");
         let in_view_s = self.scope.holds("s");
         let in_view_m = self.scope.holds("m");
 
         let _ = conn.query(&format!(
-            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.{file_key} IN [{}] AND {in_view_f} DETACH DELETE st",
-            file_keys_in
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file IN [{files_in}] AND {in_view_s} DETACH DELETE st"
         ));
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file IN [{}] AND {in_view_s} DETACH DELETE s",
-            files_in
+            "MATCH (s:Symbol) WHERE s.file IN [{files_in}] AND {in_view_s} DETACH DELETE s"
         ));
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file IN [{}] AND {in_view_m} DETACH DELETE m",
-            files_in
+            "MATCH (f:File) WHERE f.id IN [{files_in}] AND {in_view_f} DETACH DELETE f"
         ));
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.{file_key} IN [{}] AND {in_view_f} DETACH DELETE f",
-            file_keys_in
+            "MATCH (m:Module) WHERE m.file IN [{files_in}] AND {in_view_m} DETACH DELETE m"
         ));
 
         Ok(())

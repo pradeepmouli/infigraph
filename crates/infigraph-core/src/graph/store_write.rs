@@ -64,21 +64,23 @@ impl GraphStore {
         // DETACH DELETE below and are not re-extracted, so read them first.
         let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()], scope)?;
         let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction), scope)?;
-        // Remove old symbols for this file
-        let in_view = scope.holds("s");
+        // Remove the file's old rows, each found by the file's path and never by a key
+        // (see `remove_file_conn`): `Module` last, `File` by its id.
+        let file_lit = escape(&extraction.file);
+        let in_view_s = scope.holds("s");
+        let in_view_f = scope.holds("f");
+        let in_view_m = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view} DETACH DELETE s",
-            escape(&extraction.file)
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE st"
         ));
-        let in_view = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file = '{}' AND {in_view} DETACH DELETE m",
-            escape(&extraction.file)
+            "MATCH (s:Symbol) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE s"
         ));
-        let in_view = scope.holds("f");
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE {} AND {in_view} DETACH DELETE f",
-            scope.id_is_for("File", "f", &extraction.file)
+            "MATCH (f:File) WHERE f.id = '{file_lit}' AND {in_view_f} DETACH DELETE f"
+        ));
+        let _ = conn.query(&format!(
+            "MATCH (m:Module) WHERE m.file = '{file_lit}' AND {in_view_m} DETACH DELETE m"
         ));
         self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
         scip.restore(conn)?;

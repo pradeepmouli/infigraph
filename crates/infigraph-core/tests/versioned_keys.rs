@@ -14,7 +14,9 @@ use infigraph_core::graph::view_map;
 use infigraph_core::graph::{
     id_scheme, names, Concern, GraphBackend, GraphQuery, GraphStore, KuzuBackend, KEYED_NODE_TABLES,
 };
-use infigraph_core::model::{FileExtraction, Relation, RelationKind, Span, Symbol, SymbolKind};
+use infigraph_core::model::{
+    FileExtraction, Relation, RelationKind, Span, Statement, StatementKind, Symbol, SymbolKind,
+};
 
 const A: &str = "src/a.rs";
 const B: &str = "src/b.rs";
@@ -391,6 +393,133 @@ fn removing_a_file_leaves_none_of_its_rows_and_it_can_come_back() {
     );
 }
 
+/// The graph as a removal leaves it when it is cut off after the `Module` row went and
+/// before the `File` row did: the view's map, which is read from `Module` rows, no longer
+/// knows the path, and the `File` row still stands under the old version's key.
+fn a_removal_cut_off_before_the_file_row() -> (tempfile::TempDir, GraphStore) {
+    let (dir, store) = new_store();
+    write(&store, &file(A, HASH_1, &["f"]));
+    rows(
+        &store,
+        "MATCH (s:Symbol) WHERE s.file = 'src/a.rs' DETACH DELETE s",
+    );
+    rows(
+        &store,
+        "MATCH (m:Module) WHERE m.file = 'src/a.rs' DETACH DELETE m",
+    );
+    drop(store);
+    // A new handle reads the map from the rows as they now are.
+    let store = GraphStore::open(&dir.path().join(names::STEM)).unwrap();
+    assert_eq!(
+        rows(&store, "MATCH (f:File) RETURN f.id"),
+        [["src/a.rs"]],
+        "the row the removal did not reach"
+    );
+    (dir, store)
+}
+
+#[test]
+fn a_file_row_a_cut_off_removal_left_is_removed_by_the_next_one() {
+    let (_dir, store) = a_removal_cut_off_before_the_file_row();
+    store.remove_file(A, store.sole_scope()).unwrap();
+    assert!(column(&store, "MATCH (f:File) RETURN f.id").is_empty());
+}
+
+#[test]
+fn a_file_row_a_cut_off_removal_left_does_not_double_when_the_file_returns() {
+    let (_dir, store) = a_removal_cut_off_before_the_file_row();
+    write(&store, &file(A, HASH_2, &["f"]));
+    assert_eq!(
+        rows(&store, "MATCH (f:File) RETURN f.vkey"),
+        [["src/a.rs@2222222222222222"]],
+        "written file by file"
+    );
+
+    let (dir, store) = a_removal_cut_off_before_the_file_row();
+    drop(store);
+    let backend = KuzuBackend::open(&dir.path().join(names::STEM)).unwrap();
+    backend
+        .upsert_files_bulk(&[file(A, HASH_2, &["f"])], false)
+        .unwrap();
+    assert_eq!(
+        backend.raw_query("MATCH (f:File) RETURN f.vkey").unwrap(),
+        [["src/a.rs@2222222222222222"]],
+        "written in bulk"
+    );
+}
+
+#[test]
+fn replacing_files_in_bulk_leaves_one_row_of_each_per_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = KuzuBackend::open(&dir.path().join(names::STEM)).unwrap();
+    backend
+        .upsert_files_bulk(
+            &[file(A, HASH_1, &["f", "g"]), file(B, HASH_B, &["h"])],
+            true,
+        )
+        .unwrap();
+    backend
+        .upsert_files_bulk(&[file(A, HASH_2, &["f"])], false)
+        .unwrap();
+    let all = |cypher: &str| {
+        let mut rows = backend.raw_query(cypher).unwrap();
+        rows.sort();
+        rows.concat()
+    };
+    assert_eq!(
+        all("MATCH (f:File) RETURN f.vkey"),
+        ["src/a.rs@2222222222222222", "src/b.rs@3333333333333333"]
+    );
+    assert_eq!(
+        all("MATCH (m:Module) RETURN m.vkey"),
+        ["src/a.rs@2222222222222222", "src/b.rs@3333333333333333"]
+    );
+    assert_eq!(
+        all("MATCH (s:Symbol) RETURN s.vkey"),
+        [
+            "src/a.rs::f@2222222222222222",
+            "src/b.rs::h@3333333333333333"
+        ]
+    );
+}
+
+fn with_a_statement(mut extraction: FileExtraction, id: &str) -> FileExtraction {
+    extraction.statements = vec![Statement {
+        id: id.to_string(),
+        kind: StatementKind::If,
+        condition: "x > 0".to_string(),
+        start_line: 2,
+        end_line: 2,
+        depth: 1,
+        parent_symbol: extraction.symbols[0].id.clone(),
+    }];
+    extraction
+}
+
+#[test]
+fn rewriting_a_file_leaves_none_of_the_old_version_s_statements() {
+    let (_dir, store) = new_store();
+    write(
+        &store,
+        &with_a_statement(file(A, HASH_1, &["f"]), "src/a.rs::f::if@2"),
+    );
+    assert_eq!(
+        rows(&store, "MATCH (st:Statement) RETURN st.vkey"),
+        [["src/a.rs::f::if@2@1111111111111111"]]
+    );
+    write(
+        &store,
+        &with_a_statement(file(A, HASH_2, &["f"]), "src/a.rs::f::if@2"),
+    );
+    assert_eq!(
+        rows(&store, "MATCH (st:Statement) RETURN st.vkey"),
+        [["src/a.rs::f::if@2@2222222222222222"]],
+        "the old version's statement went with its symbol"
+    );
+    store.remove_file(A, store.sole_scope()).unwrap();
+    assert!(rows(&store, "MATCH (st:Statement) RETURN st.id").is_empty());
+}
+
 // ── a write's keys are its own until it commits ─────────────────────────────
 
 #[test]
@@ -427,6 +556,41 @@ fn a_reader_finds_the_committed_version_while_a_write_is_open() {
     );
     writer.query("COMMIT").unwrap();
     assert_eq!(find(&reader), ["src/a.rs::f@2222222222222222"]);
+}
+
+#[test]
+fn a_write_that_first_reads_the_map_inside_its_transaction_reads_committed_rows() {
+    let (dir, store) = new_store();
+    write(&store, &file(A, HASH_1, &["f"]));
+    drop(store);
+    // A new handle: no map is loaded until the transaction below asks for one.
+    let store = GraphStore::open(&dir.path().join(names::STEM)).unwrap();
+    let scope = store.sole_scope();
+    let find = |conn: &infigraph_core::graph::gated::GatedConnection<'_>| {
+        conn.query(&format!(
+            "MATCH (s:Symbol) WHERE {} RETURN s.vkey",
+            scope.id_is_for("Symbol", "s", "src/a.rs::f")
+        ))
+        .unwrap()
+        .filter_map(|row| row.first().map(|v| v.to_string()))
+        .collect::<Vec<_>>()
+    };
+    let lock = store.write_lock().unwrap();
+    let writer = store.connection().unwrap();
+    let reader = store.connection().unwrap();
+    writer.query("BEGIN TRANSACTION").unwrap();
+    store
+        .upsert_file_conn(&writer, &file(A, HASH_2, &["f"]), &lock, scope)
+        .unwrap();
+    assert_eq!(find(&writer), ["src/a.rs::f@2222222222222222"]);
+    assert_eq!(
+        find(&reader),
+        ["src/a.rs::f@1111111111111111"],
+        "the map the transaction loaded holds committed rows only"
+    );
+    writer.query("ROLLBACK").unwrap();
+    assert_eq!(find(&reader), ["src/a.rs::f@1111111111111111"]);
+    assert_eq!(find(&writer), ["src/a.rs::f@1111111111111111"]);
 }
 
 #[test]
@@ -582,6 +746,43 @@ fn an_empty_graph_keyed_by_id_is_not_stamped_as_one_that_has_keys() {
     // Once it holds symbols it is rebuilt like any graph of an older scheme.
     write(&store, &file(A, HASH_1, &["f"]));
     assert_eq!(id_scheme::outdated_in(&store), Some(true));
+}
+
+#[test]
+fn a_client_behind_the_daemon_learns_from_the_graph_whether_it_has_keys() {
+    use infigraph_core::graph::query_exec::LocalExec;
+    use infigraph_core::graph::scope::sole_scope_behind;
+
+    let old = tempfile::tempdir().unwrap();
+    let store = GraphStore::open(&graph_keyed_by_id(old.path())).unwrap();
+    let conn = store.connection().unwrap();
+    assert_eq!(
+        sole_scope_behind(&LocalExec::new(&conn)),
+        Some(Scope::SOLE_BY_ID),
+        "a graph an older build wrote is read by id"
+    );
+
+    let (_dir, store) = new_store();
+    let conn = store.connection().unwrap();
+    assert_eq!(sole_scope_behind(&LocalExec::new(&conn)), Some(Scope::SOLE));
+}
+
+#[test]
+fn a_marker_that_reaches_the_engine_fails_by_its_name() {
+    // Nothing but `GatedConnection` may hand a statement to the engine. Should a marker
+    // get past it, the statement must fail and say why, never match nothing in silence.
+    let dir = tempfile::tempdir().unwrap();
+    let db = kuzu::Database::new(dir.path().join("g"), kuzu::SystemConfig::default()).unwrap();
+    let conn = kuzu::Connection::new(&db).unwrap();
+    conn.query("CREATE NODE TABLE T(vkey STRING, PRIMARY KEY(vkey))")
+        .unwrap();
+    let err = conn
+        .query(&format!(
+            "MATCH (t:T) WHERE t.vkey = {} RETURN t.vkey",
+            view_map::marker(0, "a")
+        ))
+        .expect_err("the engine knows no such function");
+    assert!(err.to_string().contains("KEY_OF"), "{err}");
 }
 
 #[test]

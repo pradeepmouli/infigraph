@@ -1259,7 +1259,7 @@ impl GraphStore {
     fn reads_keys(&self) -> bool {
         self.connection()
             .ok()
-            .and_then(|conn| super::schema::tables_have_keys(&conn))
+            .and_then(|conn| super::schema::tables_have_keys(&conn).ok().flatten())
             .unwrap_or(false)
     }
 
@@ -1288,10 +1288,15 @@ impl GraphStore {
         epoch: u64,
     ) -> bool {
         let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
+        if maps.contains_key(&view) {
+            // Another load got here first, and every commit since has changed that map
+            // where it stands: it is the newer of the two.
+            return true;
+        }
         if self.key_epoch() != epoch {
             return false;
         }
-        maps.entry(view).or_insert(map);
+        maps.insert(view, map);
         true
     }
 
@@ -1966,7 +1971,7 @@ impl GraphStore {
     /// `vkey`: as they stand where the graph has them, else `keyed_when_new`.
     fn init_schema(&self, _witness: &WriteLock, keyed_when_new: bool) -> Result<bool> {
         let conn = self.connection()?;
-        let keyed = super::schema::tables_have_keys(&conn).unwrap_or(keyed_when_new);
+        let keyed = super::schema::tables_have_keys(&conn)?.unwrap_or(keyed_when_new);
         for ddl in CREATE_SCHEMA {
             let ddl = super::schema::ddl_for(ddl, keyed);
             conn.query(&ddl)
@@ -2140,21 +2145,22 @@ impl GraphStore {
         let in_view_f = scope.holds("f");
         let in_view_s = scope.holds("s");
         let in_view_m = scope.holds("m");
+        // Every row is found by the file's path, never by a key: a removal that was cut
+        // off leaves rows the view's map no longer knows, and the next one must still
+        // reach them. `Module` goes last, since the map is read from it: until the last
+        // statement ran, a new handle still knows the path. `File` has a row per file.
+        let file_lit = escape(file);
         let _ = conn.query(&format!(
-            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE {} AND {in_view_f} DETACH DELETE st",
-            scope.id_is_for("File", "f", file)
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE st"
         ));
         let _ = conn.query(&format!(
-            "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view_s} DETACH DELETE s",
-            escape(file)
+            "MATCH (s:Symbol) WHERE s.file = '{file_lit}' AND {in_view_s} DETACH DELETE s"
         ));
         let _ = conn.query(&format!(
-            "MATCH (m:Module) WHERE m.file = '{}' AND {in_view_m} DETACH DELETE m",
-            escape(file)
+            "MATCH (f:File) WHERE f.id = '{file_lit}' AND {in_view_f} DETACH DELETE f"
         ));
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE {} AND {in_view_f} DETACH DELETE f",
-            scope.id_is_for("File", "f", file)
+            "MATCH (m:Module) WHERE m.file = '{file_lit}' AND {in_view_m} DETACH DELETE m"
         ));
         // The view holds no version of the file from here on.
         if scope.keyed() {
@@ -3725,6 +3731,52 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("schema v3"), "{text}");
         assert!(text.contains("up to v2"), "{text}");
+    }
+
+    /// The epoch check on a view's map: rows read before a commit say less than the
+    /// commit, so a map made from them is not taken; but once a view has a map, a late
+    /// load has nothing to add and is not a failure.
+    #[test]
+    fn a_map_read_before_a_commit_is_not_taken_and_a_late_one_is_not_a_failure() {
+        use crate::graph::view_map::ViewMap;
+        let dir = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(&dir.path().join(crate::graph::names::STEM)).unwrap();
+        let rows = |hash: &str| {
+            ViewMap::from_rows(vec![("src/a.rs".to_string(), format!("src/a.rs@{hash}"))])
+        };
+
+        // A load reads the rows, then a commit lands before the load publishes.
+        let before_commit = store.key_epoch();
+        let mut commit = std::collections::HashMap::new();
+        commit.insert((0u8, "src/a.rs".to_string()), Some("2222".to_string()));
+        store.apply_key_changes(&commit);
+        assert!(
+            !store.publish_key_map(0, rows("1111"), before_commit),
+            "rows read before the commit must be read again"
+        );
+        assert!(!store.key_map_is_loaded(0));
+
+        // Read again, after the commit: taken.
+        assert!(store.publish_key_map(0, rows("2222"), store.key_epoch()));
+        assert_eq!(
+            store.loaded_key_of(0, "src/a.rs::f").as_deref(),
+            Some("src/a.rs::f@2222")
+        );
+
+        // A second load that raced the first and another commit: the view has its map,
+        // which that commit changed where it stands. Nothing to read again.
+        let stale = store.key_epoch();
+        commit.insert((0u8, "src/a.rs".to_string()), Some("3333".to_string()));
+        store.apply_key_changes(&commit);
+        assert!(
+            store.publish_key_map(0, rows("2222"), stale),
+            "a view that already has its map is loaded"
+        );
+        assert_eq!(
+            store.loaded_key_of(0, "src/a.rs::f").as_deref(),
+            Some("src/a.rs::f@3333"),
+            "and the late load does not put older rows over it"
+        );
     }
 
     #[test]

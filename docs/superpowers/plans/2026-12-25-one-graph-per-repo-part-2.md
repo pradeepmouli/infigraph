@@ -142,3 +142,23 @@ Each differs from, or fills a gap in, the parent plan.
 - **The guard learns a second rule.** `tests/scope_guard.rs` fails for a statement that finds a row of a keyed table by `id`. Five statements are listed as right as they stand: four lines of export text for another database, and one docs lookup that matches an id or any id ending with it, which scans whatever the first half does.
 - **The docs crate looks ids up in one `UNWIND` join on the key**, in place of a list on `id`, which would scan.
 - **Marker text is resolved in two passes over the statement** (which views, then the keys). Measured alone: 2.4 microseconds for one lookup in an optimized build, 0.5 ms for a list of 500 keys; about 16 times that in a test build, which is where the extra index time in the test-build numbers comes from. Left as is; one pass that copies slices would roughly halve it.
+
+## After the whole-branch review
+
+One reader who had not seen the work read the whole branch. Fixed, each with a test that failed first:
+
+- **A removal cut off half way left a `File` row nothing could find again.** A file's rows are now found by the file's path in every removal and rewrite, never by a key, and the `Module` row, which the view's map is read from, goes last. The single-file rewrite also removes the old version's `Statement` rows, which used to be overwritten because they had the same key. Tests: `a_file_row_a_cut_off_removal_left_is_removed_by_the_next_one`, `..._does_not_double_when_the_file_returns`, `rewriting_a_file_leaves_none_of_the_old_version_s_statements`, `replacing_files_in_bulk_leaves_one_row_of_each_per_path`.
+- **A session behind the daemon kept its first answer about keys for good.** One that read the graph before the daemon rebuilt it would have found every row by `id`, reading the whole table each time, until it was restarted. It now asks again every ten seconds. Tests in `daemon_kuzu_backend.rs`.
+- **A map load that raced a commit could fail where another load had already succeeded.** `publish_key_map` now counts a view that has its map as loaded. Test in `store.rs`.
+- **A graph that could not be asked its shape was taken for a new one.** `tables_have_keys` now tells "no `Symbol` table" from "could not ask", and the open fails on the second. Tests in `schema.rs`.
+
+Left as they are, with what each costs:
+
+- **A reader does not resolve a key and run its statement in one snapshot.** A lookup of a symbol in a file that is being rewritten can resolve the old key just before the write commits and find nothing, once; the next lookup finds it. Before keys, a reader saw the old rows or the new ones. Closing it takes a lock shared by resolve-and-run and exclusive for commit-and-publish, which belongs with Part 3's work on who reads what while a view changes.
+- **Nothing tells a process that another process committed.** The design relies on one writing process per graph file (the daemon, or a tool that holds the write lock) and on a read-only handle being a snapshot from its open.
+- **The guard reads literal labels.** A statement whose label is a format placeholder is not checked.
+- **The marker reader does not know comments.** A `//` comment with an apostrophe in a statement that also holds a marker leaves later markers unresolved; the engine then fails by name.
+- **The client asks the stamp, the store asks the table.** They agree except while a graph is being rebuilt.
+- **An empty graph keyed by `id` is indexed, then rebuilt.** As tested; a new graph is never in this state.
+- **No test for a failed `COMMIT` or a failed `COPY` dropping a write's map changes**, and none here for the rebuild on first write: the comparison run covers the rebuild end to end (a graph Part 1's tool wrote, rebuilt by this build, exports the same 14 files as a fresh one).
+- **Not built: a check for more than one row per id in a view.** With `id` no longer the key, the engine does not refuse a second row; a `doctor` check would catch one.

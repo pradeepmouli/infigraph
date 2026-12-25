@@ -250,14 +250,36 @@ pub fn ddl_for(ddl: &str, keyed: bool) -> std::borrow::Cow<'_, str> {
 }
 
 /// Whether the graph's `Symbol` table is keyed by `vkey`; `None` when there is no such
-/// table yet (a graph being created), or it cannot be read.
-pub fn tables_have_keys(conn: &GatedConnection<'_>) -> Option<bool> {
+/// table yet (a graph being created). A graph that cannot be asked is an error: taken
+/// for a new one, it would be given the wrong shape for good.
+pub fn tables_have_keys(conn: &GatedConnection<'_>) -> anyhow::Result<Option<bool>> {
+    keys_of_symbol_table(|q| {
+        let rows = conn
+            .query(q)
+            .map_err(|e| anyhow::anyhow!("reading the graph's tables: {e}"))?;
+        Ok(rows
+            .map(|row| row.iter().map(|v| v.to_string()).collect())
+            .collect())
+    })
+}
+
+/// [`tables_have_keys`] over whatever runs a statement and returns its rows.
+fn keys_of_symbol_table(
+    run: impl Fn(&str) -> anyhow::Result<Vec<Vec<String>>>,
+) -> anyhow::Result<Option<bool>> {
+    let named = |rows: Vec<Vec<String>>| -> Vec<String> {
+        rows.into_iter()
+            .filter_map(|row| row.get(1).map(|name| name.trim_matches('"').to_string()))
+            .collect()
+    };
+    // `show_tables` rows are (id, name, type, database name, comment).
+    let tables = named(run("CALL show_tables() RETURN *")?);
+    if !tables.iter().any(|name| name == "Symbol") {
+        return Ok(None);
+    }
     // `table_info` rows are (property id, name, type, default expression, ...).
-    let rows = conn.query("CALL table_info('Symbol') RETURN *").ok()?;
-    let names: Vec<String> = rows
-        .filter_map(|row| row.get(1).map(|v| v.to_string()))
-        .collect();
-    (!names.is_empty()).then(|| names.iter().any(|name| name.trim_matches('"') == "vkey"))
+    let columns = named(run("CALL table_info('Symbol') RETURN *")?);
+    Ok(Some(columns.iter().any(|name| name == "vkey")))
 }
 
 /// Kuzu schema DDL for the infigraph graph.
@@ -457,4 +479,69 @@ pub fn add_views_where_missing(conn: &GatedConnection<'_>) -> anyhow::Result<usi
         altered += 1;
     }
     Ok(altered)
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    fn tables(names: &[&str]) -> Vec<Vec<String>> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| vec![i.to_string(), name.to_string(), "NODE".to_string()])
+            .collect()
+    }
+
+    fn columns(names: &[&str]) -> Vec<Vec<String>> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| vec![i.to_string(), name.to_string(), "STRING".to_string()])
+            .collect()
+    }
+
+    #[test]
+    fn a_graph_with_no_symbol_table_has_no_shape_yet() {
+        let shape = keys_of_symbol_table(|q| match q {
+            q if q.contains("show_tables") => Ok(tables(&["GraphMeta"])),
+            other => panic!("asked for the columns of a table that is not there: {other}"),
+        });
+        assert_eq!(shape.unwrap(), None);
+    }
+
+    #[test]
+    fn a_symbol_table_says_whether_it_is_keyed() {
+        let shape = |cols: &'static [&'static str]| {
+            keys_of_symbol_table(move |q| {
+                Ok(if q.contains("show_tables") {
+                    tables(&["Symbol", "Module"])
+                } else {
+                    columns(cols)
+                })
+            })
+            .unwrap()
+        };
+        assert_eq!(shape(&["vkey", "id", "name"]), Some(true));
+        assert_eq!(shape(&["id", "name"]), Some(false));
+    }
+
+    /// A graph that could not be asked is not a new graph. Read as one, a graph keyed by
+    /// `id` would get a handle that names every row by a key it does not have, and an
+    /// empty one would be stamped as having keys and never rebuilt.
+    #[test]
+    fn a_graph_that_cannot_be_asked_is_an_error_not_a_new_graph() {
+        let no_catalog =
+            keys_of_symbol_table(|_| Err(anyhow::anyhow!("the catalog could not be read")));
+        assert!(no_catalog.is_err());
+
+        let no_columns = keys_of_symbol_table(|q| {
+            if q.contains("show_tables") {
+                Ok(tables(&["Symbol"]))
+            } else {
+                Err(anyhow::anyhow!("the table could not be read"))
+            }
+        });
+        assert!(no_columns.is_err());
+    }
 }

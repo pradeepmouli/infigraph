@@ -184,6 +184,22 @@ const BY_ID: &[(&str, &str, &str)] = &[
         "text written into an export file for another database, not run on this graph",
     ),
     (
+        "infigraph-core/src/graph/store.rs",
+        "MATCH (f:File) WHERE f.id = '{file_lit}' AND {in_view_f} DETACH DELETE f",
+        "a removed file's row is found by its path, so that a row the view's map has lost \
+         (a removal cut off half way) still goes; `File` has one row per file",
+    ),
+    (
+        "infigraph-core/src/graph/kuzu_backend.rs",
+        "MATCH (f:File) WHERE f.id IN [{files_in}] AND {in_view_f} DETACH DELETE f",
+        "the same for a batch of rewritten files: a list scans this table by key too",
+    ),
+    (
+        "infigraph-core/src/graph/store_write.rs",
+        "MATCH (f:File) WHERE f.id = '{file_lit}' AND {in_view_f} DETACH DELETE f",
+        "a rewritten file's old row is found by its path, for the same reason",
+    ),
+    (
         "infigraph-docs/src/linked.rs",
         "(s.id = '{id}' OR s.id ENDS WITH '/{id}')",
         "an id or any id that ends with it: the suffix half scans the table whatever the \
@@ -192,7 +208,7 @@ const BY_ID: &[(&str, &str, &str)] = &[
 ];
 
 /// How many entries [`BY_ID`] has, for the same reason as [`ALLOWED_COUNT`].
-const BY_ID_COUNT: usize = 5;
+const BY_ID_COUNT: usize = 8;
 
 /// How many entries [`ALLOWED`] has. A statement added to the list is a statement that
 /// runs across views: changing this number is meant to be seen in review.

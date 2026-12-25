@@ -38,10 +38,46 @@ use super::{
 pub struct DaemonKuzuBackend {
     db_path: std::path::PathBuf,
     root: std::path::PathBuf,
-    /// The view this handle reads, once the graph it reads has been asked whether it has
-    /// `views` at all (see [`Self::scope_behind`]). Its writes are the daemon's, which
-    /// stamps them with the view of its own handle on the store.
-    scope: std::sync::OnceLock<Scope>,
+    /// The view this handle reads, as the graph it reads last said of itself (see
+    /// [`Self::scope_behind`]). Its writes are the daemon's, which stamps them with the
+    /// view of its own handle on the store.
+    scope: AskedScope,
+}
+
+/// How long one answer about the graph serves this handle's reads.
+///
+/// The graph behind the daemon changes shape once in its life, when the daemon rebuilds
+/// it with keys after an upgrade, and a session may read it before that. An answer kept
+/// for good would leave such a session finding every row by `id`, which reads the whole
+/// table once the graph has keys; so the graph is asked again after this long.
+const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the graph said of itself, and when.
+#[derive(Default)]
+struct AskedScope {
+    held: std::sync::Mutex<Option<(Scope, std::time::Instant)>>,
+}
+
+impl AskedScope {
+    /// The scope to read with at `now`: the answer in hand while it is fresh, else what
+    /// `ask` says. A graph that cannot be asked keeps its last answer, and one never
+    /// asked is read by `id`, which every graph with `views` answers.
+    fn get(&self, now: std::time::Instant, ask: impl FnOnce() -> Option<Scope>) -> Scope {
+        let held = *self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((scope, at)) = held {
+            if now.saturating_duration_since(at) < ASK_AGAIN_AFTER {
+                return scope;
+            }
+        }
+        // Asked with the lock released: the answer comes over a socket.
+        match ask() {
+            Some(scope) => {
+                *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((scope, now));
+                scope
+            }
+            None => held.map_or(Scope::SOLE_BY_ID, |(scope, _)| scope),
+        }
+    }
 }
 
 impl DaemonKuzuBackend {
@@ -65,7 +101,7 @@ impl DaemonKuzuBackend {
         Ok(Self {
             db_path,
             root: root.to_path_buf(),
-            scope: std::sync::OnceLock::new(),
+            scope: AskedScope::default(),
         })
     }
 
@@ -110,7 +146,8 @@ impl DaemonKuzuBackend {
         }
     }
 
-    /// The scope of this handle's reads, asked of the graph once.
+    /// The scope of this handle's reads, asked of the graph and asked again every
+    /// [`ASK_AGAIN_AFTER`].
     ///
     /// The daemon that answers may be of the build before `views`, kept running across
     /// an upgrade: nothing restarts it for a read. Its graph has no such column, so a
@@ -118,13 +155,9 @@ impl DaemonKuzuBackend {
     /// a graph has one view, and is read whole. When the graph cannot be asked, the read
     /// that follows fails for the same reason, and the next one asks again.
     fn scope_behind(&self, exec: &dyn QueryExec) -> Scope {
-        if let Some(scope) = self.scope.get() {
-            return *scope;
-        }
-        match super::scope::sole_scope_behind(exec) {
-            Some(scope) => *self.scope.get_or_init(|| scope),
-            None => Scope::SOLE_BY_ID,
-        }
+        self.scope.get(std::time::Instant::now(), || {
+            super::scope::sole_scope_behind(exec)
+        })
     }
 
     fn not_supported(method: &str, alternative: &str) -> anyhow::Error {
@@ -196,12 +229,8 @@ impl GraphBackend for DaemonKuzuBackend {
     //    connection (see `open_read` for why it is not held open) ──
 
     fn scope(&self) -> Scope {
-        match self.scope.get() {
-            Some(scope) => *scope,
-            None => self
-                .with_reader(|q| Ok(q.scope()))
-                .unwrap_or(Scope::SOLE_BY_ID),
-        }
+        self.with_reader(|q| Ok(q.scope()))
+            .unwrap_or(Scope::SOLE_BY_ID)
     }
 
     fn stats(&self) -> Result<GraphStats> {
@@ -635,6 +664,41 @@ pub fn direct_reads_enabled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_graph_that_gains_keys_after_the_first_read_is_asked_again() {
+        // The upgrade: the first read finds the graph an older build wrote, keyed by
+        // `id`; the daemon then rebuilds it. A session that kept its first answer would
+        // read the whole table on every lookup until it was restarted.
+        let asked = AskedScope::default();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            asked.get(start, || Some(Scope::SOLE_BY_ID)),
+            Scope::SOLE_BY_ID
+        );
+        let soon = start + std::time::Duration::from_secs(1);
+        assert_eq!(
+            asked.get(soon, || panic!("asked again within the window")),
+            Scope::SOLE_BY_ID,
+            "one answer serves the reads that follow at once"
+        );
+        let later = start + ASK_AGAIN_AFTER + std::time::Duration::from_secs(1);
+        assert_eq!(asked.get(later, || Some(Scope::SOLE)), Scope::SOLE);
+    }
+
+    #[test]
+    fn a_graph_that_cannot_be_asked_keeps_its_last_answer() {
+        let asked = AskedScope::default();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            asked.get(start, || None),
+            Scope::SOLE_BY_ID,
+            "never asked: read by id"
+        );
+        assert_eq!(asked.get(start, || Some(Scope::SOLE)), Scope::SOLE);
+        let later = start + ASK_AGAIN_AFTER + std::time::Duration::from_secs(1);
+        assert_eq!(asked.get(later, || None), Scope::SOLE);
+    }
 
     /// Serialises the env mutation below against other env-mutating tests,
     /// following the pattern in `settings.rs` and `multi/mod.rs`.
