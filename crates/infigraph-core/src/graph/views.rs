@@ -15,34 +15,68 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Result};
 
 use super::gated::GatedConnection;
-use super::schema::VIEW_TABLE_SINCE_SCHEMA;
+use super::schema::{SCOPED_NODE_TABLES, VIEW_TABLE_SINCE_SCHEMA};
 use super::scope::{Scope, MAX_VIEWS};
 use super::store::{GraphStore, WriteLock};
-use super::store_util::escape;
+use super::store_util::{escape, has_control_whitespace};
+
+/// A store that holds more than one view, met by a caller that names none.
+///
+/// Such a caller reads and writes as "the store's view", and a store worktrees share has
+/// no such thing. A rule, not a fault of the file: found anywhere in an error's chain by
+/// [`is_several_views`], so no caller answers it with a retry or a recovery.
+#[derive(Debug)]
+pub struct SeveralViews {
+    pub graph: String,
+    pub views: usize,
+}
+
+impl std::fmt::Display for SeveralViews {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} holds {} worktree views, so one checkout cannot open it by itself. Its \
+             worktrees read and write it through the daemon, which is the default backend: \
+             unset {}, or set it to `daemon`",
+            self.graph,
+            self.views,
+            crate::BACKEND_ENV
+        )
+    }
+}
+
+impl std::error::Error for SeveralViews {}
+
+/// Whether `err` is, or wraps, a [`SeveralViews`].
+pub fn is_several_views(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<SeveralViews>().is_some())
+}
 
 /// The store's views by number, with the root each was registered for.
 ///
 /// A view nothing registered a root for has the empty path: view 0 of a store that one
 /// checkout opens directly, as every store was before views.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewRegistry {
     roots: BTreeMap<u8, PathBuf>,
-    /// Whether the graph keys its rows by `vkey`, which a [`Scope`] has to know.
-    keyed: bool,
+    /// View 0's scope as the store gives it: on a graph an older build wrote it tests no
+    /// `views` column or finds rows by `id`, which only the store knows.
+    sole: Scope,
 }
 
 impl ViewRegistry {
     /// The views as the graph has them now. A graph no writer of this schema has opened
     /// has no `View` table: it holds view 0, as it always did.
     pub fn load(conn: &GatedConnection<'_>) -> Result<Self> {
-        let keyed = conn.store().has_keys();
+        let sole = conn.store().sole_scope();
         let rows = match conn.query("MATCH (v:View) RETURN v.number, v.root") {
             Ok(rows) => rows,
             Err(e) => {
-                if stamped_before_the_table(conn) {
+                if counts_on_graph_meta(conn) {
                     return Ok(ViewRegistry {
                         roots: BTreeMap::from([(0, PathBuf::new())]),
-                        keyed,
+                        sole,
                     });
                 }
                 return Err(anyhow!("failed to read the store's views: {e}"));
@@ -57,7 +91,7 @@ impl ViewRegistry {
             let root = row.get(1).map(|v| v.to_string()).unwrap_or_default();
             roots.insert(number, PathBuf::from(root));
         }
-        Ok(ViewRegistry { roots, keyed })
+        Ok(ViewRegistry { roots, sole })
     }
 
     /// The scope of the view registered for `root`, under any spelling of it.
@@ -72,9 +106,12 @@ impl ViewRegistry {
     }
 
     fn scope(&self, number: u8) -> Option<Scope> {
+        if number == 0 {
+            return Some(self.sole);
+        }
         Scope::of_view(number)
             .ok()
-            .map(|scope| scope.with_keys(self.keyed))
+            .map(|scope| scope.with_keys(self.sole.keyed()))
     }
 
     /// Every view, by number.
@@ -100,11 +137,31 @@ impl ViewRegistry {
 }
 
 impl GraphStore {
+    /// The scope of the store's one view, whatever its number: what a caller that names
+    /// no view reads and writes as. A store that holds several has no such view, and the
+    /// answer is [`SeveralViews`].
+    pub fn only_view(&self) -> Result<Scope> {
+        let conn = self.connection()?;
+        let registry = ViewRegistry::load(&conn)?;
+        let mut numbers = registry.roots.keys();
+        match (numbers.next(), numbers.next()) {
+            (None, _) => Ok(self.sole_scope()),
+            (Some(number), None) => registry
+                .scope(*number)
+                .ok_or_else(|| anyhow!("view {number} is out of range")),
+            (Some(_), Some(_)) => Err(anyhow::Error::new(SeveralViews {
+                graph: self.db_path().display().to_string(),
+                views: registry.len(),
+            })),
+        }
+    }
+
     /// The view of `root`, registering it when it has none.
     ///
     /// A store whose only view has no root yet gives that view the root: the first
-    /// worktree to register keeps the rows the store already holds. Any other root takes
-    /// the lowest free number, with nothing counted and no rows.
+    /// worktree to register keeps the rows the store already holds, so whoever moves a
+    /// checkout's graph to a place worktrees share registers that checkout first. Any
+    /// other root takes the lowest free number, with nothing counted and no rows.
     pub fn register_view(
         &self,
         conn: &GatedConnection<'_>,
@@ -116,7 +173,18 @@ impl GraphStore {
             return Ok(scope);
         }
         let root = canonical(root);
-        let literal = escape(&root.to_string_lossy());
+        // The table holds text, and a root is found again by comparing it with that text.
+        let text = root
+            .to_str()
+            .filter(|text| !has_control_whitespace(text))
+            .ok_or_else(|| {
+                anyhow!(
+                    "{root:?} cannot be registered as a worktree: its path holds a tab, a \
+                     line break or bytes that are not UTF-8, and the store could not find it \
+                     again under that path"
+                )
+            })?;
+        let literal = escape(text);
         let sole_without_root = registry.len() == 1
             && registry
                 .roots
@@ -150,14 +218,45 @@ impl GraphStore {
             .ok_or_else(|| anyhow!("view {number} is out of range"))
     }
 
-    /// Drops view `number`'s row: its root and its counters. The rows that carry its bit
-    /// are not touched; [`GraphStore::clear_view`] is what removes them, first.
+    /// Drops view `number`'s row: its root and its counters, which frees the number for
+    /// the next root. Refused while a row or an edge still carries the view's bit, since
+    /// they would become that root's: [`GraphStore::clear_view`] removes them first.
     pub fn forget_view(
         &self,
         conn: &GatedConnection<'_>,
         _witness: &WriteLock,
         number: u8,
     ) -> Result<()> {
+        let bit = Scope::of_view(number)?.bit();
+        let catalog = Catalog::read(conn)?;
+        for table in &catalog.nodes {
+            let held = count(
+                conn,
+                &format!(
+                    "MATCH (n:{}) WHERE (n.views & {bit}) <> 0 RETURN count(n)",
+                    table.name
+                ),
+            )?;
+            anyhow::ensure!(
+                held == 0,
+                "view {number} still holds {held} rows of {}: clear it before forgetting it",
+                table.name
+            );
+        }
+        for rel in &catalog.rels {
+            let held = count(
+                conn,
+                &format!(
+                    "MATCH (a:{})-[r:{}]->(b:{}) WHERE (r.views & {bit}) <> 0 RETURN count(r)",
+                    rel.from, rel.name, rel.to
+                ),
+            )?;
+            anyhow::ensure!(
+                held == 0,
+                "view {number} still holds {held} {} edges: clear it before forgetting it",
+                rel.name
+            );
+        }
         conn.query(&format!("MATCH (v:View {{number: {number}}}) DELETE v"))
             .map_err(|e| anyhow!("failed to forget view {number}: {e}"))?;
         Ok(())
@@ -165,38 +264,62 @@ impl GraphStore {
 }
 
 /// The store's first view, made for a graph that has none: a new graph, or one from
-/// before the table. The latter's view takes the counters the graph kept on `GraphMeta`,
-/// so it goes on counting from where it was. A graph that has any view is left as it is:
-/// one that gave view 0 up must not grow it back.
+/// before the table. A graph of this schema that has any view is left as it is: one that
+/// gave view 0 up must not grow it back.
+///
+/// A graph stamped before the table counts on `GraphMeta`, and view 0 takes what it has
+/// reached. That holds when the row is already there too: an open that made the row and
+/// died before the stamp left a graph the older build opens and goes on counting in, and
+/// a counter that went back to the row's value would name generations already used.
 pub(super) fn ensure_first_view(conn: &GatedConnection<'_>) -> Result<()> {
-    let any = conn
-        .query("MATCH (v:View) RETURN count(*)")
-        .map_err(|e| anyhow!("failed to count the store's views: {e}"))?
-        .next()
-        .and_then(|row| row.first().map(|v| v.to_string()))
-        .is_some_and(|count| count != "0");
-    if any {
+    if !counts_on_graph_meta(conn) {
+        let any = count(conn, "MATCH (v:View) RETURN count(*)")? > 0;
+        if !any {
+            run(
+                conn,
+                "CREATE (:View {number: 0, root: '', ast_generation: 0, scip_generation: 0})",
+            )?;
+        }
         return Ok(());
     }
-    let (ast, scip) = if stamped_before_the_table(conn) {
-        (
-            graph_meta_number(conn, "ast_generation").unwrap_or(0),
-            graph_meta_number(conn, "scip_generation").unwrap_or(0),
-        )
-    } else {
-        (0, 0)
-    };
-    conn.query(&format!(
-        "CREATE (:View {{number: 0, root: '', ast_generation: {ast}, scip_generation: {scip}}})"
-    ))
-    .map_err(|e| anyhow!("failed to create the row of view 0: {e}"))?;
-    Ok(())
+    let ast = graph_meta_number(conn, "ast_generation").unwrap_or(0);
+    let scip = graph_meta_number(conn, "scip_generation").unwrap_or(0);
+    match view_counters(conn, 0)? {
+        None => run(
+            conn,
+            &format!(
+                "CREATE (:View {{number: 0, root: '', ast_generation: {ast}, \
+                 scip_generation: {scip}}})"
+            ),
+        ),
+        Some((held, _)) if held < ast => run(
+            conn,
+            &format!(
+                "MATCH (v:View {{number: 0}}) \
+                 SET v.ast_generation = {ast}, v.scip_generation = {scip}"
+            ),
+        ),
+        Some(_) => Ok(()),
+    }
 }
 
-/// Whether the graph's stamp is from a schema that had no `View` table. A graph with no
-/// stamp at all is a new one, and was not.
-fn stamped_before_the_table(conn: &GatedConnection<'_>) -> bool {
-    graph_meta_number(conn, "schema_version").is_some_and(|v| v < VIEW_TABLE_SINCE_SCHEMA)
+/// A view's `(ast_generation, scip_generation)`, or `None` for a view with no row.
+fn view_counters(conn: &GatedConnection<'_>, number: u8) -> Result<Option<(i64, i64)>> {
+    let rows = strings(
+        conn,
+        &format!("MATCH (v:View {{number: {number}}}) RETURN v.ast_generation, v.scip_generation"),
+    )?;
+    Ok(rows.first().map(|row| {
+        let cell = |i: usize| row.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+        (cell(0), cell(1))
+    }))
+}
+
+/// Whether the graph counts its generations on `GraphMeta`: its stamp is from a schema
+/// that had no `View` table, or it has no stamp at all (a new graph, whose `GraphMeta`
+/// has nothing to give, or one from before the stamp).
+fn counts_on_graph_meta(conn: &GatedConnection<'_>) -> bool {
+    graph_meta_number(conn, "schema_version").is_none_or(|v| v < VIEW_TABLE_SINCE_SCHEMA)
 }
 
 fn graph_meta_number(conn: &GatedConnection<'_>, field: &'static str) -> Option<i64> {
@@ -217,8 +340,9 @@ fn canonical(root: &Path) -> PathBuf {
     crate::project::canonicalize_lenient(root)
 }
 
-/// The tables that carry `views`, as the engine's catalog has them now: the ones a
-/// language plugin or a structured schema added are in it, which no fixed list names.
+/// The tables whose rows belong to views, as the engine's catalog has them now: the node
+/// tables of [`SCOPED_NODE_TABLES`], and every edge table that carries `views`, the ones
+/// a language plugin or a structured schema added included, which no fixed list names.
 struct Catalog {
     nodes: Vec<NodeTable>,
     rels: Vec<RelTable>,
@@ -261,6 +385,11 @@ impl Catalog {
             let keyed = columns.iter().any(|c| c == "vkey");
             columns.retain(|c| c != "views" && c != "vkey");
             if kind == "NODE" {
+                // Only the tables the scope knows. A structured schema's table can have
+                // a column of this name too, and there it is the user's number.
+                if !SCOPED_NODE_TABLES.contains(&name.as_str()) {
+                    continue;
+                }
                 nodes.push(NodeTable {
                     name,
                     columns,
@@ -328,12 +457,14 @@ fn own(x: &str, view: u8) -> String {
 impl GraphStore {
     /// Makes `to` a copy of `from`: every row and edge `from` holds gains `to`'s bit,
     /// nodes first, and the rows `from` computed for itself are written again under
-    /// `to`'s key with the edges that touch them. `to` takes `from`'s generations, so
-    /// what was derived from `from` at those generations describes `to` as well.
+    /// `to`'s key with the edges that touch them. A `to` with no past takes `from`'s
+    /// generations, so what was derived from `from` at those generations describes `to`
+    /// as well; one that has counted past them moves on by one.
     ///
-    /// `to` must hold nothing. Returns how many nodes it holds afterwards. The statements
-    /// commit one table at a time: a copy that fails half way leaves `to` holding part of
-    /// `from`, and [`Self::clear_view`] is what makes it empty again.
+    /// `to` must hold nothing, and `from` must be one of the store's views. Returns how
+    /// many nodes `to` holds afterwards. The statements commit one table at a time: a
+    /// copy that fails half way leaves `to` holding part of `from`, and
+    /// [`Self::clear_view`] is what makes it empty again.
     pub fn copy_view(
         &self,
         conn: &GatedConnection<'_>,
@@ -348,6 +479,9 @@ impl GraphStore {
             "this graph keys its rows by id, so it can hold one view only; \
              rebuild it (`infigraph index --full`) before another worktree shares it"
         );
+        let (from_ast, from_scip) = view_counters(conn, f)?.ok_or_else(|| {
+            anyhow!("view {f} is not one of this store's views, so there is nothing to copy")
+        })?;
         let (from_bit, to_bit) = (from.bit(), to.bit());
         let catalog = Catalog::read(conn)?;
         for table in &catalog.nodes {
@@ -470,14 +604,31 @@ impl GraphStore {
             }
         }
 
+        // A view with no past takes the source's counters as they are. One that has
+        // counted that far already (it was used, cleared, and is filled again) moves on
+        // by one instead: a number it has used names what it held then.
+        let past = view_counters(conn, t)?.map_or(0, |(ast, _)| ast);
+        let ast = if past < from_ast || past == 0 {
+            from_ast
+        } else {
+            past + 1
+        };
+        // Enriched or not as the source is: `scip_generation` says "enriched" by
+        // equalling `ast_generation`, and anything lower says the graph moved on since.
+        let scip = if ast == from_ast {
+            from_scip
+        } else if from_scip == from_ast {
+            ast
+        } else {
+            from_scip.min(ast - 1)
+        };
         run(
             conn,
             &format!(
-                "MATCH (f:View {{number: {f}}}) MERGE (t:View {{number: {t}}}) \
-                 ON CREATE SET t.root = '', t.ast_generation = f.ast_generation, \
-                     t.scip_generation = f.scip_generation \
-                 ON MATCH SET t.ast_generation = f.ast_generation, \
-                     t.scip_generation = f.scip_generation"
+                "MERGE (t:View {{number: {t}}}) \
+                 ON CREATE SET t.root = '', t.ast_generation = {ast}, \
+                     t.scip_generation = {scip} \
+                 ON MATCH SET t.ast_generation = {ast}, t.scip_generation = {scip}"
             ),
         )?;
         // The new view's keys are its `Module` rows', which it has only now.
@@ -498,10 +649,11 @@ impl GraphStore {
 
     /// Takes `view`'s bit off every edge and then every row, and deletes what no view
     /// holds any more: the view's own rows among them, which only it ever held. The
-    /// view's row in `View` stays, with a new generation, since what it holds changed.
+    /// view's row in `View` stays, with a new generation, since what it holds changed,
+    /// and as never enriched.
     ///
     /// Returns how many rows and edges carried the bit. Clearing again is harmless, and
-    /// finishes a clear that failed half way.
+    /// finishes a clear that failed half way: what no view holds is deleted every time.
     pub fn clear_view(
         &self,
         conn: &GatedConnection<'_>,
@@ -515,22 +667,22 @@ impl GraphStore {
             let pattern = format!("(a:{})-[r:{}]->(b:{})", rel.from, rel.name, rel.to);
             let held = format!("MATCH {pattern} WHERE (r.views & {bit}) <> 0");
             let n = count(conn, &format!("{held} RETURN count(r)"))?;
-            if n == 0 {
-                continue;
+            if n > 0 {
+                touched += n;
+                run(conn, &format!("{held} SET r.views = r.views - {bit}"))?;
             }
-            touched += n;
-            run(conn, &format!("{held} SET r.views = r.views - {bit}"))?;
+            // Always: a clear that stopped between the two statements left edges no view
+            // holds, and this is the only statement that ever finds them again.
             run(conn, &format!("MATCH {pattern} WHERE r.views = 0 DELETE r"))?;
         }
         for table in &catalog.nodes {
             let name = &table.name;
             let held = format!("MATCH (n:{name}) WHERE (n.views & {bit}) <> 0");
             let n = count(conn, &format!("{held} RETURN count(n)"))?;
-            if n == 0 {
-                continue;
+            if n > 0 {
+                touched += n;
+                run(conn, &format!("{held} SET n.views = n.views - {bit}"))?;
             }
-            touched += n;
-            run(conn, &format!("{held} SET n.views = n.views - {bit}"))?;
             run(
                 conn,
                 &format!("MATCH (n:{name}) WHERE n.views = 0 DETACH DELETE n"),
@@ -540,7 +692,8 @@ impl GraphStore {
         run(
             conn,
             &format!(
-                "MATCH (v:View {{number: {number}}}) SET v.ast_generation = v.ast_generation + 1"
+                "MATCH (v:View {{number: {number}}}) \
+                 SET v.ast_generation = v.ast_generation + 1, v.scip_generation = 0"
             ),
         )?;
         self.forget_key_maps();

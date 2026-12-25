@@ -427,3 +427,141 @@ fn two_versions_of_one_path_in_a_view_are_reported() {
     assert!(found[0].contains("Module"), "{found:?}");
     assert!(found[0].contains(&module), "{found:?}");
 }
+
+/// A view's own row at the head of an edge, and at both ends: a symbol outside the tree
+/// that calls into the project, and one that calls another.
+#[test]
+fn edges_that_start_at_a_views_own_row_are_copied_too() {
+    let views = two_views::build_view_a();
+    let store = open(&views);
+    let inside = rows(
+        &store,
+        "MATCH (s:Symbol) WHERE (s.views & 1) <> 0 AND s.vkey <> concat('v0:', s.id) \
+         RETURN s.vkey ORDER BY s.vkey LIMIT 1",
+    )[0][0]
+        .clone();
+    for statement in [
+        "CREATE (:Symbol {vkey: 'v0:ext::caller', id: 'ext::caller', name: 'caller', \
+         kind: 'Function', file: '', views: 1})"
+            .to_string(),
+        "CREATE (:Symbol {vkey: 'v0:ext::callee', id: 'ext::callee', name: 'callee', \
+         kind: 'Function', file: '', views: 1})"
+            .to_string(),
+        format!(
+            "MATCH (a:Symbol {{vkey: 'v0:ext::caller'}}), (b:Symbol {{vkey: '{inside}'}}) \
+             CREATE (a)-[:CALLS {{views: 1}}]->(b)"
+        ),
+        "MATCH (a:Symbol {vkey: 'v0:ext::caller'}), (b:Symbol {vkey: 'v0:ext::callee'}) \
+         CREATE (a)-[:CALLS {views: 1}]->(b)"
+            .to_string(),
+    ] {
+        run(&store, &statement);
+    }
+    let source = dump(&store, views.a);
+    let calls = &source["Symbol-CALLS->Symbol"];
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("ext::caller"))
+            .count(),
+        2
+    );
+
+    copy(&store, views.a, view(1)).unwrap();
+
+    assert_eq!(dump(&store, view(1)), source);
+    assert_eq!(dump(&store, views.a), source);
+    assert_eq!(broken(&store, view(1)), Vec::<String>::new());
+    assert_eq!(
+        rows(
+            &store,
+            "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE a.id = 'ext::caller' \
+             RETURN a.vkey, r.views ORDER BY a.vkey, b.id"
+        )
+        .len(),
+        4,
+        "each view has its own two edges from its own row"
+    );
+}
+
+/// A view that was used, cleared and filled again from another: `index --full` in a
+/// worktree. Its counters never go back to a number it has already used, or what was
+/// derived at that number before would look current.
+#[test]
+fn a_copy_into_a_view_with_a_past_never_lowers_its_generation() {
+    let views = two_views::build_view_a();
+    let store = open(&views);
+    let of_a = store.current_ast_generation_in(views.a).unwrap();
+    {
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        for _ in 0..of_a + 20 {
+            store
+                .bump_ast_generation_conn(&conn, &lock, view(1))
+                .unwrap();
+        }
+    }
+    let past = store.current_ast_generation_in(view(1)).unwrap();
+    assert!(past > of_a);
+
+    copy(&store, views.a, view(1)).unwrap();
+
+    let now = store.current_ast_generation_in(view(1)).unwrap();
+    assert!(now > past, "view 1 went from {past} to {now}");
+    let scip = store.current_scip_generation_in(view(1)).unwrap();
+    assert!(scip <= now, "enriched at {scip}, which is after {now}");
+}
+
+#[test]
+fn a_copy_from_a_view_the_store_does_not_know_is_refused() {
+    let views = two_views::build_view_a();
+    let store = open(&views);
+    let before = everything(&store);
+    let err = copy(&store, view(7), view(1)).expect_err("view 7 is not registered");
+    assert!(err.to_string().contains("view 7"), "{err}");
+    assert_eq!(everything(&store), before);
+}
+
+/// A clear that stopped after it took the bit off a table's rows and before it deleted
+/// them. The rows are held by no view, and nothing a view writes ever finds them again:
+/// the next clear has to.
+#[test]
+fn clearing_again_finishes_a_clear_that_stopped_half_way() {
+    let views = two_views::build_view_a();
+    let store = open(&views);
+    let before = everything(&store);
+    copy(&store, views.a, view(1)).unwrap();
+    // As the interrupted clear left them: view 1's own rows and edges with no bit.
+    for statement in [
+        "MATCH (n:Cluster) WHERE n.views = 2 SET n.views = 0",
+        "MATCH (:Symbol)-[r:MEMBER_OF]->(c:Cluster) WHERE r.views = 2 SET r.views = 0",
+        "MATCH (n:Dependency) WHERE n.views = 2 SET n.views = 0",
+    ] {
+        run(&store, statement);
+    }
+    assert!(!held_by_no_view(&store).is_empty());
+
+    clear(&store, view(1));
+
+    assert_eq!(held_by_no_view(&store), Vec::<String>::new());
+    assert_eq!(everything(&store), before);
+}
+
+#[test]
+fn a_cleared_view_is_not_enriched() {
+    let views = two_views::build_view_a();
+    let store = open(&views);
+    copy(&store, views.a, view(1)).unwrap();
+    {
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        store
+            .stamp_scip_generation_conn(&conn, &lock, view(1), None)
+            .unwrap();
+    }
+    assert!(store.current_scip_generation_in(view(1)).unwrap() > 0);
+
+    clear(&store, view(1));
+
+    assert_eq!(store.current_scip_generation_in(view(1)).unwrap(), 0);
+}

@@ -63,7 +63,7 @@ pub use session_store::{
     SessionStore, Skipped, SESSION_ENV_VARS,
 };
 pub use store::{
-    db_lock_path, is_checkpoint_in_progress_error, is_lock_contention_error,
+    db_lock_path, is_checkpoint_in_progress_error, is_lock_contention_error, is_refused_open,
     is_storage_version_mismatch_error, is_transient_open_error, is_transient_wal_open_race_error,
     is_undecided_open, lbug_checkpoint_lock_holders, lbug_checkpoint_lock_paths,
     lock_contention_context, non_corruption_open_context, open_failure_is_not_a_fault,
@@ -74,6 +74,7 @@ pub use store::{
 };
 pub use store_util::stamp_healthy_graph_size;
 pub use test_templates::{test_templates_for, TestTemplate};
+pub use views::is_several_views;
 
 // Graph-store tunables. The `settings!` field pattern has no attribute
 // capture, so per-field docs live on each accessor instead:

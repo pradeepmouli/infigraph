@@ -235,3 +235,55 @@ fn a_graph_of_this_schema_never_answers_from_graphmeta() {
         0
     );
 }
+
+/// The first view's row and the schema stamp are two statements. A process that dies
+/// between them leaves a graph with the row and the old stamp, which a build of that
+/// schema opens and goes on counting on `GraphMeta`. When this build opens it next, the
+/// row takes what `GraphMeta` has reached: a counter that went back would make what was
+/// derived at the later generations look current.
+#[test]
+fn a_migration_that_stopped_before_the_stamp_is_finished_from_graphmeta() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(names::STEM);
+    {
+        let store = GraphStore::open(&path).unwrap();
+        let conn = store.connection().unwrap();
+        for statement in [
+            // View 0 as the interrupted open left it, at the 5 the graph had then...
+            "MATCH (v:View {number: 0}) SET v.ast_generation = 5, v.scip_generation = 5",
+            // ...and `GraphMeta` as the older build left it since, stamp included.
+            "MATCH (g:GraphMeta {id: 'singleton'}) \
+             SET g.ast_generation = 9, g.scip_generation = 7, g.schema_version = 3",
+        ] {
+            conn.query(statement)
+                .unwrap_or_else(|e| panic!("{statement}\n{e}"));
+        }
+    }
+    let store = GraphStore::open(&path).unwrap();
+    assert_eq!(store.current_ast_generation().unwrap(), 9);
+    assert_eq!(store.current_scip_generation().unwrap(), 7);
+}
+
+/// A graph from before the schema stamp existed, or whose first open died before it: a
+/// read-only open has one view to offer, as it always had.
+#[test]
+fn a_graph_with_no_stamp_opens_read_only_as_one_view() {
+    use infigraph_core::graph::{GraphBackend, KuzuBackend};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(names::STEM);
+    {
+        let store = GraphStore::open(&path).unwrap();
+        let conn = store.connection().unwrap();
+        for statement in [
+            "MATCH (v:View) DELETE v",
+            "DROP TABLE View",
+            "MATCH (g:GraphMeta) DELETE g",
+        ] {
+            conn.query(statement)
+                .unwrap_or_else(|e| panic!("{statement}\n{e}"));
+        }
+    }
+    let backend = KuzuBackend::open_read_only(&path).unwrap();
+    assert_eq!(backend.views_in_store(), 1);
+    assert_eq!(backend.scope().view_number(), 0);
+}

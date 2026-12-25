@@ -337,3 +337,107 @@ fn caller_cypher_without_the_view_bit_is_refused_at_two_views() {
         [["0"]]
     );
 }
+
+/// A store whose one view is not number 0 (its first worktree was removed). A handle that
+/// opens "the store's view" gets that view, not bit 1, under which it would read nothing
+/// and write rows no worktree owns.
+#[test]
+fn a_store_whose_one_view_is_not_zero_opens_as_that_view() {
+    use infigraph_core::graph::{GraphBackend, KuzuBackend};
+    let (_dir, path) = store_of(2);
+    {
+        let store = GraphStore::open(&path).unwrap();
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        store.forget_view(&conn, &lock, 0).unwrap();
+    }
+    assert_eq!(KuzuBackend::open(&path).unwrap().scope().view_number(), 1);
+    assert_eq!(
+        KuzuBackend::open_read_only(&path)
+            .unwrap()
+            .scope()
+            .view_number(),
+        1
+    );
+    let (backend, _) = KuzuBackend::open_read_only_or_degrade(&path).unwrap();
+    assert_eq!(backend.scope().view_number(), 1);
+}
+
+/// Forgetting a view frees its number for the next worktree. Rows that still carry its
+/// bit would become that worktree's.
+#[test]
+fn a_view_that_still_holds_rows_is_not_forgotten() {
+    let f = Fixture::new();
+    let (a, b) = (f.root("a"), f.root("b"));
+    f.register(&a).unwrap();
+    f.register(&b).unwrap();
+    rows(
+        &f.store,
+        "CREATE (:Folder {id: 'src', name: 'src', path: 'src', views: 2})",
+    );
+
+    let lock = f.store.write_lock().unwrap();
+    let conn = f.store.connection().unwrap();
+    let err = f
+        .store
+        .forget_view(&conn, &lock, 1)
+        .expect_err("view 1 holds a row");
+    let text = err.to_string();
+    assert!(text.contains("view 1"), "{text}");
+    assert!(text.contains("Folder"), "{text}");
+    drop((conn, lock));
+    assert_eq!(f.numbers(), ["0", "1"]);
+}
+
+/// A root is found again by comparing it with what the table holds. One that cannot be
+/// written to the table as it is would never match, and every call would hand it another
+/// number.
+#[cfg(unix)]
+#[test]
+fn a_root_the_table_cannot_hold_as_it_is_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::new();
+    f.register(&f.root("a")).unwrap();
+
+    let with_tab = f.root("with\ttab");
+    let not_utf8 = f
+        .dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"not-\xff-utf8"));
+    std::fs::create_dir_all(&not_utf8).unwrap();
+    for root in [&with_tab, &not_utf8] {
+        let err = f.register(root).expect_err("the root does not round-trip");
+        assert!(err.to_string().contains("cannot be registered"), "{err}");
+    }
+    assert_eq!(f.numbers(), ["0"]);
+}
+
+/// A user's structured data can have a column called `views`. Only the tables the scope
+/// knows are a view's: anything else with that name is the user's number.
+#[test]
+fn the_catalog_takes_only_the_scopes_own_node_tables() {
+    let f = Fixture::new();
+    let (a, b) = (f.root("a"), f.root("b"));
+    let from = f.register(&a).unwrap();
+    let to = f.register(&b).unwrap();
+    rows(
+        &f.store,
+        "CREATE NODE TABLE PageStat(id STRING, views INT64, PRIMARY KEY(id))",
+    );
+    rows(&f.store, "CREATE (:PageStat {id: 'home', views: 1})");
+    rows(&f.store, "CREATE (:PageStat {id: 'about', views: 2})");
+
+    let lock = f.store.write_lock().unwrap();
+    let conn = f.store.connection().unwrap();
+    f.store.copy_view(&conn, &lock, from, to).unwrap();
+    f.store.clear_view(&conn, &lock, to).unwrap();
+    drop((conn, lock));
+
+    assert_eq!(
+        rows(
+            &f.store,
+            "MATCH (p:PageStat) RETURN p.id, p.views ORDER BY p.id"
+        ),
+        [["about", "2"], ["home", "1"]]
+    );
+}

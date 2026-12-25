@@ -663,7 +663,7 @@ fn refuse_schema_newer_than(db: &Database, db_path: &Path, understands: i64) -> 
     let stored = read_stored_schema_version(db);
     if stored > understands {
         anyhow::bail!(
-            "graph {} was written by a newer infigraph (schema v{stored}; this binary \
+            "graph {} {NEWER_SCHEMA_REFUSAL} (schema v{stored}; this binary \
              understands up to v{understands}) -- upgrade infigraph rather than opening it \
              with this version",
             db_path.display(),
@@ -753,8 +753,24 @@ pub fn is_storage_version_mismatch_error(err: &anyhow::Error) -> bool {
 /// `open_combined_graph`); `CodeIndex::init` distinguishes the classes
 /// itself because it retries the transient one.
 pub fn open_failure_is_not_corruption(err: &anyhow::Error) -> bool {
-    open_failure_is_not_a_fault(err) || is_storage_version_mismatch_error(err)
+    open_failure_is_not_a_fault(err)
+        || is_storage_version_mismatch_error(err)
+        || is_refused_open(err)
 }
+
+/// An open this build turns away by rule, with the file whole and readable: a graph a
+/// newer build wrote ([`refuse_newer_schema`]), or a store of several views met by a
+/// caller that names none (`views::SeveralViews`). Never retried, since the answer
+/// cannot change, and never recovered from, since nothing is wrong with the file.
+pub fn is_refused_open(err: &anyhow::Error) -> bool {
+    super::views::is_several_views(err)
+        || err
+            .chain()
+            .any(|e| e.to_string().contains(NEWER_SCHEMA_REFUSAL))
+}
+
+/// The words [`refuse_schema_newer_than`] refuses with, which [`is_refused_open`] finds.
+const NEWER_SCHEMA_REFUSAL: &str = "was written by a newer infigraph";
 
 /// An open failure that is not a fault. Two lists, and they point at each
 /// other: [`is_transient_open_error`] is retried in place, and
@@ -2263,11 +2279,11 @@ impl std::fmt::Display for GraphStats {
     }
 }
 
-/// Implementation behind `bump_ast_generation_conn`: `ast_generation + 1`,
-/// creating the singleton row at 1 if it doesn't exist yet.
+/// Implementation behind `bump_ast_generation_conn`: the view's
+/// `ast_generation + 1`, creating its `View` row at 1 if it doesn't exist yet.
 ///
-/// `ON CREATE` must initialize *both* GraphMeta columns: the singleton row
-/// is shared with `scip_generation`, so if it doesn't exist yet this could
+/// `ON CREATE` must initialize *both* counters: the row is shared with
+/// `scip_generation`, so if it doesn't exist yet this could
 /// be the first write of either one. Setting only one field would leave
 /// the other NULL, and a later `+1` on it would compute `NULL + 1` = NULL
 /// (caught by the predecessor of
@@ -2341,10 +2357,9 @@ fn write_generation_field(
 }
 
 /// Shared implementation behind `current_ast_generation`/
-/// `current_scip_generation`: read `GraphMeta.<field>` without bumping it.
+/// `current_scip_generation`: read the view's `<field>` without bumping it.
 /// Returns 0 (see both callers' doc comments for what 0 means for each
-/// field) when the singleton row doesn't exist or the field can't be
-/// parsed.
+/// field) when the view has no row yet or the field can't be parsed.
 fn read_generation_field(store: &GraphStore, scope: Scope, field: &'static str) -> Result<i64> {
     let conn = store.connection()?;
     read_generation_field_conn(&conn, scope, field)

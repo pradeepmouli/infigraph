@@ -366,8 +366,6 @@ fn a_read_as_view_a_answers_the_same_with_other_views_in_the_graph() {
     assert!(answer("get_all_symbols").contains("app/helpers.py::double"));
 }
 
-/// The fixture itself has to be able to catch a leak: the same statement without its
-/// view test answers differently, and prints the marker.
 /// A view added as a copy of view A answers every read as A does, and A goes on
 /// answering as it did: what `worktree init` gives a new worktree before its first edit.
 #[test]
@@ -400,6 +398,8 @@ fn a_copied_view_answers_every_read_as_its_source() {
     differs("the copy", &read_everything(&views, copy, &inputs));
 }
 
+/// The fixture itself has to be able to catch a leak: the same statement without its
+/// view test answers differently, and prints the marker.
 #[test]
 fn the_fixture_catches_a_statement_that_forgets_its_view() {
     let views = two_views::build_view_a();

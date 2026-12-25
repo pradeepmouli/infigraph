@@ -1500,7 +1500,7 @@ const SCIP_STALENESS_CATEGORY: &str = "scip-staleness";
 ///
 /// Unlike every other doctor check, this one opens the project's graph
 /// (read-only) rather than just stat-ing files -- there's no cheaper way to
-/// read `GraphMeta`'s counters. Bounded by `projects_in_scope`, same as
+/// read the graph's generation counters. Bounded by `projects_in_scope`, same as
 /// every other per-project check.
 fn check_one_project_scip_staleness(project_path: &Path) -> Option<CheckResult> {
     let graph_path = project_path
