@@ -10,10 +10,16 @@
 //!
 //! The guard reads text, so it proves that a statement mentions its scope, not that the
 //! predicate is on the right variable. `tests/scope_leak.rs` is the test of that.
+//!
+//! It also guards the keys (`graph::view_map`): a row of a table keyed by `vkey` is found
+//! by its key, which a statement gets from its `Scope` (`id_is_for`, `key_lit_for`, ...).
+//! A statement that spells `s.id = ...` or `(s:Symbol {id: ...})` itself still answers,
+//! but by scanning the table, and on a store that worktrees share it would also need the
+//! view's version of the row, which only the key names. Those are listed in [`BY_ID`].
 
 use std::path::{Path, PathBuf};
 
-use infigraph_core::graph::SCOPED_NODE_TABLES;
+use infigraph_core::graph::{KEYED_NODE_TABLES, SCOPED_NODE_TABLES};
 
 /// Crates whose sources build statements for the embedded code graph.
 const CRATES: &[&str] = &[
@@ -153,6 +159,40 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "rows of a structured-data schema's own tables, which this part does not scope",
     ),
 ];
+
+/// Statements that find a row of a keyed table by its `id` and are right as they stand:
+/// `(file, a piece of the statement, why)`.
+const BY_ID: &[(&str, &str, &str)] = &[
+    (
+        "infigraph-core/src/export/mod.rs",
+        "CREATE (:Module {{id: '{id}'",
+        "text written into an export file for another database, not run on this graph",
+    ),
+    (
+        "infigraph-core/src/export/mod.rs",
+        "CREATE (:Symbol {{id: '{id}'",
+        "text written into an export file for another database, not run on this graph",
+    ),
+    (
+        "infigraph-core/src/export/mod.rs",
+        "MATCH (a:Module {{id: '{src}'}}), (b:Symbol {{id: '{dst}'}}) CREATE (a)-[:CONTAINS]->(b);",
+        "text written into an export file for another database, not run on this graph",
+    ),
+    (
+        "infigraph-core/src/export/mod.rs",
+        "MATCH (a:Symbol {{id: '{src}'}}), (b:Symbol {{id: '{dst}'}}) CREATE (a)-[:{label}]->(b);",
+        "text written into an export file for another database, not run on this graph",
+    ),
+    (
+        "infigraph-docs/src/linked.rs",
+        "(s.id = '{id}' OR s.id ENDS WITH '/{id}')",
+        "an id or any id that ends with it: the suffix half scans the table whatever the \
+         first half does",
+    ),
+];
+
+/// How many entries [`BY_ID`] has, for the same reason as [`ALLOWED_COUNT`].
+const BY_ID_COUNT: usize = 5;
 
 /// How many entries [`ALLOWED`] has. A statement added to the list is a statement that
 /// runs across views: changing this number is meant to be seen in review.
@@ -383,6 +423,77 @@ fn carries_the_scope(literal: &str) -> bool {
     literal.contains("views") || literal.contains("{in_view") || literal.contains("{each_hop")
 }
 
+/// `(variable, label)` for every node pattern of `statement` that names both: `(s:Symbol`.
+fn labelled_variables(statement: &str) -> Vec<(String, String)> {
+    let bytes = statement.as_bytes();
+    let mut out = Vec::new();
+    for (open, _) in statement.match_indices('(') {
+        let name_end = open
+            + 1
+            + bytes[open + 1..]
+                .iter()
+                .position(|b| !is_ident(*b))
+                .unwrap_or(bytes.len() - open - 1);
+        if name_end == open + 1 || bytes.get(name_end) != Some(&b':') {
+            continue;
+        }
+        let label_end = name_end
+            + 1
+            + bytes[name_end + 1..]
+                .iter()
+                .position(|b| !is_ident(*b))
+                .unwrap_or(bytes.len() - name_end - 1);
+        out.push((
+            statement[open + 1..name_end].to_string(),
+            statement[name_end + 1..label_end].to_string(),
+        ));
+    }
+    out
+}
+
+/// Whether `statement` finds a row of a table keyed by `vkey` by its `id`: a node pattern
+/// with an `id` property (`(s:Symbol {id: ..})`), or `s.id = ..` / `s.id IN ..` on a
+/// variable bound to such a table. A statement that creates a row with its key ahead of
+/// its id (`{{{}id: ..`, the key field from `Scope`) is not one, and neither is a filter
+/// that could never use the key (`STARTS WITH`, `<>`).
+fn finds_a_keyed_row_by_id(statement: &str) -> bool {
+    let bytes = statement.as_bytes();
+    let keyed = |label: &str| KEYED_NODE_TABLES.contains(&label);
+    // `(s:Symbol {id:` and `(s:Symbol {{id:` (a `{` doubled in a format string).
+    let by_property = KEYED_NODE_TABLES.iter().any(|table| {
+        let label = format!(":{table}");
+        statement.match_indices(&label).any(|(at, _)| {
+            let rest = statement[at + label.len()..].trim_start();
+            let rest = rest
+                .strip_prefix("{{")
+                .or_else(|| rest.strip_prefix('{'))
+                .map(str::trim_start);
+            rest.is_some_and(|rest| {
+                rest.strip_prefix("id")
+                    .is_some_and(|after| after.trim_start().starts_with(':'))
+            })
+        })
+    });
+    let by_comparison = labelled_variables(statement)
+        .iter()
+        .filter(|(_, label)| keyed(label))
+        .any(|(variable, _)| {
+            let column = format!("{variable}.id");
+            statement.match_indices(&column).any(|(at, _)| {
+                let starts_a_name = at == 0 || !is_ident(bytes[at - 1]);
+                let after = statement[at + column.len()..].trim_start();
+                let compares = (after.starts_with('=') && !after.starts_with("=~"))
+                    || after.starts_with("IN ")
+                    || after.starts_with("IN[");
+                let ends_the_name = bytes
+                    .get(at + column.len())
+                    .is_none_or(|next| !is_ident(*next));
+                starts_a_name && ends_the_name && compares
+            })
+        });
+    by_property || by_comparison
+}
+
 fn collapsed(literal: &str) -> String {
     literal.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -398,6 +509,45 @@ fn crates_dir() -> PathBuf {
 /// scope and does not carry it, allowed or not.
 fn unscoped_statements() -> Vec<(String, usize, String)> {
     statements().1
+}
+
+/// `(file, line, statement)` for every statement of the walked sources that finds a row
+/// of a keyed table by its `id`, allowed or not.
+fn statements_by_id() -> Vec<(String, usize, String)> {
+    walked_literals()
+        .into_iter()
+        .filter(|(_, _, literal)| finds_a_keyed_row_by_id(literal))
+        .map(|(file, line, literal)| (file, line, collapsed(&literal)))
+        .collect()
+}
+
+/// Every string literal outside test code in the walked sources: `(file, line, literal)`.
+fn walked_literals() -> Vec<(String, usize, String)> {
+    let crates = crates_dir();
+    let mut files = Vec::new();
+    for krate in CRATES {
+        rust_files(&crates.join(krate).join("src"), &mut files);
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(&crates)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = file.file_name().unwrap().to_string_lossy();
+        let is_test_file =
+            name == "tests.rs" || name.ends_with("_tests.rs") || rel.contains("/tests/");
+        if is_test_file || UNSCOPED_FILES.iter().any(|(unscoped, _)| *unscoped == rel) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (line, literal) in literals(&text) {
+            out.push((rel.clone(), line, literal));
+        }
+    }
+    out
 }
 
 /// How many statements of the walked sources carry the scope, and the ones that need it
@@ -466,6 +616,76 @@ fn every_statement_on_the_code_graph_carries_its_scope() {
          tests/scope_guard.rs with its reason.\n{}",
         offenders.join("\n")
     );
+}
+
+#[test]
+fn every_statement_finds_a_keyed_row_by_its_key() {
+    let offenders: Vec<String> = statements_by_id()
+        .into_iter()
+        .filter(|(file, _, statement)| {
+            !BY_ID
+                .iter()
+                .any(|(allowed_file, piece, _)| allowed_file == file && statement.contains(piece))
+        })
+        .map(|(file, line, statement)| format!("{file}:{line}: {statement}"))
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "these statements find a row of a table keyed by `vkey` by its `id`. Ask the scope \
+         how to name the row (`Scope::id_is_for`, `key_lit_for`, `key_field_for`): see \
+         graph/view_map.rs. A statement that is right as it stands goes in BY_ID in \
+         tests/scope_guard.rs with its reason.\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_by_id_list_is_what_it_was_reviewed_as() {
+    assert_eq!(
+        BY_ID.len(),
+        BY_ID_COUNT,
+        "BY_ID changed: a statement that finds a keyed row by its id was added or removed. \
+         Say so in the pull request and update BY_ID_COUNT."
+    );
+    let found = statements_by_id();
+    for (file, piece, why) in BY_ID {
+        assert!(
+            found
+                .iter()
+                .any(|(found_file, _, statement)| found_file == file && statement.contains(piece)),
+            "{file} no longer has a statement containing `{piece}`: drop it from BY_ID ({why})"
+        );
+    }
+}
+
+/// What the key check takes for a lookup by id, and what it leaves alone.
+#[test]
+fn the_key_check_tells_a_lookup_by_id_from_what_only_looks_like_one() {
+    for by_id in [
+        "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.name",
+        "MATCH (s:Symbol {{id: '{id}'}}) WHERE {in_view} RETURN s.name",
+        "MATCH (a:Symbol {id: 'x'})-[r:CALLS]->(b) RETURN b.id",
+        "MATCH (f:File) WHERE f.id IN [{list}] AND {in_view} RETURN f.id",
+        "UNWIND [{}] AS p MATCH (a:Symbol) WHERE a.id = p.a AND {in_view} RETURN a.id",
+        "CREATE (:Module {{id: '{id}', name: '{name}', views: {views}}})",
+        "MATCH (d:Folder), (f:File) WHERE d.id = '{}' AND f.id = '{}' RETURN d.id",
+    ] {
+        assert!(finds_a_keyed_row_by_id(by_id), "{by_id}");
+    }
+    for fine in [
+        "MATCH (s:Symbol) WHERE {} AND {in_view} RETURN s.id, s.name",
+        "MATCH (s:Symbol) WHERE s.vkey = e.id AND {in_view} RETURN s.id",
+        "UNWIND [{}] AS s CREATE (:Symbol {{{}id: s.id, name: s.name, views: {views}}})",
+        "MATCH (s:Symbol) WHERE s.id STARTS WITH '{}' AND {in_view} RETURN s.id",
+        "MATCH (m:Symbol) WHERE m.id <> '{}' AND {in_view} RETURN m.id",
+        "MATCH (m:Symbol) WHERE m.parent = p.id AND {in_view} RETURN m.id",
+        "MATCH (d:Folder) WHERE d.id = '{}' AND {in_view} RETURN d.id",
+        "MATCH (g:GraphMeta {{id: 'singleton'}}) RETURN g.id_scheme",
+        "MATCH (d:Folder), (f:File) WHERE d.id = '{}' AND {} RETURN d.id",
+        "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE {in_view} RETURN a.id, b.id",
+    ] {
+        assert!(!finds_a_keyed_row_by_id(fine), "{fine}");
+    }
 }
 
 /// The allow list must not rot or grow unseen.
