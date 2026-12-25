@@ -246,7 +246,7 @@ impl ScipCarry {
         // rows another view wrote, and holds. Those stand as they are, with whatever an
         // import put on them. What is carried goes only on rows that are this view's
         // alone, which is every row of a version it has just inserted.
-        let several_views = conn.store().several_views(conn);
+        let several_views = conn.store().several_views(conn)?;
         let reached: HashSet<String> = if several_views && !self.symbols.is_empty() {
             let files: HashSet<&str> = self.symbols.iter().map(|s| s.file.as_str()).collect();
             let list: Vec<String> = files.iter().map(|f| format!("'{}'", escape(f))).collect();

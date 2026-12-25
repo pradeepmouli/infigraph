@@ -1264,11 +1264,11 @@ pub fn derive_tested_by_edges(conn: &GatedConnection, scope: Scope) -> Result<us
     let in_view = scope.holds("r");
     let in_view_call = scope.holds_all(&["t", "c"]);
     let views = scope.bit();
-    if conn.store().several_views(conn) {
+    if conn.store().several_views(conn)? {
+        let in_view_s = scope.holds("s");
         let _ = super::view_share::drop_edges(
             conn,
-            "MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol)",
-            "true",
+            &format!("MATCH (s:Symbol)-[r:TESTED_BY]->(t:Symbol) WHERE {in_view_s}"),
             scope,
         );
     } else {

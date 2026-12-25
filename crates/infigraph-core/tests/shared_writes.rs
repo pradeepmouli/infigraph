@@ -16,7 +16,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use common::view_dump::{differences, dump, held_by_no_view, rows};
+use common::view_dump::{differences, dump, everything, held_by_no_view, rows};
 use infigraph_core::graph::{names, GraphStore, Scope};
 use infigraph_core::CodeIndex;
 
@@ -416,4 +416,130 @@ fn the_passes_over_the_whole_graph_leave_another_views_edges_alone() {
         &alone_then(&[&write_main, &|_| (), &write_branch], true),
         when,
     );
+}
+
+/// Tables whose rows each view writes for itself, so two views of the same files hold a
+/// row or an edge each: the rows a view computes, the edges at them, and the test edges
+/// each view derives.
+fn kept_per_view(table: &str) -> bool {
+    [
+        "ExternalRef",
+        "Cluster",
+        "Concern",
+        "ConfigBinding",
+        "Dependency",
+        "TESTED_BY",
+    ]
+    .iter()
+    .any(|own| table.contains(own))
+}
+
+/// Three checkouts of the same files in one store: every row a file version owns is
+/// there once, with all three views on it, and so is every edge between such rows. The
+/// store holds what one checkout's store holds, not three times that.
+#[test]
+fn views_of_the_same_files_hold_one_set_of_rows_and_edges() {
+    let alone_dir = tempfile::tempdir().unwrap();
+    write_main(alone_dir.path());
+    index_as(alone_dir.path(), Scope::SOLE);
+    let alone = everything(&GraphStore::open_read_only(&graph_of(alone_dir.path())).unwrap());
+
+    let shared = Shared::twins();
+    let third = shared.main.parent().unwrap().join("third");
+    write_main(&third);
+    std::os::unix::fs::symlink(shared.main.join(".infigraph"), third.join(".infigraph")).unwrap();
+    index_as(&shared.main, view(0));
+    shared.register();
+    {
+        let store = shared.store();
+        let lock = store.write_lock().unwrap();
+        let conn = store.connection().unwrap();
+        assert_eq!(
+            store
+                .register_view(&conn, &lock, &third)
+                .unwrap()
+                .view_number(),
+            2
+        );
+    }
+    index_as(&shared.branch, view(1));
+    index_as(&third, view(2));
+
+    let all = everything(&shared.store());
+    let mut compared = 0;
+    for (table, rows) in &all {
+        if kept_per_view(table) {
+            continue;
+        }
+        let one = alone.get(table).map_or(0, Vec::len);
+        assert_eq!(
+            rows.len(),
+            one,
+            "{table}: the store of three views holds {} and a store of one holds {one}",
+            rows.len()
+        );
+        let apart: Vec<&String> = rows.iter().filter(|row| !row.ends_with(" | 7")).collect();
+        assert!(
+            apart.is_empty(),
+            "{table}: not held by all three views: {apart:?}"
+        );
+        compared += rows.len();
+    }
+    assert!(
+        compared > 20,
+        "the comparison should cover the graph: {compared} rows"
+    );
+    for n in 0..3 {
+        assert_as_alone(&shared, n, &[&write_main], "three views of the same files");
+    }
+}
+
+/// One view resolves the calls of a file again, with nothing changed. The edges it
+/// clears first are the other view's too.
+#[test]
+fn resolving_a_file_again_in_one_view_keeps_the_other_views_calls() {
+    use infigraph_core::graph::{GraphBackend, KuzuBackend};
+
+    let file = "app/service.py";
+    let resolve_again = |root: &Path, scope: Scope| {
+        let source = std::fs::read(root.join(file)).unwrap();
+        let registry = infigraph_languages::bundled_registry().unwrap();
+        let pack = registry.for_extension(".py").unwrap();
+        let extraction = infigraph_core::extract::extract_file(file, &source, pack).unwrap();
+        let backend = KuzuBackend::open_in_view(&graph_of(root), scope).unwrap();
+        backend
+            .re_resolve_for_files(&[file.to_string()], &[extraction], None)
+            .unwrap();
+    };
+    let alone_dir = tempfile::tempdir().unwrap();
+    write_main(alone_dir.path());
+    index_as(alone_dir.path(), Scope::SOLE);
+    let before = numbered_clusters_aside(dump(
+        &GraphStore::open_read_only(&graph_of(alone_dir.path())).unwrap(),
+        Scope::SOLE,
+    ));
+    resolve_again(alone_dir.path(), Scope::SOLE);
+    let after = numbered_clusters_aside(dump(
+        &GraphStore::open_read_only(&graph_of(alone_dir.path())).unwrap(),
+        Scope::SOLE,
+    ));
+
+    let shared = Shared::twins();
+    index_as(&shared.main, view(0));
+    shared.register();
+    index_as(&shared.branch, view(1));
+    assert!(
+        !rows(
+            &shared.store(),
+            "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE a.file = 'app/service.py' AND r.views = 3 RETURN a.id"
+        )
+        .is_empty(),
+        "the file's calls should be edges both views hold"
+    );
+
+    // The branch's root is a link to the main checkout's store.
+    resolve_again(&shared.main, view(1));
+
+    assert_holds(&shared, 0, &before, "the view that resolved nothing");
+    assert_holds(&shared, 1, &after, "the view that resolved the file again");
 }

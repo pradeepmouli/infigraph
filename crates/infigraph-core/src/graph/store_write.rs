@@ -42,7 +42,7 @@ impl GraphStore {
 
         let _phase = crate::write_phase::enter(&"index-file: upsert", 1);
         let conn = self.connection()?;
-        if self.several_views(&conn) {
+        if self.several_views(&conn)? {
             // All or nothing: a version half written here would be the half another
             // view takes when it comes to hold the same content.
             drop(conn);
@@ -74,7 +74,7 @@ impl GraphStore {
         // DETACH DELETE below and are not re-extracted, so read them first.
         let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()], scope)?;
         let scip = ScipCarry::capture(conn, std::slice::from_ref(extraction), scope)?;
-        if self.several_views(conn) {
+        if self.several_views(conn)? {
             // Another view may hold these rows: the view lets go of them (`view_share`).
             super::view_share::leave_files(conn, &[extraction.file.as_str()], scope)?;
             self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
@@ -115,8 +115,9 @@ impl GraphStore {
         conn.key_map_file(scope, &extraction.file, &extraction.content_hash)?;
         // On a store of several views the version may be there already, written by
         // another view: this one takes it as it stands and inserts no row of it.
-        let reached =
-            self.several_views(conn) && super::view_share::reach_version(conn, extraction, scope)?;
+        let reached = self.several_views(conn)?
+            && super::view_share::reach_versions(conn, std::slice::from_ref(extraction), scope)?
+                .contains(&extraction.file);
         if !reached {
             self.insert_version_rows(conn, extraction, scope)?;
         }
@@ -127,24 +128,18 @@ impl GraphStore {
         Ok(())
     }
 
-    /// The rows of one file version, with no edge to any other row: taken as they stand
-    /// where another view wrote the version, inserted where none did. For a batch on a
+    /// The rows of one file version, with no edge to any other row. For a batch on a
     /// store of several views, which places every file's rows before it writes any
     /// file's edges ([`Self::write_version_edges`]), so that an edge to a file later in
-    /// the batch finds its target.
-    pub(super) fn place_version_rows(
+    /// the batch finds its target. The view's map must name the version already.
+    pub(super) fn insert_version(
         &self,
         conn: &GatedConnection<'_>,
         extraction: &FileExtraction,
-        _witness: &WriteLock,
         scope: Scope,
     ) -> Result<()> {
-        conn.key_map_file(scope, &extraction.file, &extraction.content_hash)?;
-        if !super::view_share::reach_version(conn, extraction, scope)? {
-            self.insert_version_rows(conn, extraction, scope)?;
-            self.insert_version_statements(conn, extraction, scope)?;
-        }
-        Ok(())
+        self.insert_version_rows(conn, extraction, scope)?;
+        self.insert_version_statements(conn, extraction, scope)
     }
 
     /// The `Module`, `File` and `Symbol` rows of one file version, with the edges that tie
@@ -233,7 +228,7 @@ impl GraphStore {
             let contains_batch = super::store_util::fanout_edge_statement(
                 "Module", "Symbol", "CONTAINS", module_id, &sym_ids, scope,
             );
-            let _ = conn.query(&contains_batch);
+            self.pass_over(conn, conn.query(&contains_batch).map(|_| ()))?;
 
             // Batch DEFINES edges: file -> symbols
             let defines_batch = super::store_util::fanout_edge_statement(
@@ -244,9 +239,29 @@ impl GraphStore {
                 &sym_ids,
                 scope,
             );
-            let _ = conn.query(&defines_batch);
+            self.pass_over(conn, conn.query(&defines_batch).map(|_| ()))?;
         }
         Ok(())
+    }
+
+    /// What becomes of a statement the one-view writers pass over when it fails.
+    ///
+    /// On a store of several views it is the write's failure. Every write there runs in
+    /// one transaction, and the engine ends a transaction at the first statement that
+    /// fails: what ran before is undone, and what runs after would commit one statement
+    /// at a time, leaving half a version that another view could come to hold. Stopping
+    /// here leaves nothing. On a store of one view the failure is passed over, as before.
+    fn pass_over<E: std::fmt::Display>(
+        &self,
+        conn: &GatedConnection<'_>,
+        outcome: std::result::Result<(), E>,
+    ) -> Result<()> {
+        match outcome {
+            Err(e) if self.several_views(conn)? => Err(anyhow::anyhow!(
+                "a statement of a file's write failed on a store of several views: {e}"
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// The edges from one file version's rows to whatever they name, in `scope`.
@@ -314,7 +329,7 @@ impl GraphStore {
             scope,
         )?;
         for (edge_name, pairs) in &custom_pairs {
-            let _ = ensure_custom_edge_table(conn, edge_name);
+            self.pass_over(conn, ensure_custom_edge_table(conn, edge_name).map(|_| ()))?;
             super::store_util::write_absent_edges(
                 conn, "Symbol", "Symbol", edge_name, pairs, scope,
             )?;
@@ -340,11 +355,12 @@ impl GraphStore {
                     s.start_line, s.end_line, s.depth, escape(&s.parent_symbol),
                 )
             }).collect();
-            let _ = conn.query(&format!(
+            let created = conn.query(&format!(
                 "UNWIND [{}] AS s CREATE (:Statement {{{}id: s.id, kind: s.kind, condition: s.condition, start_line: s.start_line, end_line: s.end_line, depth: s.depth, parent_symbol: s.parent_symbol, views: {views}}})",
                 stmt_rows.join(", "),
                 scope.key_from("s")
             ));
+            self.pass_over(conn, created.map(|_| ()))?;
 
             let edge_rows: Vec<String> = extraction
                 .statements
@@ -357,13 +373,14 @@ impl GraphStore {
                     )
                 })
                 .collect();
-            let _ = conn.query(&super::store_util::pair_edge_statement(
+            let tied = conn.query(&super::store_util::pair_edge_statement(
                 "Symbol",
                 "Statement",
                 "HAS_STATEMENT",
                 &edge_rows.join(", "),
                 scope,
             ));
+            self.pass_over(conn, tied.map(|_| ()))?;
         }
 
         Ok(())

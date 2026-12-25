@@ -320,7 +320,7 @@ fn view_counters(conn: &GatedConnection<'_>, number: u8) -> Result<Option<(i64, 
 /// Whether the graph counts its generations on `GraphMeta`: its stamp is from a schema
 /// that had no `View` table, or it has no stamp at all (a new graph, whose `GraphMeta`
 /// has nothing to give, or one from before the stamp).
-fn counts_on_graph_meta(conn: &GatedConnection<'_>) -> bool {
+pub(super) fn counts_on_graph_meta(conn: &GatedConnection<'_>) -> bool {
     graph_meta_number(conn, "schema_version").is_none_or(|v| v < VIEW_TABLE_SINCE_SCHEMA)
 }
 
@@ -486,6 +486,17 @@ impl GraphStore {
         })?;
         let (from_bit, to_bit) = (from.bit(), to.bit());
         let catalog = Catalog::read(conn)?;
+        // The target is one of the store's views from before its first row is: a writer
+        // that asks whether the store holds several must hear yes while the copy runs,
+        // and after one that failed half way. Zero counters are "no past" below.
+        run(
+            conn,
+            &format!(
+                "MERGE (t:View {{number: {t}}}) \
+                 ON CREATE SET t.root = '', t.ast_generation = 0, t.scip_generation = 0"
+            ),
+        )?;
+        self.views_changed();
         for table in &catalog.nodes {
             let held = count(
                 conn,

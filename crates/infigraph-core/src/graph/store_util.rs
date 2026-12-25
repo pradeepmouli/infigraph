@@ -633,11 +633,20 @@ pub(crate) fn unwind_edges_from_pairs(
     // by accident, either -- this took only a `&Connection`, so it had no
     // way to reach the store the check needs.
     let mut gate = store.growth_gate(1);
-    if store.several_views(conn) {
+    if store.several_views(conn)? {
         // `MERGE` matches an edge by its whole `views`, so it would write a second copy
         // beside the one another view holds. Take what is there, then write the rest.
         gate.tick()?;
-        return write_absent_edges(conn, src_label, dst_label, rel_type, pairs, scope);
+        // A failure is noted and passed over, as a failed chunk is below.
+        if let Err(e) = write_absent_edges(conn, src_label, dst_label, rel_type, pairs, scope) {
+            eprintln!("warn: {rel_type} edges not written: {e:#}");
+            crate::last_run::note(
+                &format!("{rel_type} edges not written"),
+                pairs.len() as u64,
+                &format!("{e:#}"),
+            );
+        }
+        return Ok(());
     }
     let mut failed = 0usize;
     let mut sent = 0usize;
@@ -1203,7 +1212,7 @@ impl IncomingEdges {
         };
         // On a store of several views the edge goes back for this view alone: the others
         // still hold theirs, at the version of the target they hold.
-        let own_only = conn.store().several_views(conn);
+        let own_only = conn.store().several_views(conn)?;
         for (table, views, pairs) in self.saved {
             let views = if own_only { scope.bit() } else { views };
             write_absent_edges_stamped(conn, "Symbol", "Symbol", table, &pairs, scope, views)?;
@@ -1458,7 +1467,7 @@ pub(crate) fn absent_edges(
             !present.contains(&stored) && queued.insert(stored)
         })
         .collect();
-    if absent.is_empty() || !scope.keyed() || !conn.store().several_views(conn) {
+    if absent.is_empty() || !scope.keyed() || !conn.store().several_views(conn)? {
         return Ok(absent);
     }
     // On a store of several views, an edge another view wrote between the same two rows

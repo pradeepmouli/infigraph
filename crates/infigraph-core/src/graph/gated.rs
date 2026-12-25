@@ -290,7 +290,11 @@ impl<'a> GatedConnection<'a> {
                         self.drop_key_changes();
                         self.store.forget_key_maps();
                     }
-                    _ => self.drop_key_changes(),
+                    _ => {
+                        self.drop_key_changes();
+                        // What was rolled back may be a view's registration.
+                        self.store.views_changed();
+                    }
                 }
                 r
             }

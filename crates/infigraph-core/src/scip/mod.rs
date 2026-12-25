@@ -664,7 +664,7 @@ fn write_scope_metadata(
     // written as spelled. Exact is the form the COPY wrote; no id on the rule-library corpus
     // holds one, so the graph did not move.
     let result = written.and_then(|()| {
-        let changed_under = if conn.store().several_views(conn) {
+        let changed_under = if conn.store().several_views(conn)? {
             crate::graph::view_share::views_of(
                 conn,
                 &format!(
@@ -1412,7 +1412,7 @@ fn import_scip_index_unrecorded(
         // here. This view takes those rows as they stand; only the rest is loaded.
         {
             let conn = store.connection()?;
-            if store.several_views(&conn) {
+            if store.several_views(&conn)? {
                 let ids: Vec<&str> = remaining.iter().map(|(id, ..)| id.as_str()).collect();
                 let taken = crate::graph::view_share::take_rows(&conn, "Symbol", &ids, scope)?;
                 remaining.retain(|(id, ..)| !taken.contains(id));
@@ -1625,8 +1625,10 @@ fn import_scip_index_unrecorded(
     let conn = store.connection()?;
     // The views, as bits, that hold a row this import changes: on a store of several
     // views a symbol's row is every view's that holds that version of the file.
-    let mut changed_under: i64 = 0;
-    let several_views = store.several_views(&conn);
+    // Each is told as soon as its rows are about to change (`rows_changed_under`), not
+    // at the end: an import that stops later has still changed them.
+    let mut told: i64 = 0;
+    let several_views = store.several_views(&conn)?;
     let mut gate = store.growth_gate(1);
     for chunk in enrichments.chunks(CHUNK) {
         gate.tick()?;
@@ -1643,7 +1645,7 @@ fn import_scip_index_unrecorded(
             })
             .collect();
         if several_views {
-            changed_under |= crate::graph::view_share::views_of(
+            let changing = crate::graph::view_share::views_of(
                 &conn,
                 &format!(
                     "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} \
@@ -1653,6 +1655,8 @@ fn import_scip_index_unrecorded(
                     scope.key_col_for("Symbol")
                 ),
             )?;
+            store.rows_changed_under(&conn, &_lock, changing & !told, scope)?;
+            told |= changing;
         }
         let _ = conn.query(&format!(
             "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
@@ -1705,8 +1709,9 @@ fn import_scip_index_unrecorded(
     clock.lap("scope metadata");
     let mut gate = store.growth_gate(1);
     gate.tick()?;
-    changed_under |= write_scope_metadata(&conn, &parent_updates, scope)
+    let changed = write_scope_metadata(&conn, &parent_updates, scope)
         .context("SCIP import: writing enclosing symbols")?;
+    store.rows_changed_under(&conn, &_lock, changed & !told, scope)?;
     clock.lap("parent writes");
 
     // Only explicit metadata narrows the legacy containment lookup. A
@@ -1885,15 +1890,16 @@ fn import_scip_index_unrecorded(
                 .collect();
             let in_view_edge = scope.holds_all(&["a", "r"]);
             let key = scope.key_col_for("Symbol");
-            if store.several_views(&conn) {
+            if store.several_views(&conn)? {
                 // Another view may hold the edge: this one lets go of it.
+                let in_view_a = scope.holds("a");
                 crate::graph::view_share::drop_edges(
                     &conn,
                     &format!(
-                        "UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol)",
+                        "UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) \
+                         WHERE a.{key} = p.a AND b.{key} = p.b AND {in_view_a}",
                         rows.join(", ")
                     ),
-                    &format!("a.{key} = p.a AND b.{key} = p.b AND {}", scope.holds("a")),
                     scope,
                 )
                 .context("SCIP import: correcting implementation edges")?;
@@ -1944,9 +1950,6 @@ fn import_scip_index_unrecorded(
     // comparing this against ast_generation surfaces exactly the drift the
     // watcher's AST-only incremental reindex silently leaves behind.
     store.stamp_scip_generation_conn(&conn, &_lock, scope, enriched_ast_generation)?;
-    // A view that holds a row this import changed has had it changed under it: what it
-    // built from the old row is stale, and its generation says so.
-    store.rows_changed_under(&conn, &_lock, changed_under, scope)?;
 
     // Still under the write lock, so what is digested is what this import left.
     // A failure costs the record and with it one more run, never the import.

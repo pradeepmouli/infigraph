@@ -324,9 +324,8 @@ impl GraphBackend for KuzuBackend {
         let views = self.scope.bit();
         crate::graph::view_share::part_from_shared_edges(
             &conn,
-            "MATCH (a:Symbol)-[r:SIMILAR_TO]->(b:Symbol)",
             &format!(
-                "{} AND {}",
+                "MATCH (a:Symbol)-[r:SIMILAR_TO]->(b:Symbol) WHERE {} AND {} AND {in_view}",
                 self.scope.id_is_for("Symbol", "a", id_a),
                 self.scope.id_is_for("Symbol", "b", id_b)
             ),
@@ -409,7 +408,7 @@ impl GraphBackend for KuzuBackend {
         // file goes the per-file way, which does both (`view_share`).
         let several_views = {
             let conn = self.store.connection()?;
-            self.store.several_views(&conn)
+            self.store.several_views(&conn)?
         };
         let use_csv = !several_views && (existing_hashes_empty || extractions.len() > 100);
         let batch = extractions.len() as u64;
@@ -477,15 +476,26 @@ impl GraphBackend for KuzuBackend {
                     self.delete_files_data(conn, extractions)?;
                     if several_views {
                         // Rows first, then edges: a file's edge to a file later in the
-                        // batch must find its target, as it does in a bulk load.
+                        // batch must find its target, as it does in a bulk load. A
+                        // version another view wrote is taken as it stands.
                         for extraction in extractions {
-                            gate.tick()?;
-                            self.store.place_version_rows(
-                                conn,
-                                extraction,
-                                &write_lock,
+                            conn.key_map_file(
                                 self.scope,
+                                &extraction.file,
+                                &extraction.content_hash,
                             )?;
+                        }
+                        let reached = crate::graph::view_share::reach_versions(
+                            conn,
+                            extractions,
+                            self.scope,
+                        )?;
+                        for extraction in extractions {
+                            if reached.contains(&extraction.file) {
+                                continue;
+                            }
+                            gate.tick()?;
+                            self.store.insert_version(conn, extraction, self.scope)?;
                         }
                         for extraction in extractions {
                             gate.tick()?;
@@ -590,9 +600,9 @@ impl GraphBackend for KuzuBackend {
                 let path_esc = crate::escape_str(&edge.path);
                 crate::graph::view_share::part_from_shared_edges(
                     conn,
-                    "MATCH (s:Symbol)-[r:CALLS_SERVICE]->(t:Symbol)",
                     &format!(
-                        "{src_is} AND {tgt_is} AND r.method = '{method_esc}' \
+                        "MATCH (s:Symbol)-[r:CALLS_SERVICE]->(t:Symbol) \
+                         WHERE {src_is} AND {tgt_is} AND {in_view} AND r.method = '{method_esc}' \
                          AND r.path = '{path_esc}' AND r.target_service = ''"
                     ),
                     self.scope,
@@ -615,11 +625,10 @@ impl GraphBackend for KuzuBackend {
         let in_view = self.scope.holds("s");
         let views = self.scope.bit();
         self.store.transaction(|conn| {
-            if self.store.several_views(conn) {
+            if self.store.several_views(conn)? {
                 crate::graph::view_share::drop_edges(
                     conn,
-                    "MATCH (:Symbol)-[r:TAINT_FLOW]->(:Symbol)",
-                    "true",
+                    &format!("MATCH (s:Symbol)-[r:TAINT_FLOW]->(:Symbol) WHERE {in_view}"),
                     self.scope,
                 )
                 .map_err(|e| anyhow::anyhow!("failed to clear existing taint flows: {e}"))?;
@@ -681,11 +690,10 @@ impl GraphBackend for KuzuBackend {
         let in_view = self.scope.holds_all(&["s", "t"]);
         let views = self.scope.bit();
         self.store.transaction(|conn| {
-            if self.store.several_views(conn) {
+            if self.store.several_views(conn)? {
                 crate::graph::view_share::drop_edges(
                     conn,
-                    "MATCH (:Symbol)-[r:RESOLVES_TO]->(:Symbol)",
-                    "true",
+                    &format!("MATCH (s:Symbol)-[r:RESOLVES_TO]->(t:Symbol) WHERE {in_view}"),
                     self.scope,
                 )
                 .map_err(|e| anyhow::anyhow!("failed to clear existing RESOLVES_TO edges: {e}"))?;
@@ -1035,7 +1043,7 @@ impl KuzuBackend {
             .iter()
             .map(|e| format!("'{}'", crate::escape_str(&e.file)))
             .collect();
-        if self.store.several_views(conn) {
+        if self.store.several_views(conn)? {
             let files: Vec<&str> = extractions.iter().map(|e| e.file.as_str()).collect();
             return crate::graph::view_share::leave_files(conn, &files, self.scope);
         }

@@ -187,7 +187,7 @@ impl GraphStore {
             const CHUNK: usize = 500;
             // A folder is one row for every view that has a file under it: on a store of
             // several views, a view that meets it puts its bit on it.
-            let also_held = if self.several_views(conn) {
+            let also_held = if self.several_views(conn)? {
                 format!(", d.views = d.views | {views}")
             } else {
                 String::new()
@@ -263,6 +263,12 @@ impl GraphStore {
         if extractions.is_empty() {
             return Ok(());
         }
+        // A bulk load can neither take a row another view wrote nor leave one in place.
+        anyhow::ensure!(
+            !self.several_views(conn)?,
+            "a bulk load was asked of a graph that holds several views; its files are \
+             written one by one there"
+        );
         let views = scope.bit();
         // The rows loaded below are keyed by these versions of the files.
         for e in extractions {

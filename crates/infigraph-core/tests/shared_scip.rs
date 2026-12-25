@@ -254,3 +254,71 @@ fn an_edit_carries_the_same_scip_data_as_in_a_store_of_one_view() {
     assert_same(&project, view(1), &want, "the view that edited");
     project.assert_sound(&[0, 1]);
 }
+
+/// A second view is registered after the first has already written through the same
+/// handle. The next write has to know: it asks how many views there are, not what the
+/// answer was before.
+#[test]
+fn a_view_registered_after_the_first_write_is_shared_with_from_then_on() {
+    let project = Project::with_views(1);
+    project.write(view(0), &FILES);
+    {
+        let lock = project.store.write_lock().unwrap();
+        let conn = project.store.connection().unwrap();
+        let root = project.dir.path().join("late");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(
+            project
+                .store
+                .register_view(&conn, &lock, &root)
+                .unwrap()
+                .view_number(),
+            1
+        );
+    }
+    // The same files: view 1 takes the rows that are there.
+    project.write(view(1), &FILES);
+    let both = dump(&project.store, view(1));
+    assert_same(
+        &project,
+        view(0),
+        &both,
+        "view 0, once view 1 holds the same files",
+    );
+
+    // And view 0, which wrote first, lets go of a file instead of deleting it.
+    project.store.upsert_file(&a_ts_edited(), view(0)).unwrap();
+    assert_same(
+        &project,
+        view(1),
+        &both,
+        "view 1, after view 0 edited a file",
+    );
+    project.assert_sound(&[0, 1]);
+}
+
+/// A graph whose views cannot be counted takes no write: the writer for a store of one
+/// view deletes rows by path, and those may be another view's.
+#[test]
+fn a_graph_whose_views_cannot_be_read_takes_no_write() {
+    let project = Project::new();
+    project.write(Scope::SOLE, &FILES);
+    let before = dump(&project.store, Scope::SOLE);
+    {
+        let conn = project.store.connection().unwrap();
+        conn.query("DROP TABLE View").unwrap();
+    }
+
+    let refused = project.store.upsert_file(&a_ts_edited(), Scope::SOLE);
+
+    let message = format!("{:#}", refused.expect_err("the write should be refused"));
+    assert!(
+        message.contains("how many views"),
+        "the refusal should say why: {message}"
+    );
+    assert_eq!(
+        dump(&project.store, Scope::SOLE),
+        before,
+        "nothing was written"
+    );
+}

@@ -50,7 +50,7 @@ What that run does not show, and Step D's growth thresholds must not assume: how
 ## Review Focus
 
 1. **A view reads another view's generation.** A cache keyed by generation would serve one worktree's stale answer after another worktree's write, or be thrown away on every write anywhere. Each view has its own counter and each cache keys by view and generation.
-2. **A half-written file version is trusted by a second view.** Covered by `complete` and its crash test in Step B.
+2. **A half-written file version is trusted by a second view.** Covered by `complete` and its crash test, which follow Step B in a draft PR of their own (see "Step B as built").
 3. **Removing a view deletes a row another view holds.** The removal clears a bit and deletes only rows left with none; the test removes each view of the fixture in turn and compares the others' answers before and after.
 4. **An older binary opens a store with a `View` table and several views.** It must refuse by schema version, as it does for versioned keys.
 5. **A request with no root reaches a daemon that serves several.** It is served as the store's first view and never as "any view".
@@ -192,6 +192,30 @@ Planned to the decision; its tasks are written against the code as Step A leaves
 - **Invariants** (`check_view_invariants`) asserted after every drain in debug builds and in the tests below.
 
 **Tests:** `two_views_that_differ_in_one_file_answer_as_private_indexes_do`; `a_second_view_reaching_a_version_inserts_no_symbol_rows`; `an_edit_in_one_view_changes_no_answer_in_another`; `a_version_left_incomplete_is_written_again_by_the_next_view`; `a_crash_between_the_loads_and_the_last_transaction_leaves_no_trusted_half_version`; `a_scip_import_moves_the_generation_of_every_view_holding_an_enriched_row`; `removing_a_file_another_view_holds_keeps_its_rows`; equivalence of every named query between one view of a shared store and a store of its own.
+
+### Step B as built
+
+Where the code departs from the lines above, and why.
+
+- **A store of one view writes exactly as before.** The lines above said the new leave "becomes this for every store". It does not: every change in this step is behind one question, `GraphStore::several_views` (is more than one view registered), asked once per handle and asked again after a view is registered or forgotten. With one view, the writers delete and insert as they did, statement for statement.
+- **Leaving a version** (`view_share::leave_files`). Rows only this view holds are deleted with their edges, as before. Rows another view holds keep their place: the view's bit comes off them and off each edge at them, and an edge no view is left on is deleted. The edge tables are read first and then named one by one, each way, because on lbug 0.23.1 one statement that updates edges of every table at once takes the engine down, and it deletes no edge matched without a direction.
+- **Reaching a version** (`view_share::reach_version`). The view's bit goes on the version's `Module`, `File`, `Symbol` and `Statement` rows and on `CONTAINS`, `DEFINES` and `HAS_STATEMENT`. Symbols are found by path and key suffix, so the symbols only SCIP knows come with the version.
+- **A batch on a store of several views goes the per-file way, in one transaction**: the rows of every file first, then the edges of every file, so an edge to a file later in the batch finds its target as it does in a bulk load. There is no bulk load on such a store, because a `COPY` can neither take a row that is there nor leave one in place. A large batch is therefore slower there than on a store of one view; how much is not measured at size yet. The import edges a bulk load ties among the files of its batch are written here too, in the cases where a store of its own would have bulk-loaded.
+- **Edges another view wrote** are taken in `absent_edges`, so every writer that asks it shares: only for the pairs the view holds no edge for, and never for `TESTED_BY`, which each view derives for itself with a plain `CREATE`.
+- **The passes over the whole graph.** Where a pass deleted a view's edges (taint flows, resolved targets, derived test edges, the SCIP heritage correction, the clear before re-resolution), it now lets go of them (`view_share::drop_edges`). Where a writer used `MERGE` with the view's bit (`SIMILAR_TO`, `CALLS_SERVICE`), the view first parts from an edge it holds together with another view (`view_share::part_from_shared_edges`). The edges these passes write are per view: once a pass has run in a copied view, the two views hold an edge each. The rows a view computes for itself (clusters, concerns, config bindings, dependencies, external references) were already per view.
+- **Folders.** A folder is one row for every view with a file under it, and a view that meets it puts its bit on it. No view ever leaves a folder, as no folder is deleted on a store of one view.
+- **SCIP.** The lines above said the symbols only SCIP knows carry the importing view's bit. They are keyed by their file's version, so they are the version's rows like any other: a second view importing the same index takes them (`view_share::take_rows`), and a view that reaches the version takes them without importing. Another view's generation moves only when a row it holds really changes (docstring, moniker, parent or visibility). What a rewrite carries of the SCIP data (`ScipCarry`) goes only on rows that are the view's alone; a version it reached stands as it is. So a view can hold more SCIP data than a store of its own would after the same steps, never data of another version.
+- **Not in this step: `Module.complete`.** It follows as a draft PR of its own on top of this one (schema 5), with its two tests. What this step does instead: every write on a store of several views is one transaction (a batch, a single file, a removal), so such a store gains no half-written version from its own writes. What is left open until then: a version half written by a bulk load on a store of one view that was cut off, which a second view later copies or reaches.
+- **The invariants are asserted in the tests**, after every step, not after every drain in debug builds.
+
+What "as a private index does" turned out to mean. A view is compared with a store of its own taken through the same indexes in the same order, not with a fresh index of the same files, because on the base branch the two already differ:
+
+- An edit of a module drops the `IMPORTS` edges at it, and nothing writes them back. The per-file writer never writes an import edge at all (it matches a module by the bare name the import spells); only a bulk load does.
+- When a function is removed, a caller in a file that did not change keeps no edge to it and gains no external reference, until that file is indexed again.
+
+Both hold on a store of one view today and are not changed here.
+
+**Tests as built.** `tests/shared_writes.rs`: `a_second_view_indexed_from_nothing_answers_as_a_private_index_does`, `a_copied_view_that_indexes_its_differences_answers_as_a_private_index_does`, `a_second_view_reaching_a_version_inserts_no_rows_for_it`, `an_edit_in_one_view_changes_no_answer_in_another`, `removing_a_file_another_view_holds_keeps_its_rows`, `the_passes_over_the_whole_graph_leave_another_views_edges_alone`. `tests/shared_scip.rs`: `a_scip_import_moves_the_generation_of_every_view_holding_an_enriched_row`, `a_view_that_imports_what_another_already_imported_answers_as_a_store_of_its_own`, `a_view_that_returns_to_a_version_another_view_enriched_holds_it_as_it_stands`, `an_edit_carries_the_same_scip_data_as_in_a_store_of_one_view`. Each compares every table a view can see, row for row, and checks the two invariants and that no row is left at no view.
 
 ---
 
