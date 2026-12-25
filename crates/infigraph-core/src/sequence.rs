@@ -27,9 +27,9 @@ pub fn generate_sequence_mermaid(
         if hop >= depth {
             continue;
         }
-        let esc = id.replace('\'', "\\'");
         let q = format!(
-            "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE a.id = '{esc}' AND {in_view} RETURN b.id"
+            "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE {} AND {in_view} RETURN b.id",
+            backend.scope().id_is_for("Symbol", "a", &id)
         );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
@@ -54,9 +54,10 @@ pub fn generate_sequence_mermaid(
     let mut sym_info: HashMap<String, (String, String)> = HashMap::new(); // id -> (name, file)
     let in_view = backend.scope().holds("s");
     for id in &visited {
-        let esc = id.replace('\'', "\\'");
-        let q =
-            format!("MATCH (s:Symbol) WHERE s.id = '{esc}' AND {in_view} RETURN s.name, s.file");
+        let q = format!(
+            "MATCH (s:Symbol) WHERE {} AND {in_view} RETURN s.name, s.file",
+            backend.scope().id_is_for("Symbol", "s", id)
+        );
         if let Ok(rows) = backend.raw_query(&q) {
             if let Some(row) = rows.first() {
                 if row.len() >= 2 {

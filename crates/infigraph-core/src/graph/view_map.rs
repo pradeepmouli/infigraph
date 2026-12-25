@@ -45,10 +45,11 @@ pub fn view_key(view: u8, id: &str) -> String {
     format!("v{view}:{id}")
 }
 
-/// The form of the hash that a file's keys were written with: what follows the last `@` of
-/// its `Module` row's key.
-pub fn hash_in_key(vkey: &str) -> Option<&str> {
-    vkey.rsplit_once('@').map(|(_, h)| h)
+/// The form of the hash that a file's keys were written with: what follows `{id}@` in its
+/// `Module` row's key. `None` for a row keyed by its view (a path may itself hold an `@`,
+/// so the id is taken off the front, never searched for from the back).
+pub fn hash_in_key<'a>(id: &str, vkey: &'a str) -> Option<&'a str> {
+    vkey.strip_prefix(id)?.strip_prefix('@')
 }
 
 /// One view's files: each path, and the form of its content hash that its rows' keys
@@ -63,11 +64,11 @@ impl ViewMap {
         Self::default()
     }
 
-    /// From the view's `Module` rows, as `(file, vkey)`.
+    /// From the view's `Module` rows, as `(id, vkey)`: a module's id is its file's path.
     pub fn from_rows(rows: impl IntoIterator<Item = (String, String)>) -> Self {
         let mut map = Self::new();
         for (path, vkey) in rows {
-            if let Some(h) = hash_in_key(&vkey) {
+            if let Some(h) = hash_in_key(&path, &vkey) {
                 map.set(&path, h);
             }
         }
@@ -187,6 +188,16 @@ pub fn resolve(text: &str, key_of: impl Fn(u8, &str) -> String) -> Result<String
         last = c;
     }
     Ok(out)
+}
+
+/// The numbers of the views that the markers of `text` name.
+pub fn views_named(text: &str) -> Result<std::collections::BTreeSet<u8>> {
+    let views = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    resolve(text, |view, _| {
+        views.borrow_mut().insert(view);
+        String::new()
+    })?;
+    Ok(views.into_inner())
 }
 
 /// The view number, the id and the length of the marker that `text` starts with.
@@ -353,6 +364,22 @@ mod tests {
             let err = resolve(text, |_, id| id.to_string()).unwrap_err();
             assert!(err.to_string().contains("malformed"), "{text}: {err}");
         }
+    }
+
+    #[test]
+    fn the_views_a_statement_names_are_those_of_its_markers() {
+        let text = format!(
+            "MATCH (a:Symbol), (b:Symbol) WHERE a.vkey = {} AND b.vkey = {} AND a.name = 'KEY_OF(9, \\'x\\')' RETURN a.id",
+            marker(0, "x.py::f"),
+            marker(3, "y.py::g")
+        );
+        assert_eq!(
+            views_named(&text).unwrap().into_iter().collect::<Vec<_>>(),
+            [0, 3]
+        );
+        assert!(views_named("MATCH (s:Symbol) RETURN s.id")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

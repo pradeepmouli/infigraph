@@ -21,8 +21,9 @@ use super::{GraphQuery, GraphStore};
 pub enum ObservedGraph {
     /// Served by the project's live daemon.
     Daemon(RemoteExec),
-    /// No daemon: opened here, read-only.
-    Direct(GraphStore),
+    /// No daemon: opened here, read-only. Boxed: a store is many times a remote handle's
+    /// size.
+    Direct(Box<GraphStore>),
 }
 
 impl ObservedGraph {
@@ -42,7 +43,9 @@ impl ObservedGraph {
     pub fn open(root: &Path, graph_path: &Path) -> Result<Self> {
         match Self::via_live_daemon(root) {
             Some(routed) => Ok(routed),
-            None => Ok(Self::Direct(GraphStore::open_read_only(graph_path)?)),
+            None => Ok(Self::Direct(Box::new(GraphStore::open_read_only(
+                graph_path,
+            )?))),
         }
     }
 

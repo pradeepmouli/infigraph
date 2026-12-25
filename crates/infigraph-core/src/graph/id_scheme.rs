@@ -46,6 +46,11 @@ use super::GraphStore;
 /// The scheme this binary writes.
 pub const ID_SCHEME: i64 = 5;
 
+/// The first scheme under which a file's rows are keyed by `vkey`, the id and a form of
+/// the file's content hash (`graph::view_map`), and `id` is an ordinary column. A graph
+/// stamped below it is keyed by `id`.
+pub const KEYS_SINCE_SCHEME: i64 = 6;
+
 /// The scheme a graph is stamped with: 0 for one that predates the stamp (the
 /// row missing or NULL reads as 0). `None` when the query itself failed: that is
 /// not knowing, and must not read as "predates the stamp" -- the answer decides

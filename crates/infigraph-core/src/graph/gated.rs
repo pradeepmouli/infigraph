@@ -23,6 +23,7 @@
 //! * `COPY (...) TO` reads: the database says so (`is_read_only`), not the text.
 
 use super::rows::Rows;
+use super::scope::Scope;
 use super::store::GraphStore;
 use kuzu::{Connection, Error, PreparedStatement, QueryResult};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,18 @@ pub struct GatedConnection<'a> {
     /// aborts on an execution error but not on every prepare error, so only the
     /// caller's `ROLLBACK` can clear it. A stale `true` only skips a fold.
     in_tx: AtomicBool,
+    /// What this connection's open transaction changed in the views' key maps
+    /// (`view_map`), until its `COMMIT` applies them to the store. Its own statements
+    /// resolve through them at once; a reader on another connection keeps resolving to
+    /// the rows it can still see.
+    key_changes: std::sync::Mutex<KeyChanges>,
+}
+
+#[derive(Default)]
+struct KeyChanges {
+    /// `(view, path)` to the form of the path's hash its keys now carry; `None` for a
+    /// path the view dropped.
+    set: std::collections::HashMap<(u8, String), Option<String>>,
 }
 
 #[derive(PartialEq)]
@@ -70,6 +83,7 @@ impl<'a> GatedConnection<'a> {
             conn,
             store,
             in_tx: AtomicBool::new(false),
+            key_changes: std::sync::Mutex::default(),
         }
     }
 
@@ -89,7 +103,154 @@ impl<'a> GatedConnection<'a> {
         self.statement(sql).map(Rows::from)
     }
 
+    /// The view now holds `path` at the version whose keys carry `h` (`view_map`). A
+    /// writer says so before it writes that version's rows, so that the keys it names
+    /// while writing them are the new ones.
+    pub(crate) fn key_map_set(&self, scope: Scope, path: &str, h: &str) {
+        self.change_keys(|changes| {
+            changes
+                .set
+                .insert((scope.view_number(), path.to_string()), Some(h.to_string()));
+        });
+    }
+
+    /// The view is about to hold `path` at the version whose content hash is
+    /// `content_hash`: rows written for the path from here on are keyed by it. Call it
+    /// after the old version's rows are gone (they are found by the old key) and before
+    /// the new ones are written. A no-op on a graph without keys.
+    ///
+    /// A version with no content hash has nothing to be keyed by, so its rows are keyed
+    /// by the view, like any row no file version owns.
+    pub(crate) fn key_map_file(&self, scope: Scope, path: &str, content_hash: &str) {
+        if !scope.keyed() {
+            return;
+        }
+        let h = super::view_map::short_hash(content_hash);
+        if h.is_empty() {
+            self.key_map_remove(scope, path);
+        } else {
+            self.key_map_set(scope, path, h);
+        }
+    }
+
+    /// The view no longer holds `path`.
+    pub(crate) fn key_map_remove(&self, scope: Scope, path: &str) {
+        self.change_keys(|changes| {
+            changes
+                .set
+                .insert((scope.view_number(), path.to_string()), None);
+        });
+    }
+
+    fn change_keys(&self, change: impl FnOnce(&mut KeyChanges)) {
+        let mut changes = self.key_changes.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut changes);
+        drop(changes);
+        // Outside a transaction every statement commits by itself, so there is nothing
+        // to wait for.
+        if !self.in_tx.load(Ordering::SeqCst) {
+            self.publish_key_changes();
+        }
+    }
+
+    fn publish_key_changes(&self) {
+        let changes =
+            std::mem::take(&mut *self.key_changes.lock().unwrap_or_else(|e| e.into_inner()));
+        self.store.apply_key_changes(&changes.set);
+    }
+
+    /// The open transaction did not commit: its changes never happened.
+    fn drop_key_changes(&self) {
+        *self.key_changes.lock().unwrap_or_else(|e| e.into_inner()) = KeyChanges::default();
+    }
+
+    /// The key of the row with this id in `scope`'s view, as a statement on this
+    /// connection would resolve it: for a writer that puts keys in a file it bulk-loads,
+    /// where no marker can stand.
+    pub(crate) fn key_of(&self, scope: Scope, id: &str) -> Result<String, Error> {
+        let view = scope.view_number();
+        self.load_key_map(view)?;
+        Ok(self.resolved_key(view, id))
+    }
+
+    fn resolved_key(&self, view: u8, id: &str) -> String {
+        let path = super::view_map::path_of(id);
+        let changes = self.key_changes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = changes.set.get(&(view, path.to_string())) {
+            return match h {
+                Some(h) => super::view_map::versioned_key(id, h),
+                None => super::view_map::view_key(view, id),
+            };
+        }
+        drop(changes);
+        self.store
+            .loaded_key_of(view, id)
+            .unwrap_or_else(|| super::view_map::view_key(view, id))
+    }
+
+    /// Load the map of view number `view` from its `Module` rows, unless the store has
+    /// it.
+    ///
+    /// The store's map is the committed graph's, so inside a transaction the rows are
+    /// read on a connection of their own, which sees none of what this one has written
+    /// and not committed. This connection's own changes are in `key_changes`, which
+    /// `resolved_key` asks first.
+    fn load_key_map(&self, view: u8) -> Result<(), Error> {
+        if self.store.key_map_is_loaded(view) {
+            return Ok(());
+        }
+        let fail = |e: anyhow::Error| Error::FailedQuery(format!("{e:#}"));
+        let scope = Scope::of_view(view).map_err(fail)?;
+        let in_view = scope.holds("m");
+        let sql = format!("MATCH (m:Module) WHERE {in_view} RETURN m.id, m.vkey");
+        for _ in 0..4 {
+            let epoch = self.store.key_epoch();
+            let rows: Vec<(String, String)> = {
+                let _s = self.store.gate().shared();
+                let pair = |row: Result<Vec<kuzu::Value>, _>| {
+                    let mut cells = row.ok()?.into_iter();
+                    let id = cells.next()?;
+                    let vkey = cells.next()?;
+                    Some((
+                        super::store_util::raw_string(&id).to_string(),
+                        super::store_util::raw_string(&vkey).to_string(),
+                    ))
+                };
+                if self.in_tx.load(Ordering::SeqCst) {
+                    let other = self.store.connection().map_err(fail)?;
+                    let rows = other.conn.query(&sql)?;
+                    rows.filter_map(pair).collect()
+                } else {
+                    self.conn.query(&sql)?.filter_map(pair).collect()
+                }
+            };
+            let map = super::view_map::ViewMap::from_rows(rows);
+            if self.store.publish_key_map(view, map, epoch) {
+                return Ok(());
+            }
+        }
+        Err(Error::FailedQuery(
+            "the graph's file keys kept changing while they were read".to_string(),
+        ))
+    }
+
+    /// `sql` with each key marker replaced by the key (`view_map::resolve`).
+    fn with_keys(&self, sql: &str) -> Result<String, Error> {
+        let fail = |e: anyhow::Error| Error::FailedQuery(format!("{e:#}"));
+        for view in super::view_map::views_named(sql).map_err(fail)? {
+            self.load_key_map(view)?;
+        }
+        super::view_map::resolve(sql, |view, id| self.resolved_key(view, id)).map_err(fail)
+    }
+
     fn statement(&self, sql: &str) -> Result<QueryResult<'a>, Error> {
+        let resolved;
+        let sql = if super::view_map::has_marker(sql) {
+            resolved = self.with_keys(sql)?;
+            resolved.as_str()
+        } else {
+            sql
+        };
         match kind_of(sql) {
             Kind::Begin => {
                 let _s = self.store.gate().shared();
@@ -104,6 +265,17 @@ impl<'a> GatedConnection<'a> {
                 let r = self.conn.query(sql);
                 // Of any outcome: lbug has no transaction left after either.
                 self.set_tx(false);
+                match (kind_of(sql), &r) {
+                    (Kind::Commit, Ok(_)) => {
+                        self.publish_key_changes();
+                    }
+                    (Kind::Commit, Err(_)) => {
+                        // Whether the rows landed is not known: read them again.
+                        self.drop_key_changes();
+                        self.store.forget_key_maps();
+                    }
+                    _ => self.drop_key_changes(),
+                }
                 r
             }
             Kind::Checkpoint => {
@@ -177,6 +349,13 @@ impl<'a> GatedConnection<'a> {
                     self.conn.query("COMMIT")
                 };
                 self.set_tx(false);
+                match &committed {
+                    Ok(_) => self.publish_key_changes(),
+                    Err(_) => {
+                        self.drop_key_changes();
+                        self.store.forget_key_maps();
+                    }
+                }
                 committed.map(|_| result)
             }
             Err(e) => {
@@ -185,6 +364,7 @@ impl<'a> GatedConnection<'a> {
                 // usually answers "No active transaction": expected.
                 let _ = self.conn.query("ROLLBACK");
                 self.set_tx(false);
+                self.drop_key_changes();
                 Err(e)
             }
         }
@@ -201,6 +381,7 @@ impl Drop for GatedConnection<'_> {
     fn drop(&mut self) {
         // lbug rolls a connection's open transaction back when it is dropped.
         self.set_tx(false);
+        self.drop_key_changes();
     }
 }
 

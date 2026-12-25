@@ -246,14 +246,15 @@ impl ScipCarry {
             write_attributes(conn, chunk, scope)?;
         }
         for chunk in self.symbols.chunks(ROWS_PER_WRITE) {
-            let rows: Vec<String> = chunk.iter().map(symbol_literal).collect();
+            let rows: Vec<String> = chunk.iter().map(|s| symbol_literal(s, scope)).collect();
             conn.query(&format!(
-                "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, \
+                "UNWIND [{}] AS s CREATE (:Symbol {{{}id: s.id, name: s.name, kind: s.kind, \
                  file: s.file, start_line: s.sl, end_line: s.el, signature_hash: s.hash, \
                  language: s.lang, visibility: s.vis, parent: s.parent, docstring: s.doc, \
                  complexity: 0, parameters: s.params, return_type: s.ret, scip_id: s.scip, \
                  views: {}}})",
                 rows.join(", "),
+                scope.key_from("s"),
                 scope.bit()
             ))
             .map_err(|e| anyhow::anyhow!("putting the SCIP symbols back: {e}"))?;
@@ -266,7 +267,7 @@ impl ScipCarry {
                     "Symbol",
                     "Symbol",
                     table,
-                    &pair_literals(chunk),
+                    &pair_literals("Symbol", "Symbol", chunk, scope),
                     scope,
                 ))
                 .map_err(|e| anyhow::anyhow!("putting the {table} edges back: {e}"))?;
@@ -396,12 +397,14 @@ impl<'a> NewEdges<'a> {
 
 fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes], scope: Scope) -> Result<()> {
     let in_view = scope.holds("s");
+    // A row names its symbol by key (`e.id` holds the key on a graph that has them).
+    let key = scope.key_col_for("Symbol");
     let set = |assignments: &str, rows: Vec<String>| -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         conn.query(&format!(
-            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.id = e.id AND {in_view} SET {assignments}",
+            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{key} = e.id AND {in_view} SET {assignments}",
             rows.join(", ")
         ))
         .map(|_| ())
@@ -412,8 +415,8 @@ fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes], scope: Scop
         rows.iter()
             .map(|a| {
                 format!(
-                    "{{id: '{}', scip: '{}'}}",
-                    escape(&a.id),
+                    "{{id: {}, scip: '{}'}}",
+                    scope.key_lit_for("Symbol", &a.id),
                     escape(&a.scip_id)
                 )
             })
@@ -425,8 +428,8 @@ fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes], scope: Scop
             .filter_map(|a| {
                 let doc = a.docstring.as_deref()?;
                 Some(format!(
-                    "{{id: '{}', doc: '{}'}}",
-                    escape(&a.id),
+                    "{{id: {}, doc: '{}'}}",
+                    scope.key_lit_for("Symbol", &a.id),
                     escape(doc)
                 ))
             })
@@ -438,8 +441,8 @@ fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes], scope: Scop
             .filter_map(|a| {
                 let (parent, visibility) = a.scope.as_ref()?;
                 Some(format!(
-                    "{{id: '{}', parent: '{}', vis: '{}'}}",
-                    escape(&a.id),
+                    "{{id: {}, parent: '{}', vis: '{}'}}",
+                    scope.key_lit_for("Symbol", &a.id),
                     escape(parent),
                     escape(visibility)
                 ))
@@ -448,10 +451,11 @@ fn write_attributes(conn: &GatedConnection<'_>, rows: &[Attributes], scope: Scop
     )
 }
 
-fn symbol_literal(s: &Stored) -> String {
+fn symbol_literal(s: &Stored, scope: Scope) -> String {
     format!(
-        "{{id: '{}', name: '{}', kind: '{}', file: '{}', sl: {}, el: {}, hash: '{}', lang: '{}', \
+        "{{{}id: '{}', name: '{}', kind: '{}', file: '{}', sl: {}, el: {}, hash: '{}', lang: '{}', \
          vis: '{}', parent: '{}', doc: '{}', params: '{}', ret: '{}', scip: '{}'}}",
+        scope.key_field_for("Symbol", &s.id),
         escape(&s.id),
         escape(&s.name),
         escape(&s.kind),

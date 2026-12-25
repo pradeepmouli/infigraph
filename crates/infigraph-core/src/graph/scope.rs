@@ -177,6 +177,83 @@ impl Scope {
         format!("{}: {}", self.key_col(), self.view_key_lit(id))
     }
 
+    /// The column rows of `label` are found by: `vkey` on a keyed graph for the labels
+    /// that have one, `id` for every other (a `Folder`, a plugin's own table).
+    pub fn key_col_for(self, label: &str) -> &'static str {
+        match KeyKind::of(label) {
+            KeyKind::Id => "id",
+            KeyKind::Version | KeyKind::View => self.key_col(),
+        }
+    }
+
+    /// The value of [`key_col_for`](Self::key_col_for) for the row of `label` with this
+    /// id: [`key_lit`](Self::key_lit), [`view_key_lit`](Self::view_key_lit) or the quoted
+    /// id, by what keys the label.
+    pub fn key_lit_for(self, label: &str, id: &str) -> String {
+        match KeyKind::of(label) {
+            KeyKind::Version => self.key_lit(id),
+            KeyKind::View => self.view_key_lit(id),
+            KeyKind::Id => format!("'{}'", super::store_util::escape(id)),
+        }
+    }
+
+    /// `s.vkey = ...` for the row of `label` with this id.
+    pub fn id_is_for(self, label: &str, var: &str, id: &str) -> String {
+        format!(
+            "{var}.{} = {}",
+            self.key_col_for(label),
+            self.key_lit_for(label, id)
+        )
+    }
+
+    /// What a new row of `label` says about its key, before its `id`: `vkey: ..., ` on a
+    /// keyed graph, nothing where `id` is the key. For a row literal and for a `CREATE`.
+    pub fn key_field_for(self, label: &str, id: &str) -> String {
+        match (self.keyed, KeyKind::of(label)) {
+            (false, _) | (_, KeyKind::Id) => String::new(),
+            (true, _) => format!("vkey: {}, ", self.key_lit_for(label, id)),
+        }
+    }
+
+    /// [`key_field_for`](Self::key_field_for) in a `CREATE` that takes its values from a
+    /// row variable: `vkey: s.vkey, `.
+    pub fn key_from(self, row: &str) -> String {
+        if self.keyed {
+            format!("vkey: {row}.vkey, ")
+        } else {
+            String::new()
+        }
+    }
+
+    /// The pattern property that finds the row of `label` with this id by its key:
+    /// `vkey: KEY_OF(..)`, or `id: '..'` where `id` is the key. For a `MERGE`, which
+    /// must name the key; pair it with [`id_set_for`](Self::id_set_for).
+    pub fn id_prop_for(self, label: &str, id: &str) -> String {
+        format!(
+            "{}: {}",
+            self.key_col_for(label),
+            self.key_lit_for(label, id)
+        )
+    }
+
+    /// What a `MERGE` by key sets on the row it creates so that the row has its id:
+    /// `{var}.id = {id_expr}, `, or nothing where the `MERGE` already names the id.
+    pub fn id_set_for(self, label: &str, var: &str, id_expr: &str) -> String {
+        match (self.keyed, KeyKind::of(label)) {
+            (false, _) | (_, KeyKind::Id) => String::new(),
+            (true, _) => format!("{var}.id = {id_expr}, "),
+        }
+    }
+
+    /// The key column in a bulk load's column list, ahead of `id`: `vkey, ` where `label`
+    /// is keyed by it, nothing where `id` is the key.
+    pub fn key_column_for(self, label: &str) -> &'static str {
+        match (self.keyed, KeyKind::of(label)) {
+            (false, _) | (_, KeyKind::Id) => "",
+            (true, _) => "vkey, ",
+        }
+    }
+
     /// The value of `views` on a row only this view holds, and the mask that tests for it.
     pub fn bit(self) -> i64 {
         self.bit
@@ -206,6 +283,28 @@ impl Scope {
             return String::new();
         }
         format!("(r, n | WHERE {})", self.holds("r"))
+    }
+}
+
+/// What keys the rows of a label on a keyed graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyKind {
+    /// The id and the content of the file the row belongs to: `a.py::f@0123456789abcdef`.
+    Version,
+    /// The id and the view that computed the row: `v0:cluster_3`.
+    View,
+    /// The id alone: a `Folder`, which outlives any one file version, and every table
+    /// this crate does not key (`GraphMeta`, a structured-data schema's own).
+    Id,
+}
+
+impl KeyKind {
+    pub fn of(label: &str) -> KeyKind {
+        match label {
+            "Symbol" | "Module" | "File" | "Statement" => KeyKind::Version,
+            "Cluster" | "Dependency" | "Concern" | "ConfigBinding" | "ExternalRef" => KeyKind::View,
+            _ => KeyKind::Id,
+        }
     }
 }
 
@@ -465,5 +564,40 @@ mod tests {
         );
         assert_eq!(scope.view_id_prop("npm:it's"), "vkey: 'v2:npm:it\\'s'");
         assert_eq!(Scope::SOLE.view_number(), 0);
+    }
+
+    #[test]
+    fn a_label_says_what_keys_its_rows() {
+        let keyed = Scope::SOLE.with_keys(true);
+        assert_eq!(keyed.key_col_for("Symbol"), "vkey");
+        assert_eq!(keyed.key_col_for("Cluster"), "vkey");
+        assert_eq!(keyed.key_col_for("Folder"), "id");
+        assert_eq!(keyed.key_lit_for("File", "a.py"), "KEY_OF(0, 'a.py')");
+        assert_eq!(keyed.key_lit_for("Concern", "c1"), "'v0:c1'");
+        assert_eq!(keyed.key_lit_for("Folder", "src"), "'src'");
+        assert_eq!(keyed.key_lit_for("PluginTable", "x"), "'x'");
+        assert_eq!(
+            keyed.id_is_for("Module", "m", "a.py"),
+            "m.vkey = KEY_OF(0, 'a.py')"
+        );
+        assert_eq!(keyed.id_is_for("Folder", "d", "src"), "d.id = 'src'");
+        assert_eq!(
+            keyed.key_field_for("Symbol", "a.py::f"),
+            "vkey: KEY_OF(0, 'a.py::f'), "
+        );
+        assert_eq!(
+            keyed.key_field_for("Dependency", "npm:x"),
+            "vkey: 'v0:npm:x', "
+        );
+        assert_eq!(keyed.key_field_for("Folder", "src"), "");
+        assert_eq!(keyed.key_from("s"), "vkey: s.vkey, ");
+
+        let unkeyed = Scope::SOLE.with_keys(false);
+        for label in ["Symbol", "Cluster", "Folder"] {
+            assert_eq!(unkeyed.key_col_for(label), "id");
+            assert_eq!(unkeyed.key_lit_for(label, "x"), "'x'");
+            assert_eq!(unkeyed.key_field_for(label, "x"), "");
+        }
+        assert_eq!(unkeyed.key_from("s"), "");
     }
 }

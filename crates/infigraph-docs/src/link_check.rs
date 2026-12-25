@@ -286,8 +286,8 @@ fn classify(exec: &dyn QueryExec, key: &str, scope: Scope) -> Miss {
         !rows_of(
             exec,
             &format!(
-                "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.id LIMIT 1",
-                escape_str(id)
+                "MATCH (s:Symbol) WHERE {} AND {in_view} RETURN s.id LIMIT 1",
+                scope.id_is_for("Symbol", "s", id)
             ),
         )
         .is_empty()

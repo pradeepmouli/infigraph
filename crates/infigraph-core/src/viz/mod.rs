@@ -145,11 +145,15 @@ fn query_symbol_subgraph(
         if hop >= depth {
             continue;
         }
-        let esc = id.replace('\'', "\\'");
+        let scope = backend.scope();
+        let (a_is, b_is) = (
+            scope.id_is_for("Symbol", "a", &id),
+            scope.id_is_for("Symbol", "b", &id),
+        );
 
         // Outgoing CALLS
         let q = format!(
-            "MATCH (a:Symbol)-[r:CALLS|READS|WRITES]->(b:Symbol) WHERE a.id = '{esc}' AND {in_view_from} RETURN b.id"
+            "MATCH (a:Symbol)-[r:CALLS|READS|WRITES]->(b:Symbol) WHERE {a_is} AND {in_view_from} RETURN b.id"
         );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
@@ -162,7 +166,7 @@ fn query_symbol_subgraph(
         }
         // Incoming CALLS (callers)
         let q = format!(
-            "MATCH (a:Symbol)-[r:CALLS|READS|WRITES]->(b:Symbol) WHERE b.id = '{esc}' AND {in_view_to} RETURN a.id"
+            "MATCH (a:Symbol)-[r:CALLS|READS|WRITES]->(b:Symbol) WHERE {b_is} AND {in_view_to} RETURN a.id"
         );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
@@ -174,7 +178,7 @@ fn query_symbol_subgraph(
             }
         }
         // INHERITS both directions
-        let q = format!("MATCH (a:Symbol)-[r:INHERITS|IMPLEMENTS]->(b:Symbol) WHERE (a.id = '{esc}' OR b.id = '{esc}') AND {in_view_from} RETURN a.id, b.id");
+        let q = format!("MATCH (a:Symbol)-[r:INHERITS|IMPLEMENTS]->(b:Symbol) WHERE ({a_is} OR {b_is}) AND {in_view_from} RETURN a.id, b.id");
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {
                 for nid in row {
@@ -190,9 +194,9 @@ fn query_symbol_subgraph(
     let mut nodes = Vec::new();
     let in_view = backend.scope().holds("s");
     for id in &visited {
-        let esc = id.replace('\'', "\\'");
         let q = format!(
-            "MATCH (s:Symbol) WHERE s.id = '{esc}' AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line"
+            "MATCH (s:Symbol) WHERE {} AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line",
+            backend.scope().id_is_for("Symbol", "s", id)
         );
         if let Ok(rows) = backend.raw_query(&q) {
             for row in &rows {

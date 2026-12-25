@@ -200,7 +200,13 @@ fn resolve_custom_edges(
         for chunk in valid.chunks(CHUNK_SIZE) {
             let pair_list: Vec<String> = chunk
                 .iter()
-                .map(|(a, b)| format!("{{a: '{}', b: '{}'}}", escape(a), escape(b)))
+                .map(|(a, b)| {
+                    format!(
+                        "{{a: {}, b: {}}}",
+                        scope.key_lit_for("Symbol", a),
+                        scope.key_lit_for("Symbol", b)
+                    )
+                })
                 .collect();
             let _ = conn.query(&crate::graph::store_util::pair_edge_statement(
                 "Symbol",
@@ -256,8 +262,9 @@ fn write_external_calls(
             .map(|(caller, receiver, method)| {
                 let ref_id = format!("{}::{}", receiver, method);
                 format!(
-                    "{{caller: '{}', ref_id: '{}', qualifier: '{}', method: '{}'}}",
-                    escape(caller),
+                    "{{caller: {}, ref_key: {}, ref_id: '{}', qualifier: '{}', method: '{}'}}",
+                    scope.key_lit_for("Symbol", caller),
+                    scope.key_lit_for("ExternalRef", &ref_id),
                     escape(&ref_id),
                     escape(receiver),
                     escape(method)
@@ -266,12 +273,15 @@ fn write_external_calls(
             .collect();
         let _ = conn.query(&format!(
             "UNWIND [{}] AS r \
-             MERGE (e:ExternalRef {{id: r.ref_id}}) \
-             ON CREATE SET e.qualifier = r.qualifier, e.method = r.method, e.views = {views} \
+             MERGE (e:ExternalRef {{{}: r.ref_key}}) \
+             ON CREATE SET {}e.qualifier = r.qualifier, e.method = r.method, e.views = {views} \
              WITH r, e \
-             MATCH (a:Symbol) WHERE a.id = r.caller AND {in_view} \
+             MATCH (a:Symbol) WHERE a.{} = r.caller AND {in_view} \
              CREATE (a)-[:EXTERNAL_CALL {{views: {views}}}]->(e)",
-            rows.join(", ")
+            rows.join(", "),
+            scope.key_col_for("ExternalRef"),
+            scope.id_set_for("ExternalRef", "e", "r.ref_id"),
+            scope.key_col_for("Symbol")
         ));
     }
 }

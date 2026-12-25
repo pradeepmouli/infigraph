@@ -950,6 +950,16 @@ pub struct GraphStore {
     /// writer, which migrates on open, and for a reader only when a writer of this schema
     /// has opened the graph before. See [`GraphStore::sole_scope`].
     has_views: bool,
+    /// Whether this graph keys its file rows by `vkey` (`graph::view_map`): set like
+    /// `has_views`, from the schema the graph was stamped with.
+    has_keys: bool,
+    /// Each view's paths and the form of their hashes that their keys carry, for views
+    /// some statement has named a key in. A view is loaded from its `Module` rows the
+    /// first time, and after that changed by the writes that commit on this store.
+    key_maps: std::sync::RwLock<std::collections::HashMap<u8, super::view_map::ViewMap>>,
+    /// Counts the changes made to `key_maps`, so that a load that read the rows before a
+    /// change and would publish after it is thrown away.
+    key_epoch: std::sync::atomic::AtomicU64,
     /// When a mid-write fold was last attempted (unix ms), to rate-limit retries.
     last_mid_fold_ms: std::sync::atomic::AtomicU64,
     /// WAL size at which a long write folds mid-write; [`MID_WRITE_FOLD_WAL_BYTES`]
@@ -1181,12 +1191,17 @@ impl GraphStore {
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
             writer_thread: std::sync::Arc::default(),
+            has_keys: false,
+            key_maps: std::sync::RwLock::default(),
+            key_epoch: std::sync::atomic::AtomicU64::new(0),
             last_mid_fold_ms: std::sync::atomic::AtomicU64::new(0),
             mid_write_fold_bytes: std::sync::atomic::AtomicU64::new(MID_WRITE_FOLD_WAL_BYTES),
             mid_fold_attempts: std::sync::atomic::AtomicU64::new(0),
         };
+        let mut store = store;
         let lock = WriteLock::acquire_with_timeout(&store.lock_path, timeout)?;
         store.init_schema(&lock)?;
+        store.has_keys = store.reads_keys();
         // #146: a hard-exit marker only ever explains a dead-holder WAL, and
         // this function refuses one above -- so reaching here proves the state
         // the marker described is over. Drop it rather than let it outlive
@@ -1206,10 +1221,89 @@ impl GraphStore {
     /// handles read all of it with [`Scope::UNSCOPED`] until a writer migrates it.
     pub fn sole_scope(&self) -> Scope {
         if self.has_views {
-            Scope::SOLE
+            Scope::SOLE.with_keys(self.has_keys)
         } else {
             Scope::UNSCOPED
         }
+    }
+
+    /// Whether this graph keys its file rows by `vkey`: whether it was built from nothing
+    /// by a build that does (`id_scheme::KEYS_SINCE_SCHEME`). A graph an older build
+    /// wrote keeps its rows keyed by `id` until it is rebuilt, because a table's primary
+    /// key cannot be changed where it stands.
+    pub fn has_keys(&self) -> bool {
+        self.has_keys
+    }
+
+    fn reads_keys(&self) -> bool {
+        let Ok(conn) = self.connection() else {
+            return false;
+        };
+        super::id_scheme::stored(&super::query_exec::LocalExec::new(&conn))
+            .is_some_and(|scheme| scheme >= super::id_scheme::KEYS_SINCE_SCHEME)
+    }
+
+    /// The key of the row with this id in view number `view`, when that view's map is
+    /// loaded. `GatedConnection` loads it and layers a write's own changes over it.
+    pub(super) fn loaded_key_of(&self, view: u8, id: &str) -> Option<String> {
+        let maps = self.key_maps.read().unwrap_or_else(|e| e.into_inner());
+        maps.get(&view).map(|map| map.key_of(view, id))
+    }
+
+    pub(super) fn key_map_is_loaded(&self, view: u8) -> bool {
+        let maps = self.key_maps.read().unwrap_or_else(|e| e.into_inner());
+        maps.contains_key(&view)
+    }
+
+    pub(super) fn key_epoch(&self) -> u64 {
+        self.key_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Publish a view's map as loaded from its rows, unless a write changed the maps since
+    /// `epoch` was read: the rows were then read before that write and say less than it.
+    pub(super) fn publish_key_map(
+        &self,
+        view: u8,
+        map: super::view_map::ViewMap,
+        epoch: u64,
+    ) -> bool {
+        let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
+        if self.key_epoch() != epoch {
+            return false;
+        }
+        maps.entry(view).or_insert(map);
+        true
+    }
+
+    /// Apply what a committed write changed. `None` for a hash means the view dropped the
+    /// path. A view whose map is not loaded takes no change: its rows say it all.
+    pub(super) fn apply_key_changes(
+        &self,
+        changes: &std::collections::HashMap<(u8, String), Option<String>>,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+        let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
+        self.key_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        for ((view, path), h) in changes {
+            if let Some(map) = maps.get_mut(view) {
+                match h {
+                    Some(h) => map.set(path, h),
+                    None => map.remove(path),
+                }
+            }
+        }
+    }
+
+    /// Drop every loaded map: after a failure that leaves the rows and the maps unsure of
+    /// each other. Each is loaded again from its rows when next asked.
+    pub(super) fn forget_key_maps(&self) {
+        let mut maps = self.key_maps.write().unwrap_or_else(|e| e.into_inner());
+        self.key_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        maps.clear();
     }
 
     /// Directory containing the graph database files. Used for disk-space
@@ -1301,7 +1395,7 @@ impl GraphStore {
         })?;
         refuse_newer_schema(&db, path)?;
         let has_views = read_stored_schema_version(&db) >= super::schema::VIEWS_SINCE_SCHEMA;
-        Ok(Self {
+        let mut store = Self {
             db,
             _rw_guard: None,
             lock_path,
@@ -1311,10 +1405,15 @@ impl GraphStore {
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
             writer_thread: std::sync::Arc::default(),
+            has_keys: false,
+            key_maps: std::sync::RwLock::default(),
+            key_epoch: std::sync::atomic::AtomicU64::new(0),
             last_mid_fold_ms: std::sync::atomic::AtomicU64::new(0),
             mid_write_fold_bytes: std::sync::atomic::AtomicU64::new(MID_WRITE_FOLD_WAL_BYTES),
             mid_fold_attempts: std::sync::atomic::AtomicU64::new(0),
-        })
+        };
+        store.has_keys = store.reads_keys();
+        Ok(store)
     }
 
     /// Like [`open_read_only`](Self::open_read_only), but on a dead-holder
@@ -2018,8 +2117,8 @@ impl GraphStore {
         let in_view_s = scope.holds("s");
         let in_view_m = scope.holds("m");
         let _ = conn.query(&format!(
-            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE st",
-            escape(file)
+            "MATCH (f:File)-[:DEFINES]->(s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE {} AND {in_view_f} DETACH DELETE st",
+            scope.id_is_for("File", "f", file)
         ));
         let _ = conn.query(&format!(
             "MATCH (s:Symbol) WHERE s.file = '{}' AND {in_view_s} DETACH DELETE s",
@@ -2030,9 +2129,13 @@ impl GraphStore {
             escape(file)
         ));
         let _ = conn.query(&format!(
-            "MATCH (f:File) WHERE f.id = '{}' AND {in_view_f} DETACH DELETE f",
-            escape(file)
+            "MATCH (f:File) WHERE {} AND {in_view_f} DETACH DELETE f",
+            scope.id_is_for("File", "f", file)
         ));
+        // The view holds no version of the file from here on.
+        if scope.keyed() {
+            conn.key_map_remove(scope, file);
+        }
         Ok(())
     }
 

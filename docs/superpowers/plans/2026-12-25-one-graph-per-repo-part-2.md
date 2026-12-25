@@ -124,3 +124,13 @@ Each differs from, or fills a gap in, the parent plan.
 - [ ] Upgrade: a graph at scheme 5 is rebuilt, and every id it answered before it answers after.
 - [ ] Cost: symbol by id, a one-file edit and a full index, before and after, on the synthetic project of Part 1's notes.
 - [ ] Whole-branch review, fixes, draft PR.
+
+## Rulings made while building
+
+- **A view's map is read from committed rows only.** Inside a transaction the load runs on a connection of its own; the transaction's own changes are kept per connection until `COMMIT`. Why: a map read on the writing connection would publish keys of rows no reader can see yet. Cost if wrong: one extra connection on the first resolve of a store's life.
+- **Part 2 always writes the short form of the hash.** Two contents of one path can only meet in one table once views share rows, which is Part 3; there the writer finds the row with the short key, compares `content_hash`, and takes all 64 characters on a difference. The map already reads either form back from the key. Cost if wrong: none in Part 2 (the old version's rows are deleted before the new ones are written).
+- **A file version with no content hash is keyed by its view.** It has nothing to be keyed by, and view keys never collide across views. Only synthetic extractions have none.
+- **The hash is read off the front of the key** (`vkey` less `{id}@`), never searched for from the back: a path may hold an `@`.
+- **`View`, per-view generations and `Module.complete` move to Part 3.** All three are additive DDL that needs no rebuild, and nothing reads them until views share a store. Part 2 is the key change alone, which is the part that forces the rebuild. Cost if wrong: none; Part 3 adds them in place.
+- **Lists of file keys keep `IN [...]`.** The engine scans for a list on a primary key (Task 1), as it does today on `id`; the `File` table is small. Lookups of one row and every `UNWIND` join use the index.
+- **`escape` everywhere a key or id is rendered through `Scope`.** A few sites used the plainer `escape_str`, which does not fold a newline or tab the way stored ids are folded; they now match what is stored.

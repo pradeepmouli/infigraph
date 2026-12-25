@@ -635,6 +635,15 @@ fn write_scope_metadata(
         ))
     };
     let path = crate::graph::store_util::staging_parquet("infigraph_scip_scope");
+    // On a graph with keys the `id` column holds each symbol's key: the file is data, where
+    // no marker can stand.
+    let key = scope.key_col_for("Symbol");
+    let ids: Vec<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
+    let keys = crate::graph::store_util::key_column(conn, scope, "Symbol", &ids)?;
+    let names: Arc<dyn arrow::array::Array> = match keys {
+        Some(keys) => Arc::new(StringArray::from(keys)),
+        None => Arc::new(StringArray::from(ids)),
+    };
     let written = parquet_loader::write_node_parquet(
         &path,
         &[
@@ -643,7 +652,7 @@ fn write_scope_metadata(
             ("visibility", DataType::Utf8),
         ],
         vec![
-            column(&|(id, _, _)| id.as_str()),
+            names,
             column(&|(_, parent, _)| parent.as_str()),
             column(&|(_, _, private)| if *private { "private" } else { "public" }),
         ],
@@ -654,7 +663,7 @@ fn write_scope_metadata(
     // holds one, so the graph did not move.
     let result = written.and_then(|()| {
         conn.query(&format!(
-            "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.id = id AND {in_view} \
+            "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.{key} = id AND {in_view} \
              SET s.parent = parent, s.visibility = visibility",
             crate::graph::store_util::fwd_slash_path(&path)
         ))
@@ -1408,6 +1417,8 @@ fn import_scip_index_unrecorded(
             let conn = store.connection()?;
 
             let ids: Vec<&str> = remaining.iter().map(|(id, ..)| id.as_str()).collect();
+            // What the engine names a rejected row by: its key, on a graph that has them.
+            let keys = crate::graph::store_util::key_column(&conn, scope, "Symbol", &ids)?;
             let names: Vec<&str> = remaining
                 .iter()
                 .map(|(_, name, ..)| name.as_str())
@@ -1445,8 +1456,9 @@ fn import_scip_index_unrecorded(
             let zeros: Vec<i64> = vec![0; n];
             let empty_str2: Vec<&str> = vec![""; n];
 
-            let pq_ok = parquet_loader::write_node_parquet(
+            let pq_ok = crate::graph::store_util::write_keyed_node_parquet(
                 &sym_pq,
+                keys.clone(),
                 &[
                     ("id", DataType::Utf8),
                     ("name", DataType::Utf8),
@@ -1502,7 +1514,8 @@ fn import_scip_index_unrecorded(
             }
 
             match conn.query(&format!(
-                "COPY Symbol (id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, scip_id, views) FROM '{}'",
+                "COPY Symbol ({}id, name, kind, file, start_line, end_line, signature_hash, language, visibility, parent, docstring, complexity, parameters, return_type, scip_id, views) FROM '{}'",
+                scope.key_column_for("Symbol"),
                 fwd_slash_path(&sym_pq)
             )) {
                 Ok(_) => {
@@ -1517,7 +1530,13 @@ fn import_scip_index_unrecorded(
                     }
                     if let Some(bad) = extract_bad_copy_value(&msg) {
                         let before = remaining.len();
-                        remaining.retain(|(id, ..)| id != bad);
+                        match &keys {
+                            Some(keys) => {
+                                let mut keys = keys.iter();
+                                remaining.retain(|_| keys.next().is_some_and(|key| key != bad));
+                            }
+                            None => remaining.retain(|(id, ..)| id != bad),
+                        }
                         if remaining.len() < before {
                             eprintln!(
                                 "Auto-SCIP: COPY Symbol dropped bad-PK record (attempt {}/{MAX_SYMBOL_RETRIES}), retrying",
@@ -1546,7 +1565,8 @@ fn import_scip_index_unrecorded(
                     .iter()
                     .map(|(id, name, kind, file, start, end, doc, scip_id)| {
                         format!(
-                            "{{id: '{}', name: '{}', kind: '{}', file: '{}', sl: {}, el: {}, doc: '{}', scip: '{}', lang: '{}'}}",
+                            "{{{}id: '{}', name: '{}', kind: '{}', file: '{}', sl: {}, el: {}, doc: '{}', scip: '{}', lang: '{}'}}",
+                            scope.key_field_for("Symbol", id),
                             escape(id),
                             escape(name),
                             escape(kind),
@@ -1560,8 +1580,9 @@ fn import_scip_index_unrecorded(
                     })
                     .collect();
                 let _ = conn.query(&format!(
-                    "UNWIND [{}] AS s CREATE (:Symbol {{id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.sl, end_line: s.el, signature_hash: '', language: s.lang, visibility: 'public', parent: '', docstring: s.doc, complexity: 0, parameters: '', return_type: '', scip_id: s.scip, views: {views}}})",
-                    rows.join(", ")
+                    "UNWIND [{}] AS s CREATE (:Symbol {{{}id: s.id, name: s.name, kind: s.kind, file: s.file, start_line: s.sl, end_line: s.el, signature_hash: '', language: s.lang, visibility: 'public', parent: '', docstring: s.doc, complexity: 0, parameters: '', return_type: '', scip_id: s.scip, views: {views}}})",
+                    rows.join(", "),
+                    scope.key_from("s")
                 ));
             }
         }
@@ -1582,16 +1603,17 @@ fn import_scip_index_unrecorded(
             .iter()
             .map(|(id, doc, scip_id)| {
                 format!(
-                    "{{id: '{}', doc: '{}', scip: '{}'}}",
-                    escape(id),
+                    "{{id: {}, doc: '{}', scip: '{}'}}",
+                    scope.key_lit_for("Symbol", id),
                     escape(doc),
                     escape(scip_id)
                 )
             })
             .collect();
         let _ = conn.query(&format!(
-            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.id = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
-            rows.join(", ")
+            "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
+            rows.join(", "),
+            scope.key_col_for("Symbol")
         ));
     }
 
@@ -1810,11 +1832,16 @@ fn import_scip_index_unrecorded(
             let rows: Vec<_> = chunk
                 .iter()
                 .map(|(source, target)| {
-                    format!("{{a: '{}', b: '{}'}}", escape(source), escape(target))
+                    format!(
+                        "{{a: {}, b: {}}}",
+                        scope.key_lit_for("Symbol", source),
+                        scope.key_lit_for("Symbol", target)
+                    )
                 })
                 .collect();
             let in_view_edge = scope.holds_all(&["a", "r"]);
-            conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.id = p.a AND b.id = p.b AND {in_view_edge} DELETE r", rows.join(", ")))
+            let key = scope.key_col_for("Symbol");
+            conn.query(&format!("UNWIND [{}] AS p MATCH (a:Symbol)-[r:INHERITS]->(b:Symbol) WHERE a.{key} = p.a AND b.{key} = p.b AND {in_view_edge} DELETE r", rows.join(", ")))
                 .context("SCIP import: correcting implementation edges")?;
         }
     }

@@ -124,7 +124,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "infigraph-core/src/structured/ingest.rs",
-        "MATCH (a:{} {{id: '{}'}}), (b:{} {{id: '{}'}})",
+        "MATCH (a:{} {{{}}}), (b:{} {{{}}})",
         "rows of a structured-data schema's own tables, which this part does not scope",
     ),
     (
@@ -144,12 +144,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "infigraph-core/src/structured/carry.rs",
-        "MATCH (x:{table} {{id: '{}'}}) RETURN x.id",
+        "MATCH (x:{table} {{{}}}) RETURN x.id",
         "rows of a structured-data schema's own tables, which this part does not scope",
     ),
     (
         "infigraph-core/src/structured/carry.rs",
-        "MATCH (a:{} {{id: '{}'}}), (b:{} {{id: '{}'}}) MERGE (a)-[e:{}]->(b){}",
+        "MATCH (a:{} {{{}}}), (b:{} {{{}}}) MERGE (a)-[e:{}]->(b){}",
         "rows of a structured-data schema's own tables, which this part does not scope",
     ),
 ];
