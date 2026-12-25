@@ -157,6 +157,26 @@ No behavior change. One view per store in production. Schema version 4.
 - [ ] Cost: a full index and a one-file edit timed before and after, optimized builds, quiet machine. The generation read moves to another table and must not show.
 - [ ] Whole-branch review by a fresh reviewer; fixes each with a failing test first.
 
+### Step A as built
+
+Where the code departs from the tasks above, and why.
+
+- **Generation source (A2).** No per-store flag. A read asks the `View` row; if that statement fails, it asks `GraphMeta` and takes the answer only from a graph stamped below schema 4. A graph of schema 4 whose `View` read failed has no generation to give. One statement in the usual case; costs a second, failing statement per read on a graph no writer of this build has opened.
+- **A view's own rows are copied (A4).** The tasks said rows keyed `v{n}:` are not copied. They are: a new worktree would otherwise have no clusters, dependencies, concerns, config bindings or out-of-tree symbols until its analyses ran again, where a copied `.infigraph` has them today. Each is written again under the new view's key, with the edges that touch it. Costs a copy whose time grows with those tables.
+- **Counters on a copy.** A view with no past takes its source's counters. One that had already counted that far moves on by one, so a number it has used never comes back.
+- **`KuzuBackend::open` takes the store's one view, whatever its number (A5)**, and refuses a store of several with a typed error (`SeveralViews`). `open_in_view` is the way in for a caller that looked its view up. The refusal, and the older one for a graph a newer build wrote, are recognised by `CodeIndex::init` as rules, not faults: before, a process without the open probe answered either with the recovery path and set the graph aside.
+- **`forget_view` refuses a view that still holds rows**; `copy_view` refuses a source that has no row and a target that holds any.
+- **Only `SCOPED_NODE_TABLES` are copied and cleared**, with every edge table that carries `views`. A structured table with a column of that name is the user's.
+
+Left for later steps, on purpose:
+
+- **Who adopts view 0.** The first root to register takes a root-less view 0, rows and all. Step D's migration of a checkout's graph to the shared place registers that checkout first.
+- **Other default-scope opens**: the daemon's direct-read hatch, the structured carry, the group's combined graph and the read service still open a store as view 0. Step C gives each its root's view.
+- **Older clients behind a newer daemon** read `GraphMeta`'s counters, which stop moving at the migration: wrong staleness wording and an extra SCIP import, no wrong rows. The build check between client and daemon is the guard.
+- **`views_in_store` answers 1 when the registry cannot be read**, so caller Cypher without the view bit would pass on a shared store at that moment.
+- **A rebuilt graph starts its counters at 0**, as it did on `GraphMeta`.
+- **A read-only open of a graph from before the schema stamp** answers generation 0 until a writer opens it.
+
 ---
 
 # Step B: writes share file versions
@@ -203,6 +223,7 @@ Planned to the decision.
 - **`worktree clean` and teardown** clear the view.
 - **`index --full` in one worktree** clears and re-adds that view in place. No file swap.
 - **Whatever replaces the graph file** (id-scheme rebuild, compaction, snapshot restore, fall back to a previous graph, recovery) rebuilds the asking view first and then re-adds each other registered root as a view. Snapshots are the store's.
+- **Growth, measured 2026-12-25** (2,000 files of 50 symbols, 6 views, edits spread over every view and file): one checkout 19.5 MB; the shared store 31.1 MB as loaded, 39.6 MB after 500 edits, 59.0 MB after 2,000, 99.9 MB after 5,000. Live symbol rows went 151,000, 173,350, 235,150, 338,100; bytes per live symbol row 206, 228, 251, 295. Growth does not level off: most of it is rows the views now really hold apart, and the rest (up 43% per row) is space the engine keeps or extra edges into re-versioned files, which that run does not tell apart. So a size bar "against one checkout" depends on how many files there are per edit, and the threshold has to be on bytes per live row, which the existing compaction check already measures per table.
 - **Growth.** The growth gate and the compaction check take their baseline per store. Their thresholds are set from a measurement that separates two things the first cost run mixed: rows the views really hold apart, which is bounded by how far the worktrees differ and is not a leak, and bytes per live row, which is what the engine fails to give back. The cost program prints both before these thresholds are chosen.
 - **`doctor`, `ps`, `gc`, `verify`** name the store and list its views.
 
