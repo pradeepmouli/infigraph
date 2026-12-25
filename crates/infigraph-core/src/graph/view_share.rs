@@ -375,3 +375,71 @@ pub(crate) fn write_batch_imports(
     }
     super::store_util::write_absent_edges(conn, "Module", "Module", "IMPORTS", &pairs, scope)
 }
+
+/// Keys per statement in [`take_rows`].
+const KEYS_PER_TAKE: usize = 500;
+
+/// `scope` takes the rows of `label` with these ids that another view wrote under the
+/// keys `scope` gives them, and says which ids those were. For rows a file version owns
+/// that the per-file writer does not write: the symbols only a SCIP import knows.
+pub(crate) fn take_rows(
+    conn: &GatedConnection<'_>,
+    label: &str,
+    ids: &[&str],
+    scope: Scope,
+) -> Result<HashSet<String>> {
+    let mut taken = HashSet::new();
+    let Some(keys) = super::store_util::key_column(conn, scope, label, ids)? else {
+        return Ok(taken);
+    };
+    let bit = scope.bit();
+    // A key no literal can spell is left to the caller's load, as on a store of one view.
+    let keys: Vec<String> = keys
+        .iter()
+        .filter(|k| !has_control_whitespace(k))
+        .map(|k| format!("'{}'", escape(k)))
+        .collect();
+    for chunk in keys.chunks(KEYS_PER_TAKE) {
+        let rows = conn
+            .query(&format!(
+                "MATCH (n:{label}) WHERE n.vkey IN [{}] AND (n.views & {bit}) = 0 \
+                 SET n.views = n.views | {bit} RETURN n.id",
+                chunk.join(", ")
+            ))
+            .map_err(|e| anyhow!("taking the {label} rows another view wrote: {e}"))?;
+        taken.extend(rows.filter_map(|row| row.first().map(|v| raw_string(v).to_string())));
+    }
+    Ok(taken)
+}
+
+/// Every `views` value `query` returns in its first column, as one set of bits.
+pub(crate) fn views_of(conn: &GatedConnection<'_>, query: &str) -> Result<i64> {
+    Ok(conn
+        .query(query)
+        .map_err(|e| anyhow!("{query}: {e}"))?
+        .filter_map(|row| match row.first() {
+            Some(kuzu::Value::Int64(views)) => Some(*views),
+            _ => None,
+        })
+        .fold(0, |all, views| all | views))
+}
+
+impl GraphStore {
+    /// Rows the views of `views` hold were changed by a write of `by`: each of those
+    /// views but `by` gets a new generation, as after a write of its own.
+    pub(crate) fn rows_changed_under(
+        &self,
+        conn: &GatedConnection<'_>,
+        witness: &super::store::WriteLock,
+        views: i64,
+        by: Scope,
+    ) -> Result<()> {
+        for number in 0..super::scope::MAX_VIEWS {
+            if views & (1i64 << number) == 0 || number == by.view_number() {
+                continue;
+            }
+            self.bump_ast_generation_conn(conn, witness, Scope::of_view(number)?)?;
+        }
+        Ok(())
+    }
+}

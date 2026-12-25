@@ -619,13 +619,15 @@ fn sort_for_containment<'a>(
 /// the 31 s of a 163,358-row import, and not the lookup (the same ids as a literal list of
 /// strings cost a tenth of that, and the key lookup about 1 ms for 2,000). It also needs no
 /// escaping of the ids.
+/// Writes each row's parent and visibility, and says which views, as bits, hold a row it
+/// changed besides `scope` (none on a store of one view).
 fn write_scope_metadata(
     conn: &GatedConnection<'_>,
     rows: &[(String, String, bool)],
     scope: Scope,
-) -> Result<()> {
+) -> Result<i64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let in_view = scope.holds("s");
     let _phase = crate::write_phase::enter(&"scip-import: scope metadata", rows.len() as u64);
@@ -662,12 +664,26 @@ fn write_scope_metadata(
     // written as spelled. Exact is the form the COPY wrote; no id on the rule-library corpus
     // holds one, so the graph did not move.
     let result = written.and_then(|()| {
+        let changed_under = if conn.store().several_views(conn) {
+            crate::graph::view_share::views_of(
+                conn,
+                &format!(
+                    "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.{key} = id AND {in_view} \
+                     AND s.views <> {} AND (s.parent IS NULL OR s.parent <> parent \
+                     OR s.visibility IS NULL OR s.visibility <> visibility) RETURN DISTINCT s.views",
+                    crate::graph::store_util::fwd_slash_path(&path),
+                    scope.bit()
+                ),
+            )?
+        } else {
+            0
+        };
         conn.query(&format!(
             "LOAD FROM '{}' WITH id, parent, visibility MATCH (s:Symbol) WHERE s.{key} = id AND {in_view} \
              SET s.parent = parent, s.visibility = visibility",
             crate::graph::store_util::fwd_slash_path(&path)
         ))
-        .map(|_| ())
+        .map(|_| changed_under)
         .map_err(Into::into)
     });
     let _ = std::fs::remove_file(&path);
@@ -1391,6 +1407,18 @@ fn import_scip_index_unrecorded(
             );
         }
 
+        // On a store of several views, another view's import of the same file version
+        // has already written the symbols only SCIP knows, under the keys they would get
+        // here. This view takes those rows as they stand; only the rest is loaded.
+        {
+            let conn = store.connection()?;
+            if store.several_views(&conn) {
+                let ids: Vec<&str> = remaining.iter().map(|(id, ..)| id.as_str()).collect();
+                let taken = crate::graph::view_share::take_rows(&conn, "Symbol", &ids, scope)?;
+                remaining.retain(|(id, ..)| !taken.contains(id));
+            }
+        }
+
         // Re-check growth on every attempt (#132 gap 1): each retry is a
         // whole new COPY, and a retry loop is exactly the shape that can
         // outgrow a once-per-call preflight.
@@ -1595,6 +1623,10 @@ fn import_scip_index_unrecorded(
     // Fresh connection: the Symbol-COPY block above may have just failed a
     // COPY on whatever connection it was using.
     let conn = store.connection()?;
+    // The views, as bits, that hold a row this import changes: on a store of several
+    // views a symbol's row is every view's that holds that version of the file.
+    let mut changed_under: i64 = 0;
+    let several_views = store.several_views(&conn);
     let mut gate = store.growth_gate(1);
     for chunk in enrichments.chunks(CHUNK) {
         gate.tick()?;
@@ -1610,6 +1642,18 @@ fn import_scip_index_unrecorded(
                 )
             })
             .collect();
+        if several_views {
+            changed_under |= crate::graph::view_share::views_of(
+                &conn,
+                &format!(
+                    "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} \
+                     AND s.views <> {views} AND (s.docstring IS NULL OR s.docstring <> e.doc \
+                     OR s.scip_id IS NULL OR s.scip_id <> e.scip) RETURN DISTINCT s.views",
+                    rows.join(", "),
+                    scope.key_col_for("Symbol")
+                ),
+            )?;
+        }
         let _ = conn.query(&format!(
             "UNWIND [{}] AS e MATCH (s:Symbol) WHERE s.{} = e.id AND {in_view} SET s.docstring = e.doc, s.scip_id = e.scip",
             rows.join(", "),
@@ -1661,7 +1705,7 @@ fn import_scip_index_unrecorded(
     clock.lap("scope metadata");
     let mut gate = store.growth_gate(1);
     gate.tick()?;
-    write_scope_metadata(&conn, &parent_updates, scope)
+    changed_under |= write_scope_metadata(&conn, &parent_updates, scope)
         .context("SCIP import: writing enclosing symbols")?;
     clock.lap("parent writes");
 
@@ -1900,6 +1944,9 @@ fn import_scip_index_unrecorded(
     // comparing this against ast_generation surfaces exactly the drift the
     // watcher's AST-only incremental reindex silently leaves behind.
     store.stamp_scip_generation_conn(&conn, &_lock, scope, enriched_ast_generation)?;
+    // A view that holds a row this import changed has had it changed under it: what it
+    // built from the old row is stale, and its generation says so.
+    store.rows_changed_under(&conn, &_lock, changed_under, scope)?;
 
     // Still under the write lock, so what is digested is what this import left.
     // A failure costs the record and with it one more run, never the import.

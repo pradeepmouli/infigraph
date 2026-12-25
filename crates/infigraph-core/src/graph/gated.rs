@@ -88,7 +88,7 @@ impl<'a> GatedConnection<'a> {
     }
 
     /// The store this connection is on.
-    pub(super) fn store(&self) -> &'a GraphStore {
+    pub(crate) fn store(&self) -> &'a GraphStore {
         self.store
     }
 

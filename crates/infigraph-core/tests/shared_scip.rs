@@ -1,0 +1,179 @@
+//! A SCIP import on a store that several views hold.
+//!
+//! What an import puts on a symbol is on the row, and the row is every view's that holds
+//! that version of the file. So an import in one view changes rows under the others: their
+//! generation has to move, since what was built from the old rows is stale. And a view
+//! that imports the same index later finds the symbols only SCIP knows already there.
+#![cfg(unix)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use common::view_dump::{dump, held_by_no_view};
+use infigraph_core::extract::extract_file;
+use infigraph_core::graph::{names, GraphStore, Scope};
+use infigraph_core::model::FileExtraction;
+use infigraph_core::scip::{import_scip_index, use_language_registry};
+
+const FIXTURE: &str = "scip_ts_method_signatures";
+const FILES: [&str; 3] = ["a.ts", "b.tsx", "weird.ts"];
+
+fn view(n: u8) -> Scope {
+    Scope::of_view(n).unwrap()
+}
+
+fn fixture(file: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(FIXTURE)
+        .join(file)
+}
+
+fn extracted(file: &str) -> FileExtraction {
+    let source = std::fs::read(fixture(file)).unwrap();
+    let registry = infigraph_languages::bundled_registry().unwrap();
+    let ext = if file.ends_with(".tsx") {
+        ".tsx"
+    } else {
+        ".ts"
+    };
+    extract_file(file, &source, registry.for_extension(ext).unwrap()).unwrap()
+}
+
+/// A project directory holding the fixture's sources, and a store beside them.
+struct Project {
+    dir: tempfile::TempDir,
+    store: GraphStore,
+}
+
+impl Project {
+    fn new() -> Self {
+        use_language_registry(Arc::new(infigraph_languages::bundled_registry().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        for file in FILES {
+            std::fs::copy(fixture(file), dir.path().join(file)).unwrap();
+        }
+        let store = GraphStore::open(&dir.path().join(names::STEM)).unwrap();
+        Project { dir, store }
+    }
+
+    /// Registers `n` roots, so the store holds views 0 to `n - 1`.
+    fn with_views(n: u8) -> Self {
+        let project = Self::new();
+        {
+            let lock = project.store.write_lock().unwrap();
+            let conn = project.store.connection().unwrap();
+            for number in 0..n {
+                let root = project.dir.path().join(format!("root{number}"));
+                std::fs::create_dir_all(&root).unwrap();
+                let scope = project.store.register_view(&conn, &lock, &root).unwrap();
+                assert_eq!(scope.view_number(), number);
+            }
+        }
+        project
+    }
+
+    fn write(&self, scope: Scope, files: &[&str]) {
+        for file in files {
+            self.store.upsert_file(&extracted(file), scope).unwrap();
+        }
+    }
+
+    fn import(&self, scope: Scope) {
+        import_scip_index(
+            &fixture("scip.bin"),
+            &self.store,
+            Some(self.dir.path()),
+            scope,
+        )
+        .unwrap();
+    }
+
+    fn generations(&self, scope: Scope) -> (i64, i64) {
+        (
+            self.store.current_ast_generation_in(scope).unwrap(),
+            self.store.current_scip_generation_in(scope).unwrap(),
+        )
+    }
+
+    fn assert_sound(&self, views: &[u8]) {
+        let conn = self.store.connection().unwrap();
+        for n in views {
+            assert_eq!(
+                self.store.check_view_invariants(&conn, view(*n)).unwrap(),
+                Vec::<String>::new(),
+                "view {n}"
+            );
+        }
+        drop(conn);
+        assert_eq!(held_by_no_view(&self.store), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_scip_import_moves_the_generation_of_every_view_holding_an_enriched_row() {
+    let project = Project::with_views(3);
+    // Views 0 and 1 hold the same three files; view 2 holds none of them.
+    project.write(view(0), &FILES);
+    project.write(view(1), &FILES);
+    let before: Vec<(i64, i64)> = (0..3).map(|n| project.generations(view(n))).collect();
+
+    project.import(view(0));
+
+    let after: Vec<(i64, i64)> = (0..3).map(|n| project.generations(view(n))).collect();
+    assert!(
+        after[1].0 > before[1].0,
+        "view 1 holds rows the import changed, so what it built from them is stale: \
+         its generation was {} and is {}",
+        before[1].0,
+        after[1].0
+    );
+    assert_eq!(
+        after[1].1, before[1].1,
+        "view 1 imported nothing: its own import is as old as it was"
+    );
+    assert_eq!(after[2], before[2], "view 2 holds none of the rows");
+    assert!(after[0].1 > before[0].1, "view 0 imported");
+    project.assert_sound(&[0, 1, 2]);
+}
+
+#[test]
+fn a_view_that_imports_what_another_already_imported_answers_as_a_store_of_its_own() {
+    let alone = Project::new();
+    alone.write(Scope::SOLE, &FILES);
+    alone.import(Scope::SOLE);
+    let want = dump(&alone.store, Scope::SOLE);
+    assert!(
+        want["Symbol"].len() > extracted("a.ts").symbols.len(),
+        "the fixture's import should add symbols"
+    );
+
+    let project = Project::with_views(2);
+    project.write(view(0), &FILES);
+    project.write(view(1), &FILES);
+    project.import(view(0));
+    assert_eq!(
+        dump(&project.store, view(0)),
+        want,
+        "the view that imported"
+    );
+    project.assert_sound(&[0, 1]);
+
+    // The symbols only SCIP knows are in the store already, under the keys this import
+    // would give them.
+    project.import(view(1));
+
+    assert_eq!(
+        dump(&project.store, view(1)),
+        want,
+        "the view that imported second"
+    );
+    assert_eq!(
+        dump(&project.store, view(0)),
+        want,
+        "the view that imported first"
+    );
+    project.assert_sound(&[0, 1]);
+}
