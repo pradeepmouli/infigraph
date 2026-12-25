@@ -128,9 +128,14 @@ pub fn wipe_infigraph_preserving_index_lock(tg_dir: &Path) -> std::io::Result<()
 /// sidecars and lock, which the code graph does not feed. Wiping the docs
 /// lock while it is held would also split it. `scip-enrich.lock` stays for the
 /// same reason `index.lock` does: unlinking a lock file a live enrichment has
-/// open lets a second one lock a fresh inode and run beside it.
+/// open lets a second one lock a fresh inode and run beside it. The user's
+/// `structured-schemas/` and `learned/` stay too, and so do the ingested rows on
+/// their way into the new graph.
 fn kept_across_a_code_rebuild(name: &str) -> bool {
     name == "config.toml"
+        || name == "structured-schemas"
+        || name == "learned"
+        || name == crate::structured::carry::CARRY_FILE
         || name == "config.lock"
         || name == crate::scip::SCIP_ENRICH_LOCK
         || name == crate::docs_switch::DOCS_OP_LOCK
@@ -264,6 +269,7 @@ pub fn full_reindex_wipe(tg_dir: &Path) -> Result<()> {
 
     crate::snapshot::create_snapshot(tg_dir)
         .context("pre-reindex snapshot failed; aborting full reindex")?;
+    crate::structured::carry::save(tg_dir, &graph, None);
 
     let sessions_dir = tg_dir.join("sessions");
     let sessions_backup = tg_dir

@@ -10,7 +10,7 @@
 //! missing or unrunnable binary into a failure, so a broken job cannot pass
 //! by skipping.
 //!
-//! A wipe-and-rebuild-from-source would look like success on the symbol ids
+//! A wipe-and-rebuild-from-source would look like success on the symbols
 //! alone: the fixture's source is still there to re-index. Two things tell it
 //! apart. `judge` fails any open that printed `OPEN_FAILED_NOTICE`, the line
 //! `init()` prints before it destroys a graph that will not open; and the old
@@ -21,8 +21,10 @@
 //! Which outcome the real pair of builds gives depends on their lbug
 //! versions. While both read the same storage version (or the newer one reads
 //! the older and upgrades it in place, as lbug 0.16 -> 0.20 does) the outcome
-//! is `SameResults`. The day a tag's lbug cannot be read by HEAD's, the same
-//! test exercises the refusal branch of `judge` with no change here.
+//! is `SameResults`, but for the read pass: a read never renames a graph stored
+//! under its old name (`graph::migrate`), so it is refused and says why. The day
+//! a tag's lbug cannot be read by HEAD's, the same test exercises the
+//! storage-version branch of `judge` with no change here.
 
 mod support;
 
@@ -40,20 +42,24 @@ const REQUIRE_ENV: &str = "INFIGRAPH_REQUIRE_UPGRADE_TEST";
 /// Printed by the end-to-end test; the workflow greps for it so a test that
 /// was filtered out or skipped cannot count as a pass.
 const RAN_MARKER: &str = "UPGRADE_SMOKE_RAN";
-/// Every symbol id, in a fixed order: one id per line on stdout.
-const SYMBOL_IDS: &str = "MATCH (s:Symbol) RETURN s.id ORDER BY s.id";
+/// Every symbol by file and name, one per line on stdout. Not by id: a build that
+/// names symbols differently (`graph::id_scheme`) rebuilds an older graph, and
+/// then the ids change on purpose while every symbol is still there.
+const SYMBOLS: &str = "MATCH (s:Symbol) RETURN DISTINCT s.file, s.name ORDER BY s.file, s.name";
 /// The structured row the old side ingests (below): it lives only in the graph.
 const PROBE_ROWS: &str = "MATCH (p:UpgradeProbe) RETURN p.id, p.note ORDER BY p.id";
 const PROBE_SCHEMA_ID: &str = "upgrade_probe";
 const PROBE_SCHEMA: &str = "[schema]\nschema_id = \"upgrade_probe\"\nname = \"Upgrade probe\"\n\
                             node_table = \"UpgradeProbe\"\n\n\
                             [[schema.columns]]\nname = \"note\"\ncol_type = \"STRING\"\n";
+/// What a read says of a graph no writer has renamed yet (`open_read_only`).
+const RENAME_PENDING: &str = "is stored under its old name and has not been renamed yet";
 const PROBE_DATA: &str = r#"[{"id": "probe-1", "note": "no source file can regenerate this"}]"#;
 
-/// What a graph answers: every symbol id, and the probe rows.
+/// What a graph answers: every symbol, and the probe rows.
 #[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
-    ids: Vec<String>,
+    symbols: Vec<String>,
     probe: Vec<String>,
 }
 
@@ -61,8 +67,9 @@ struct Snapshot {
 struct Observed {
     /// The opening command exited zero.
     succeeded: bool,
-    /// What the graph answered afterwards (empty if nothing could be read).
-    snapshot: Snapshot,
+    /// What the graph answered afterwards, or how the query failed. A failed
+    /// query is not a graph with no symbols, and must not be reported as one.
+    snapshot: Result<Snapshot, String>,
     /// stdout + stderr of the opening command.
     output: String,
     /// The graph file's bytes are identical to before the open.
@@ -93,17 +100,26 @@ fn judge(baseline: &Snapshot, seen: &Observed) -> Result<Outcome, String> {
                 seen.output
             ));
         }
-        if seen.snapshot.ids != baseline.ids {
+        let snapshot = seen
+            .snapshot
+            .as_ref()
+            .map_err(|why| format!("the open succeeded but a query afterwards failed: {why}"))?;
+        let gone: Vec<&String> = baseline
+            .symbols
+            .iter()
+            .filter(|s| !snapshot.symbols.contains(s))
+            .collect();
+        if !gone.is_empty() {
             return Err(format!(
-                "the open succeeded but the symbols differ: {} before, {} after",
-                baseline.ids.len(),
-                seen.snapshot.ids.len()
+                "the open succeeded but {} of {} symbols are gone: {gone:?}",
+                gone.len(),
+                baseline.symbols.len()
             ));
         }
-        if seen.snapshot.probe != baseline.probe {
+        if snapshot.probe != baseline.probe {
             return Err(format!(
                 "the open succeeded but the ingested row did not survive: {:?} before, {:?} after",
-                baseline.probe, seen.snapshot.probe
+                baseline.probe, snapshot.probe
             ));
         }
         return Ok(Outcome::SameResults);
@@ -111,9 +127,9 @@ fn judge(baseline: &Snapshot, seen: &Observed) -> Result<Outcome, String> {
     // The text a refusal carries, minus the path it starts with.
     let refusal = storage_version_mismatch_context(Path::new(""));
     let refusal = refusal.trim_start();
-    if !seen.output.contains(refusal) {
+    if !seen.output.contains(refusal) && !seen.output.contains(RENAME_PENDING) {
         return Err(format!(
-            "the open failed, but not with the storage-version refusal:\n{}",
+            "the open failed, but with neither refusal an older graph may get:\n{}",
             seen.output
         ));
     }
@@ -133,6 +149,9 @@ fn old_command(old_bin: &Path, root: &Path, home: &Path) -> Command {
         // Ignored by builds that predate them; honored by newer ones.
         .env("INFIGRAPH_NO_WATCH", "1")
         .env(infigraph_core::scip_switch::enabled_env_name(), "0")
+        // v3.2.16 has no such switch: it installs an indexer with npm in the
+        // background, and whether its symbols make the baseline is a race.
+        .env("npm_config_offline", "true")
         .env_remove("INFIGRAPH_WATCH_DAEMON");
     command
 }
@@ -162,12 +181,13 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// The live graph's bytes, under whichever name it has.
 fn graph_bytes(root: &Path) -> Vec<u8> {
-    std::fs::read(
-        root.join(".infigraph")
-            .join(infigraph_core::graph::names::STEM),
-    )
-    .unwrap_or_default()
+    use infigraph_core::graph::names;
+    let dir = root.join(".infigraph");
+    std::fs::read(names::live(&dir))
+        .or_else(|_| std::fs::read(dir.join(names::legacy::STEM)))
+        .expect("the project has a graph")
 }
 
 fn quarantined(root: &Path) -> bool {
@@ -197,13 +217,18 @@ fn lock_is_free(root: &Path, name: &str) -> bool {
 }
 
 /// Ask a graph both questions through `query` (one cypher string in, the
-/// command's output out). `None` if either fails.
-fn snapshot(query: impl Fn(&str) -> Output) -> Option<Snapshot> {
-    let ids = query(SYMBOL_IDS);
-    let probe = query(PROBE_ROWS);
-    (ids.status.success() && probe.status.success()).then(|| Snapshot {
-        ids: lines(&ids),
-        probe: lines(&probe),
+/// command's output out). The query and what it printed if either fails.
+fn snapshot(query: impl Fn(&str) -> Output) -> Result<Snapshot, String> {
+    let ask = |cypher: &str| {
+        let out = query(cypher);
+        match out.status.success() {
+            true => Ok(lines(&out)),
+            false => Err(format!("{cypher}\n{}", combined(&out))),
+        }
+    };
+    Ok(Snapshot {
+        symbols: ask(SYMBOLS)?,
+        probe: ask(PROBE_ROWS)?,
     })
 }
 
@@ -213,13 +238,10 @@ fn open_with_head(root: &Path, home: &Path, backend: &str, open_args: &[&str]) -
     let before = graph_bytes(root);
     let opened = support::run(root, home, backend, open_args);
     let succeeded = opened.status.success();
-    let snapshot = succeeded
-        .then(|| snapshot(|q| support::run(root, home, backend, &["query", q])))
-        .flatten()
-        .unwrap_or(Snapshot {
-            ids: Vec::new(),
-            probe: Vec::new(),
-        });
+    let snapshot = match succeeded {
+        true => snapshot(|q| support::run(root, home, backend, &["query", q])),
+        false => Err("not asked: the open failed".into()),
+    };
     Observed {
         succeeded,
         snapshot,
@@ -298,7 +320,7 @@ fn upgrading_from_the_previous_release_keeps_the_graph_readable() {
     })
     .expect("the previous release could not answer its own queries");
     assert!(
-        !baseline.ids.is_empty() && baseline.probe.len() == 1,
+        !baseline.symbols.is_empty() && baseline.probe.len() == 1,
         "the previous release's graph is not what the test needs: {baseline:?}"
     );
     let stopped = old_command(&old_bin, &root, &home)
@@ -320,11 +342,7 @@ fn upgrading_from_the_previous_release_keeps_the_graph_readable() {
     // This build opens that same `.infigraph/`: read-only, then a write
     // (the open that used to wipe), then through the daemon (the default).
     let passes: [(&str, &str, &[&str]); 3] = [
-        (
-            "read",
-            infigraph_core::LOCAL_BACKEND,
-            &["query", SYMBOL_IDS],
-        ),
+        ("read", infigraph_core::LOCAL_BACKEND, &["query", SYMBOLS]),
         (
             "write",
             infigraph_core::LOCAL_BACKEND,
@@ -333,7 +351,7 @@ fn upgrading_from_the_previous_release_keeps_the_graph_readable() {
         (
             "daemon",
             infigraph_core::DAEMON_BACKEND,
-            &["query", SYMBOL_IDS],
+            &["query", SYMBOLS],
         ),
     ];
     let mut failures = Vec::new();
@@ -375,7 +393,7 @@ fn ids(names: &[&str]) -> Vec<String> {
 
 fn snap(symbols: &[&str], probe: &[&str]) -> Snapshot {
     Snapshot {
-        ids: ids(symbols),
+        symbols: ids(symbols),
         probe: ids(probe),
     }
 }
@@ -387,7 +405,7 @@ fn base() -> Snapshot {
 fn good() -> Observed {
     Observed {
         succeeded: true,
-        snapshot: base(),
+        snapshot: Ok(base()),
         output: String::new(),
         graph_unchanged: false,
         quarantined: false,
@@ -400,9 +418,18 @@ fn judge_accepts_the_same_symbols() {
 }
 
 #[test]
+fn judge_accepts_a_rebuild_that_found_more_symbols() {
+    let grown = Observed {
+        snapshot: Ok(snap(&["a", "b", "c"], &["p | row"])),
+        ..good()
+    };
+    assert_eq!(judge(&base(), &grown), Ok(Outcome::SameResults));
+}
+
+#[test]
 fn judge_fails_a_graph_wiped_to_nothing() {
     let wiped = Observed {
-        snapshot: snap(&[], &[]),
+        snapshot: Ok(snap(&[], &[])),
         ..good()
     };
     assert!(judge(&base(), &wiped).is_err());
@@ -411,10 +438,34 @@ fn judge_fails_a_graph_wiped_to_nothing() {
 #[test]
 fn judge_fails_a_graph_that_lost_symbols() {
     let shrunk = Observed {
-        snapshot: snap(&["a"], &["p | row"]),
+        snapshot: Ok(snap(&["a"], &["p | row"])),
         ..good()
     };
     assert!(judge(&base(), &shrunk).is_err());
+}
+
+#[test]
+fn judge_reports_a_failed_query_as_one_not_as_an_empty_graph() {
+    let failed = Observed {
+        snapshot: Err("Table UpgradeProbe does not exist".into()),
+        ..good()
+    };
+    let why = judge(&base(), &failed).unwrap_err();
+    assert!(why.contains("UpgradeProbe does not exist"), "{why}");
+    assert!(!why.contains("symbols are gone"), "{why}");
+}
+
+#[test]
+fn judge_accepts_a_read_that_waits_for_the_rename() {
+    let refused = |graph_unchanged| Observed {
+        succeeded: false,
+        snapshot: Err("not asked".into()),
+        output: format!("Error: the code graph in /p/.infigraph {RENAME_PENDING} (...)"),
+        graph_unchanged,
+        quarantined: false,
+    };
+    assert_eq!(judge(&base(), &refused(true)), Ok(Outcome::CleanRefusal));
+    assert!(judge(&base(), &refused(false)).is_err());
 }
 
 #[test]
@@ -430,7 +481,7 @@ fn judge_fails_a_quarantined_graph_even_if_it_was_rebuilt_to_match() {
 fn judge_accepts_a_clean_refusal() {
     let refused = Observed {
         succeeded: false,
-        snapshot: snap(&[], &[]),
+        snapshot: Ok(snap(&[], &[])),
         output: format!(
             "Error: {}: ...",
             storage_version_mismatch_context(Path::new("/p/.infigraph/graph"))
@@ -445,7 +496,7 @@ fn judge_accepts_a_clean_refusal() {
 fn judge_fails_a_refusal_that_touched_the_graph() {
     let refused = Observed {
         succeeded: false,
-        snapshot: snap(&[], &[]),
+        snapshot: Ok(snap(&[], &[])),
         output: storage_version_mismatch_context(Path::new("/p/.infigraph/graph")),
         graph_unchanged: false,
         quarantined: false,
@@ -457,7 +508,7 @@ fn judge_fails_a_refusal_that_touched_the_graph() {
 fn judge_fails_a_crash_that_is_not_the_refusal() {
     let crashed = Observed {
         succeeded: false,
-        snapshot: snap(&[], &[]),
+        snapshot: Ok(snap(&[], &[])),
         output: "thread 'main' panicked".into(),
         graph_unchanged: true,
         quarantined: false,
@@ -480,7 +531,7 @@ fn judge_fails_a_wipe_and_rebuild_that_brought_every_symbol_back() {
 fn judge_fails_a_rebuild_that_lost_the_row_source_cannot_regenerate() {
     // No notice at all, every symbol present: only the ingested row is gone.
     let rebuilt = Observed {
-        snapshot: snap(&["a", "b"], &[]),
+        snapshot: Ok(snap(&["a", "b"], &[])),
         ..good()
     };
     assert!(judge(&base(), &rebuilt).is_err());

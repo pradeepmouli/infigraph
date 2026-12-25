@@ -1,3 +1,4 @@
+pub mod carry;
 mod cozo;
 mod ingest;
 mod schema;

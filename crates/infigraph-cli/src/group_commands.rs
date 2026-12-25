@@ -167,6 +167,12 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
                 let mut prism = CodeIndex::open(&entry.path, reg)?;
                 prism.init()?;
                 let result = prism.index()?;
+                if let Some(store) = prism.graph_store() {
+                    infigraph_core::structured::carry::restore(
+                        &entry.path.join(".infigraph"),
+                        &store,
+                    );
+                }
                 if let Some(backend) = prism.backend() {
                     let _ = infigraph_core::manifest::index_manifests(&entry.path, backend);
                 }

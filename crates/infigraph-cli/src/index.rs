@@ -346,6 +346,9 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
 
     println!("Indexing project...");
     let result = prism.index()?;
+    if let Some(store) = prism.graph_store() {
+        infigraph_core::structured::carry::restore(&root.join(".infigraph"), &store);
+    }
 
     // R3.1.4d/#100: a completed local full reindex (the wipe above plus
     // this successful rebuild) is a verified healthy checkpoint -- refresh
