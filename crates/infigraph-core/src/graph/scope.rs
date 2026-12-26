@@ -351,6 +351,97 @@ pub fn sole_scope_behind(exec: &dyn super::query_exec::QueryExec) -> Option<Scop
     }
 }
 
+/// The scope of `root`'s reads of the graph behind `exec`: [`sole_scope_behind`] for a
+/// graph of one view, and for a graph worktrees share, the view registered for `root`.
+///
+/// A handle behind a daemon cannot ask the store which view is its root's, so it asks
+/// the graph, through the daemon that serves that root. `Ok(None)` when the graph could
+/// not be asked, which includes a list of views that could not be read: only a graph
+/// that says it has no such table is taken to hold one view. An error
+/// ([`super::views::NoView`]) when it holds several views and none of them is `root`'s:
+/// nothing has indexed that worktree, and reading it in another worktree's view would
+/// answer with that worktree's rows. See [`scope_when_unasked`] for what a caller reads
+/// with on `Ok(None)`.
+pub fn view_scope_behind(
+    exec: &dyn super::query_exec::QueryExec,
+    root: &std::path::Path,
+) -> anyhow::Result<Option<Scope>> {
+    let Some(sole) = sole_scope_behind(exec) else {
+        return Ok(None);
+    };
+    if sole == Scope::UNSCOPED {
+        return Ok(Some(sole));
+    }
+    let rows = match exec.query_rows("MATCH (v:View) RETURN v.number, v.root") {
+        Ok(rows) => rows,
+        // A graph no writer of the schema with `View` has opened holds one view.
+        Err(e) if format!("{e:#}").contains("Binder exception") => return Ok(Some(sole)),
+        // Anything else says nothing about the views: the daemon was between two
+        // handles, the socket dropped. Taking that for "one view" would read view 0,
+        // which in a graph worktrees share is some other worktree.
+        Err(_) => return Ok(None),
+    };
+    let mut views: Vec<(u8, String)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        // A row that cannot be read is a view not counted, and a graph of two views
+        // must not pass for a graph of one.
+        let (Some(number), Some(held)) = (
+            row.first().and_then(|n| n.trim_matches('"').parse().ok()),
+            row.get(1),
+        ) else {
+            return Ok(None);
+        };
+        views.push((number, held.clone()));
+    }
+    let numbered = |number: u8| {
+        if number == 0 {
+            Some(sole)
+        } else {
+            Scope::of_view(number)
+                .ok()
+                .map(|scope| scope.with_keys(sole.keyed()))
+        }
+    };
+    Ok(match views.as_slice() {
+        [] => Some(sole),
+        // One view is the graph's own, whatever its number and whoever registered it.
+        [(number, _)] => numbered(*number),
+        several => {
+            let canonical = crate::project::canonicalize_lenient(root);
+            let mine = several
+                .iter()
+                .find(|(_, held)| std::path::Path::new(held) == canonical)
+                .ok_or_else(|| {
+                    anyhow::Error::new(super::views::NoView {
+                        root: root.to_path_buf(),
+                        graph: "the graph its daemon serves".to_string(),
+                    })
+                })?;
+            numbered(mine.0)
+        }
+    })
+}
+
+/// The scope a reader behind a daemon reads with when [`view_scope_behind`] could not ask
+/// the graph (`Ok(None)`) and it holds no earlier answer.
+///
+/// For a checkout whose graph is its own: by `id` in the one view, which every graph
+/// with `views` answers, as before there were views to tell apart. The read that
+/// follows usually fails for the reason the question did. Where the repository's
+/// worktrees are set to share a graph, that same read would be answered with view 0's
+/// rows, another worktree's as likely as not, so there it is an error and the next read
+/// asks again.
+pub fn scope_when_unasked(root: &std::path::Path) -> anyhow::Result<Scope> {
+    if crate::place::sharing_may_apply(root) {
+        anyhow::bail!(
+            "the graph that serves {} could not be asked which of its views is this \
+             worktree's, and it may hold other worktrees too; try again",
+            root.display()
+        );
+    }
+    Ok(Scope::SOLE_BY_ID)
+}
+
 /// What a caller writes where the view's bit goes: `WHERE (s.views & $view_bit) <> 0`.
 pub const VIEW_BIT_TOKEN: &str = "$view_bit";
 
@@ -418,6 +509,111 @@ fn without_view_tests(cypher: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A graph with a view for each of `roots`, read as a client of a daemon reads it:
+    /// through an executor, which is all it has.
+    fn asked_of(
+        roots: &[&std::path::Path],
+        ask: impl FnOnce(&dyn crate::graph::query_exec::QueryExec),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = dir.path().join("graph");
+        let handles: Vec<_> = roots
+            .iter()
+            .map(|root| crate::graph::KuzuBackend::open_for_root(&graph, root).unwrap())
+            .collect();
+        let conn = handles[0].inner().connection().unwrap();
+        ask(&crate::graph::query_exec::LocalExec::new(&conn));
+    }
+
+    /// A graph of this build that answers the list of its views with `views`.
+    struct Answers(fn() -> anyhow::Result<Vec<Vec<String>>>);
+
+    impl crate::graph::query_exec::QueryExec for Answers {
+        fn query_rows(&self, cypher: &str) -> anyhow::Result<Vec<Vec<String>>> {
+            if cypher.contains("(v:View)") {
+                (self.0)()
+            } else if cypher.contains("schema_version") {
+                Ok(vec![vec![
+                    crate::graph::schema::VIEWS_SINCE_SCHEMA.to_string()
+                ]])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// The daemon was between two handles, or the socket dropped. Reading that as "one
+    /// view" answered a linked worktree with the main worktree's rows.
+    #[test]
+    fn a_list_of_views_that_could_not_be_read_is_not_a_graph_of_one_view() {
+        let root = std::path::Path::new("/somewhere");
+        let unread = Answers(|| anyhow::bail!("the daemon's graph is not ready"));
+        assert_eq!(view_scope_behind(&unread, root).unwrap(), None);
+        let garbled = Answers(|| Ok(vec![vec!["?".into(), "/somewhere".into()]]));
+        assert_eq!(view_scope_behind(&garbled, root).unwrap(), None);
+        let short = Answers(|| Ok(vec![vec!["0".into()]]));
+        assert_eq!(view_scope_behind(&short, root).unwrap(), None);
+    }
+
+    #[test]
+    fn a_graph_with_no_table_of_views_is_a_graph_of_one_view() {
+        let root = std::path::Path::new("/somewhere");
+        let older = Answers(|| anyhow::bail!("Binder exception: Table View does not exist."));
+        let scope = view_scope_behind(&older, root).unwrap().unwrap();
+        assert_eq!(scope.bit(), 1);
+    }
+
+    #[test]
+    fn a_checkout_that_shares_nothing_is_read_by_id_when_its_graph_cannot_be_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(scope_when_unasked(dir.path()).unwrap(), Scope::SOLE_BY_ID);
+    }
+
+    #[test]
+    fn a_client_reads_a_shared_graph_in_the_view_registered_for_its_root() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (first, second) = (dirs.path().join("first"), dirs.path().join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        asked_of(&[&first, &second], |exec| {
+            let of_first = view_scope_behind(exec, &first).unwrap().unwrap();
+            let of_second = view_scope_behind(exec, &second).unwrap().unwrap();
+            assert_ne!(of_first.bit(), of_second.bit());
+            assert_eq!(of_first.bit(), 1, "the first to register keeps view 0");
+            assert!(of_second.keyed(), "a new graph keys its rows");
+        });
+    }
+
+    #[test]
+    fn a_client_whose_root_has_no_view_in_a_shared_graph_is_refused() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (first, second) = (dirs.path().join("first"), dirs.path().join("second"));
+        let stranger = dirs.path().join("stranger");
+        for dir in [&first, &second, &stranger] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        asked_of(&[&first, &second], |exec| {
+            let err = view_scope_behind(exec, &stranger)
+                .expect_err("another worktree's rows are not this root's");
+            assert!(crate::graph::views::is_view_refusal(&err), "{err:#}");
+        });
+    }
+
+    #[test]
+    fn a_client_reads_a_graph_of_one_view_in_that_view_whoever_registered_it() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (first, elsewhere) = (dirs.path().join("first"), dirs.path().join("elsewhere"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        asked_of(&[&first], |exec| {
+            assert_eq!(
+                view_scope_behind(exec, &elsewhere).unwrap(),
+                sole_scope_behind(exec),
+                "a checkout that moved still reads its one view"
+            );
+        });
+    }
 
     #[test]
     fn of_view_accepts_zero_to_sixty_one_and_refuses_sixty_two() {

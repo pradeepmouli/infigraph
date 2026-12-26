@@ -30,10 +30,44 @@ struct Held {
 
 static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Held>>> = LazyLock::new(Mutex::default);
 
+/// The graph is open in this process on a handle its holders are letting go of
+/// ([`GraphStore::retire`]). Nothing is wrong with the file, and nothing to do but come
+/// back: the file closes when the last of them has dropped it, and the next open is a
+/// fresh one. Said at once, because opening anyway would be a second `Database` on the
+/// file, which lbug refuses only after the open has been retried for seconds.
+#[derive(Debug)]
+pub struct HeldRetired {
+    pub graph: PathBuf,
+}
+
+impl std::fmt::Display for HeldRetired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the graph at {} is open in this process on a handle that is being let go; it \
+             reopens once every worktree's coordinator has dropped it",
+            self.graph.display()
+        )
+    }
+}
+
+impl std::error::Error for HeldRetired {}
+
+/// Whether `err` is, or wraps, a [`HeldRetired`].
+pub fn is_held_retired(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<HeldRetired>())
+}
+
 /// The writer store for the graph at `path`, opened if none is live.
 pub(super) fn open_writer(path: &Path) -> Result<Arc<GraphStore>> {
-    if let Some(store) = live(path) {
-        return Ok(store);
+    match live(path) {
+        Some(store) if store.is_retired() => {
+            return Err(anyhow::Error::new(HeldRetired {
+                graph: path.to_path_buf(),
+            }))
+        }
+        Some(store) => return Ok(store),
+        None => {}
     }
     let store = Arc::new(GraphStore::open(path)?);
     // The file exists now, whatever it did before the open.

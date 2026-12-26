@@ -109,7 +109,13 @@ impl KuzuBackend {
     /// on its first use.
     pub fn open_for_root(path: &Path, root: &Path) -> Result<Self> {
         let store = super::shared::open_writer(path)?;
-        let scope = store.view_for(root)?;
+        let scope = store.view_for(root).map_err(|e| {
+            if super::views::is_view_refusal(&e) {
+                e
+            } else {
+                super::views::view_unsettled(root, e)
+            }
+        })?;
         Ok(Self { store, scope })
     }
 

@@ -37,6 +37,11 @@ impl RemoteExec {
     /// Read the code graph for `root` through its daemon without leasing it,
     /// like `query_status`: a read still counts as activity on the daemon's
     /// idle clock, and a daemon that exits mid-read is a failed read.
+    /// The root whose daemon this reads through.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn observer(root: &Path) -> Self {
         Self {
             leases: false,

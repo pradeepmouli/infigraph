@@ -24,7 +24,7 @@ pub(crate) mod schema;
 mod scip_carry;
 pub mod scope;
 mod session_store;
-mod shared;
+pub(crate) mod shared;
 pub mod store;
 mod store_bench;
 mod store_bulk;

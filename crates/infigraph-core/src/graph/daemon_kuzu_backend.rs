@@ -60,22 +60,23 @@ struct AskedScope {
 
 impl AskedScope {
     /// The scope to read with at `now`: the answer in hand while it is fresh, else what
-    /// `ask` says. A graph that cannot be asked keeps its last answer, and one never
-    /// asked is read by `id`, which every graph with `views` answers.
-    fn get(&self, now: std::time::Instant, ask: impl FnOnce() -> Option<Scope>) -> Scope {
+    /// `ask` says. A graph that cannot be asked keeps its last answer. `None` for one
+    /// never answered: the caller says what that reads as
+    /// ([`super::scope::scope_when_unasked`]).
+    fn get(&self, now: std::time::Instant, ask: impl FnOnce() -> Option<Scope>) -> Option<Scope> {
         let held = *self.held.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((scope, at)) = held {
             if now.saturating_duration_since(at) < ASK_AGAIN_AFTER {
-                return scope;
+                return Some(scope);
             }
         }
         // Asked with the lock released: the answer comes over a socket.
         match ask() {
             Some(scope) => {
                 *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some((scope, now));
-                scope
+                Some(scope)
             }
-            None => held.map_or(Scope::SOLE_BY_ID, |(scope, _)| scope),
+            None => held.map(|(scope, _)| scope),
         }
     }
 }
@@ -138,11 +139,11 @@ impl DaemonKuzuBackend {
             let conn = store.connection()?;
             let local = crate::graph::query_exec::LocalExec::new(&conn);
             let exec: &dyn QueryExec = &local;
-            f(&GraphQuery::new_with(exec, self.scope_behind(exec)))
+            f(&GraphQuery::new_with(exec, self.scope_behind(exec)?))
         } else {
             let remote = crate::graph::remote_exec::RemoteExec::new(&self.root);
             let exec: &dyn QueryExec = &remote;
-            f(&GraphQuery::new_with(exec, self.scope_behind(exec)))
+            f(&GraphQuery::new_with(exec, self.scope_behind(exec)?))
         }
     }
 
@@ -154,10 +155,26 @@ impl DaemonKuzuBackend {
     /// scoped statement would fail to bind on every read until someone restarted it. Such
     /// a graph has one view, and is read whole. When the graph cannot be asked, the read
     /// that follows fails for the same reason, and the next one asks again.
-    fn scope_behind(&self, exec: &dyn QueryExec) -> Scope {
-        self.scope.get(std::time::Instant::now(), || {
-            super::scope::sole_scope_behind(exec)
-        })
+    ///
+    /// The graph may also be one worktrees share, where the daemon that answers serves
+    /// this handle's root among others: the scope is then the view the graph has for
+    /// that root, and a graph with no view for it is an error, not another root's rows.
+    fn scope_behind(&self, exec: &dyn QueryExec) -> Result<Scope> {
+        let mut no_view = None;
+        let scope = self.scope.get(std::time::Instant::now(), || {
+            super::scope::view_scope_behind(exec, &self.root).unwrap_or_else(|e| {
+                no_view = Some(e);
+                None
+            })
+        });
+        if let Some(refused) = no_view {
+            return Err(refused);
+        }
+        match scope {
+            Some(scope) => Ok(scope),
+            // Never answered, and not answered now.
+            None => super::scope::scope_when_unasked(&self.root),
+        }
     }
 
     fn not_supported(method: &str, alternative: &str) -> anyhow::Error {
@@ -674,16 +691,16 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(
             asked.get(start, || Some(Scope::SOLE_BY_ID)),
-            Scope::SOLE_BY_ID
+            Some(Scope::SOLE_BY_ID)
         );
         let soon = start + std::time::Duration::from_secs(1);
         assert_eq!(
             asked.get(soon, || panic!("asked again within the window")),
-            Scope::SOLE_BY_ID,
+            Some(Scope::SOLE_BY_ID),
             "one answer serves the reads that follow at once"
         );
         let later = start + ASK_AGAIN_AFTER + std::time::Duration::from_secs(1);
-        assert_eq!(asked.get(later, || Some(Scope::SOLE)), Scope::SOLE);
+        assert_eq!(asked.get(later, || Some(Scope::SOLE)), Some(Scope::SOLE));
     }
 
     #[test]
@@ -692,12 +709,12 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(
             asked.get(start, || None),
-            Scope::SOLE_BY_ID,
-            "never asked: read by id"
+            None,
+            "never answered: the caller says what that reads as"
         );
-        assert_eq!(asked.get(start, || Some(Scope::SOLE)), Scope::SOLE);
+        assert_eq!(asked.get(start, || Some(Scope::SOLE)), Some(Scope::SOLE));
         let later = start + ASK_AGAIN_AFTER + std::time::Duration::from_secs(1);
-        assert_eq!(asked.get(later, || None), Scope::SOLE);
+        assert_eq!(asked.get(later, || None), Some(Scope::SOLE));
     }
 
     /// Serialises the env mutation below against other env-mutating tests,

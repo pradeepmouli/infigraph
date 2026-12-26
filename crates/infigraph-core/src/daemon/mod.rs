@@ -857,6 +857,9 @@ pub(crate) struct HeldPrism {
     retired: Option<std::sync::Weak<crate::graph::GraphStore>>,
     /// The graph file `held` was opened on -- see [`HeldPrism::graph_replaced`].
     graph_identity: Option<PathIdentity>,
+    /// Whether other coordinators of this process hold the same store: see
+    /// [`HeldPrism::on_shared_store`].
+    store_wide: bool,
 }
 
 /// How long `watch_db` waits for a released graph handle to be dropped by
@@ -870,6 +873,17 @@ impl HeldPrism {
             beacon: Arc::new(Mutex::new(None)),
             retired: None,
             graph_identity: None,
+            store_wide: false,
+        }
+    }
+
+    /// The handle of a coordinator whose graph other coordinators of this
+    /// process hold too, each for its own worktree. Letting go of it for
+    /// cause ([`HeldPrism::clear`]) then tells the others to let go as well.
+    pub(crate) fn on_shared_store() -> Self {
+        Self {
+            store_wide: true,
+            ..Self::new()
         }
     }
 
@@ -905,9 +919,36 @@ impl HeldPrism {
             .held
             .as_ref()
             .and_then(|p| p.graph_store())
-            .map(|store| Arc::downgrade(&store));
+            .map(|store| {
+                // The other coordinators hold this same store. Without the
+                // mark they would keep it open, and the wait below, which is
+                // for the store to close, would never end.
+                if self.store_wide {
+                    store.retire();
+                }
+                Arc::downgrade(&store)
+            });
         self.held = None;
         self.graph_identity = None;
+    }
+
+    /// Let go of the handle with nothing wrong with it, to free what it
+    /// holds while idle. Unlike [`HeldPrism::clear`], the next open may get
+    /// the very same store back, if another coordinator still holds it, and
+    /// does not wait for it to close.
+    pub(crate) fn release(&mut self) {
+        *self.beacon.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.held = None;
+        self.graph_identity = None;
+    }
+
+    /// Whether another holder of this handle's store marked it as one to
+    /// let go of ([`crate::graph::GraphStore::retire`]).
+    pub(crate) fn store_retired(&self) -> bool {
+        self.held
+            .as_ref()
+            .and_then(|p| p.graph_store())
+            .is_some_and(|store| store.is_retired())
     }
 
     /// Whether the graph file this prism was opened on has since been
@@ -930,6 +971,30 @@ impl HeldPrism {
     /// refusal in `finish_full_reindex` would roll back a good rebuild. Counts
     /// holders through the `Weak` without upgrading it, so this never becomes
     /// the last owner and closes the `Database` here by accident.
+    /// [`HeldPrism::wait_for_retired_store`] as an open waits: for a graph
+    /// this coordinator has to itself, up to [`RETIRED_STORE_WAIT`], since
+    /// whoever still holds the store is a read about to finish. For a graph
+    /// other coordinators hold too, not at all. They let go at their own
+    /// next tick or task, which this loop thread cannot hurry, and it has
+    /// requests of its own to answer meanwhile. The open is refused
+    /// ([`crate::graph::shared::HeldRetired`]) and asked for again.
+    fn wait_for_released_store(&mut self) -> Result<()> {
+        if !self.store_wide {
+            return self.wait_for_retired_store(RETIRED_STORE_WAIT);
+        }
+        match &self.retired {
+            Some(retired) if std::sync::Weak::strong_count(retired) > 0 => {
+                Err(anyhow::Error::new(crate::graph::shared::HeldRetired {
+                    graph: PathBuf::new(),
+                }))
+            }
+            _ => {
+                self.retired = None;
+                Ok(())
+            }
+        }
+    }
+
     fn wait_for_retired_store(&mut self, budget: Duration) -> Result<()> {
         let Some(retired) = &self.retired else {
             return Ok(());
@@ -992,7 +1057,11 @@ where
     // and gets the checkout's own graph; a watcher started inside a process
     // that opens a shared graph would be a second writer of other worktrees'
     // graph, each believing it is alone.
-    if crate::place::StorePlace::of(root).is_shared() {
+    let place = crate::place::StorePlace::of(root);
+    // A graph other coordinators of this process write too. Whatever would
+    // replace the file is left alone for one: see each use.
+    let shared = place.is_shared();
+    if shared && !crate::place::process_hosts_roots() {
         anyhow::bail!(
             "{} keeps its graph with the other worktrees of its repository \
              ([graph] shared_worktrees). Watching such a worktree needs a daemon that \
@@ -1008,7 +1077,11 @@ where
     // even entered, so anything slower than this leaves a window where the
     // daemon looks ready but answers no reads. The store is resolved per
     // request, so binding does not need it to exist yet.
-    let mut held_prism = HeldPrism::new();
+    let mut held_prism = if shared {
+        HeldPrism::on_shared_store()
+    } else {
+        HeldPrism::new()
+    };
     // #149's idle-WAL fold, on its own interval rather than every tick.
     let mut last_idle_checkpoint = std::time::Instant::now();
 
@@ -1188,11 +1261,17 @@ where
     // bookkeeping crosses that boundary -- and because the drain itself runs
     // on a background task while producers keep filling it under the mutex.
     let queue = Arc::new(Mutex::new(IndexWorkQueue::new()));
+    // The checkout's own: faults, the dirty set, the stop sentinel, logs.
     let infigraph_dir = root.join(".infigraph");
+    // The graph's: for a root that shares nothing, the same directory; for a
+    // worktree whose graph is shared, the repository's (`place`). The
+    // recovery sentinel, the size and compaction baselines and the graph's
+    // lock are found here.
+    let store_dir = place.dir().to_path_buf();
     // #183: the live graph file, for the compaction escalation check below.
-    // Derived once rather than per tick -- it is two `join`s, but the check
-    // runs every `COORDINATOR_TICK`.
-    let graph_path = infigraph_dir.join(crate::graph::names::STEM);
+    // Derived once rather than per tick, since the check runs every
+    // `COORDINATOR_TICK`.
+    let graph_path = place.graph();
 
     // R3.3.5's dirty-set recovery now runs inside `run_producer` (once per
     // producer start), not here -- it is watch-side recovery, and keeping a
@@ -1247,6 +1326,10 @@ where
         .enable_time()
         .build()?;
     let mut drain_in_flight: Option<InFlightDrain> = None;
+    // See the recovery marker's handling for a graph worktrees share.
+    let mut scanned_after_recovery = false;
+    // When this coordinator last gave the index lock back after a drain.
+    let mut drain_reaped_at: Option<std::time::Instant> = None;
     let mut full_reindex_in_flight: Option<PendingFullReindex> = None;
     let mut scip_in_flight: Option<Task<()>> = None;
     // A `WriteRequest::ScipImport` (client-submitted, or the daemon's own
@@ -1466,6 +1549,20 @@ where
             );
             poison_watch_db(&mut held_prism);
         }
+        // Another worktree's coordinator found the graph handle they both
+        // hold unfit to write through again, and is waiting for it to close.
+        // Between tasks for the same reason as above.
+        if drain_in_flight.is_none()
+            && full_reindex_in_flight.is_none()
+            && scip_import_in_flight.is_none()
+            && held_prism.store_retired()
+        {
+            eprintln!(
+                "[watch] another worktree's coordinator retired the graph handle this one \
+                 shares -- releasing it; the next read or write reopens the graph"
+            );
+            poison_watch_db(&mut held_prism);
+        }
 
         // Self-terminate if the on-disk binary has changed since this
         // process started (#134) -- prune_stale_daemon already handles
@@ -1510,7 +1607,13 @@ where
             crate::watchdog::Action::DropCaches => {
                 crate::search::service::drop_cache();
                 crate::embed::invalidate_caches();
-                if idle {
+                if idle && shared {
+                    // Every coordinator of this process watches the same
+                    // memory and gets here on its own; the file closes with
+                    // the last of them. Nothing is wrong with the handle, so
+                    // nobody is told to drop it and nobody waits for it.
+                    held_prism.release();
+                } else if idle {
                     poison_watch_db(&mut held_prism);
                 }
             }
@@ -1578,6 +1681,7 @@ where
                 removed_in_drain,
                 _slot: job_slot,
             } = drain_in_flight.take().expect("checked is_some just above");
+            drain_reaped_at = Some(std::time::Instant::now());
             let (guard, finish) = finish_drain(&infigraph_dir, drain_rt.block_on(handle));
             match finish {
                 DrainFinish::Completed(outcome) => {
@@ -1713,6 +1817,7 @@ where
                 task,
                 replies,
                 _slot: reindex_slot,
+                in_place,
             } = full_reindex_in_flight
                 .take()
                 .expect("checked is_some just above");
@@ -1724,6 +1829,14 @@ where
                 drain_rt.block_on(task.join()),
             );
             drop(guard);
+            if in_place && scheduled_languages.is_none() {
+                // The view was emptied and the refill did not finish. There
+                // is no old graph to fall back on, as there is for a build
+                // aside, so the rows come back the way a watcher that just
+                // started brings a graph up to date: every file the view
+                // lacks, or holds in another version, is written.
+                queue.lock().unwrap().mark_whole_project();
+            }
             // The swap is done: another daemon may rebuild now.
             drop(reindex_slot);
 
@@ -2018,10 +2131,17 @@ where
                 poison_watch_db(&mut held_prism);
             }
         }
-        if scip_embeddings_due(
-            scip_embeddings_pending_since,
-            scip_import_in_flight.is_some(),
-        ) {
+        // Not while a full reindex is refilling this worktree's view in
+        // place: the reconcile drops the vectors of symbols the graph lacks,
+        // and for the length of the refill that is most of them.
+        if !full_reindex_in_flight
+            .as_ref()
+            .is_some_and(|rebuild| rebuild.in_place)
+            && scip_embeddings_due(
+                scip_embeddings_pending_since,
+                scip_import_in_flight.is_some(),
+            )
+        {
             if let reindex_gate::Admission::Go(_slot) = job_gate.admit(
                 root,
                 job_gate::Job::Embeddings,
@@ -2111,7 +2231,31 @@ where
             // queued FullReindex (or a crash-loop refusal) before routing the
             // deferred writes below, so this same tick starts it rather than
             // waiting a full COORDINATOR_TICK.
-            match crate::recovery::recovery_rebuild_wanted(&infigraph_dir) {
+            // Not for a graph worktrees share. The rebuild this asks for
+            // replaces the file, and with it every other worktree's rows, so
+            // the marker is only looked at (asking whether a rebuild is
+            // wanted counts attempts and can clear it) and stays for a
+            // rebuild that keeps every view. What this coordinator can do
+            // for its own worktree it does, once: a graph that was set aside
+            // and made again is empty, and a scan of the worktree writes
+            // whatever the graph lacks of it.
+            let wanted = if !shared {
+                crate::recovery::recovery_rebuild_wanted(&store_dir)
+            } else {
+                if !scanned_after_recovery && crate::recovery::pending_recovery(&store_dir) {
+                    scanned_after_recovery = true;
+                    eprintln!(
+                        "[watch] the graph this worktree shares with its repository's other \
+                         worktrees was left behind by a writer that died, which for a graph of \
+                         one checkout queues a rebuild. A rebuild of this file from one \
+                         worktree would drop the others' rows, so none was queued: this \
+                         worktree is scanned, and whatever the graph lacks of it is written"
+                    );
+                    queue.lock().unwrap().mark_whole_project();
+                }
+                Ok(false)
+            };
+            match wanted {
                 Ok(true) => {
                     // A faulted graph is unusable until rebuilt: no slot wait.
                     reindex_gate.recovery_is_pending();
@@ -2130,8 +2274,8 @@ where
             // bytes already known. The per-table measurement runs only while
             // idle and at most every `COMPACTION_SAMPLE_INTERVAL`, so the
             // expensive read cannot land at a bad moment by construction.
-            if compaction_enabled {
-                let escalate = escalation_due(&infigraph_dir, &graph_path);
+            if compaction_enabled && !shared {
+                let escalate = escalation_due(&store_dir, &graph_path);
                 // The same idleness the SCIP staleness probe above computes,
                 // including `scip_in_flight` (a distinct task from
                 // `scip_import_in_flight`) and an empty queue. Compaction is
@@ -2163,7 +2307,7 @@ where
                                 crate::graph::compaction::ACCOUNTED_TABLES,
                             )?;
                             let baseline =
-                                crate::graph::compaction::read_compaction_baseline(&infigraph_dir);
+                                crate::graph::compaction::read_compaction_baseline(&store_dir);
                             let scope = crate::settings_file::ConfigScope::of_infigraph_dir(Some(
                                 &infigraph_dir,
                             ));
@@ -2188,7 +2332,7 @@ where
 
                 if escalate || drift {
                     let projected = crate::graph::store_util::graph_family_bytes(&graph_path);
-                    match crate::graph::store_util::check_disk_headroom(&infigraph_dir, projected) {
+                    match crate::graph::store_util::check_disk_headroom(&store_dir, projected) {
                         Ok(()) => {
                             eprintln!(
                                 "[daemon] compaction: requesting a rebuild ({})",
@@ -2224,7 +2368,7 @@ where
                             root,
                             crate::degraded::DegradedMode::IdsOutdated,
                         );
-                        if !ids_rebuild_requested {
+                        if !ids_rebuild_requested && !shared {
                             ids_rebuild_requested = true;
                             eprintln!(
                                 "[daemon] ids: the graph's symbol ids predate this infigraph; \
@@ -2249,7 +2393,7 @@ where
                         sweep.refused
                     );
                 }
-                if sweep.rebuild_wanted {
+                if sweep.rebuild_wanted && !shared {
                     request_internal_rebuild(&mut deferred, full_reindex_in_flight.is_some());
                 }
             }
@@ -2289,8 +2433,14 @@ where
                     }
                     Routed::Started(PendingWork::FullReindex(p)) => {
                         full_reindex_in_flight = Some(p);
-                        // Any rebuild answers a pending recovery sentinel.
-                        if let Err(e) = crate::recovery::rebuild_started(&infigraph_dir) {
+                        // Any rebuild answers a pending recovery sentinel,
+                        // except one that rebuilds no file (a shared graph).
+                        let answered = if shared {
+                            Ok(())
+                        } else {
+                            crate::recovery::rebuild_started(&store_dir)
+                        };
+                        if let Err(e) = answered {
                             eprintln!("[watch] recovery-sentinel handling failed: {e}");
                         }
                     }
@@ -2313,7 +2463,7 @@ where
             {
                 job_gate.stopped_waiting(root, job_gate::Job::ScipImport);
             }
-        } else if crate::recovery::pending_recovery(&infigraph_dir) {
+        } else if crate::recovery::pending_recovery(&store_dir) {
             // A pending sentinel asks for a full reindex, and only the
             // request-serving branch above can grant it: draining it queues
             // a `FullReindex` that only a daemon routes. Draining it here
@@ -2350,9 +2500,17 @@ where
         // The machine-wide cap is asked last, before any lock is taken: while
         // it says wait, the queue keeps collecting and this loop keeps
         // serving, so what waited is one drain when its turn comes.
+        // On a graph worktrees share, the lock a drain gave back stays free
+        // for one tick. The other coordinators ask for it once a tick and do
+        // not wait, so a worktree with edits arriving steadily, taking the
+        // lock again in the pass that released it, would keep them out for
+        // as long as the edits last.
+        let yields_turn =
+            shared && drain_reaped_at.is_some_and(|at| at.elapsed() < COORDINATOR_TICK);
         let admitted = if queued
             && drain_in_flight.is_none()
             && full_reindex_in_flight.is_none()
+            && !yields_turn
             && reopen_backoff.should_attempt()
         {
             job_gate.admit(
@@ -2365,7 +2523,7 @@ where
             reindex_gate::Admission::Wait
         };
         if let reindex_gate::Admission::Go(job_slot) = admitted {
-            match begin_index_op(root, "infigraph daemon", Duration::from_secs(30)) {
+            match begin_index_op(root, "infigraph daemon", index_lock_wait(shared)) {
                 Ok(IndexOpOutcome::Acquired(guard)) => {
                     match watch_db(root, &shared_registry, &mut held_prism) {
                         Ok(prism) => {
@@ -2396,6 +2554,9 @@ where
                         Err(e) => log_reopen_failure(root, "watch", &mut reopen_backoff, &e),
                     }
                 }
+                // Another worktree's coordinator has the turn: said once
+                // a tick would fill the log for as long as its work takes.
+                Ok(IndexOpOutcome::AlreadyRunning(_)) if shared => {}
                 Ok(o @ IndexOpOutcome::AlreadyRunning(_)) => {
                     // Queue contents are NOT cleared here -- queue.drain()
                     // only runs inside the Acquired arm above, so whatever
@@ -2430,10 +2591,18 @@ where
             let idle_after = Duration::from_secs(crate::graph::store::checkpoint_idle_secs(
                 crate::settings_file::ConfigScope::Project(root),
             ));
-            let fold = (!idle_after.is_zero())
+            // The file is every worktree's. Its other coordinators guard
+            // only their own work against a fold, so on a shared graph this
+            // one folds in its turn or not at all: with the index lock,
+            // asked for without waiting, and let go once the fold is done.
+            let turn = shared
+                .then(|| begin_index_op(root, "infigraph daemon (idle fold)", Duration::ZERO));
+            let has_turn = matches!(&turn, None | Some(Ok(IndexOpOutcome::Acquired(_))));
+            let fold = (has_turn && !idle_after.is_zero())
                 .then(|| held_prism.as_ref().and_then(|p| p.graph_store()))
                 .flatten()
                 .map(|store| store.checkpoint_if_idle(idle_after));
+            drop(turn);
             folded_since_sample |= matches!(
                 fold,
                 Some(
@@ -2768,13 +2937,17 @@ fn open_watch_db(
     registry: &Arc<crate::lang::LanguageRegistry>,
     held: &mut HeldPrism,
 ) -> Result<Arc<CodeIndex>> {
+    // A handle another worktree's coordinator retired goes before the read
+    // or write this was asked for, not only at the tick's own check, which a
+    // coordinator with work back to back never reaches between two tasks.
+    if held.store_retired() {
+        poison_watch_db(held);
+    }
     if held.is_none() {
-        let opened = held
-            .wait_for_retired_store(RETIRED_STORE_WAIT)
-            .and_then(|()| {
-                let _phase = crate::write_phase::enter(&"daemon: open graph", 0);
-                open_transient(root, registry)
-            });
+        let opened = held.wait_for_released_store().and_then(|()| {
+            let _phase = crate::write_phase::enter(&"daemon: open graph", 0);
+            open_transient(root, registry)
+        });
         held.set(Arc::new(note_open(root, opened)?), &graph_path(root));
     }
     Ok(held.current().expect("just set"))
@@ -2796,7 +2969,14 @@ fn reopen_watch_db(
     registry: &Arc<crate::lang::LanguageRegistry>,
     held: &mut HeldPrism,
 ) -> Result<Arc<CodeIndex>> {
-    poison_watch_db(held);
+    if held.store_wide {
+        // Nothing is wrong with the handle, so nothing is said against it:
+        // `poison_watch_db` here would have the other worktrees'
+        // coordinators drop theirs on every call of this one.
+        held.release();
+    } else {
+        poison_watch_db(held);
+    }
     open_watch_db(root, registry, held)
 }
 
@@ -2819,7 +2999,8 @@ fn graph_writer_wait(root: &Path) -> Option<crate::degraded::DegradedMode> {
     let infigraph_dir = root.join(".infigraph");
     let payloads = [
         crate::ops::index_lock_path(root),
-        infigraph_dir.join(crate::graph::names::LOCK),
+        // The graph's own lock is beside the graph, wherever that is.
+        crate::graph::db_lock_path(&graph_path(root)),
         infigraph_dir.join(crate::scip::SCIP_ENRICH_LOCK),
     ];
     payloads.iter().find_map(|path| {
@@ -2858,6 +3039,9 @@ fn note_open(root: &Path, opened: Result<CodeIndex>) -> Result<CodeIndex> {
             fault::clear(&infigraph_dir, Some(fault::FaultClass::OpenFailed));
             crate::degraded::live::clear(root, crate::degraded::GRAPH_HELD_BY_WRITER);
         }
+        // The other worktrees' coordinators are letting go of the handle:
+        // a wait inside this process, and no fault of the graph's.
+        Err(e) if crate::graph::shared::is_held_retired(e) => {}
         Err(e) => {
             let lock_failure = crate::graph::store::lock_contention_in_chain(e);
             if !(lock_failure && wait_for_graph_writer(root)) {
@@ -3001,6 +3185,22 @@ fn settle_idle_fold(
 /// self-deadlock broken only by the 30s acquire timeout. Returning instead
 /// hands the reply back, so the write stays deferred -- already this
 /// function's contention behaviour: a later tick, after the drain is reaped, serves it.
+/// How long a coordinator waits for `index.lock` on its own loop thread.
+///
+/// Thirty seconds for a graph it has to itself: whoever holds the lock is
+/// another process, and the wait is the queue. None for a graph worktrees
+/// share: the holder is, as a rule, another coordinator of this very process,
+/// and a loop parked on the lock answers no control request and sees no stop
+/// for as long as that coordinator's build takes. It asks once and comes back
+/// at its next tick, with its work still queued.
+fn index_lock_wait(shared: bool) -> Duration {
+    if shared {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(30)
+    }
+}
+
 fn serve_request_locked(
     root: &Path,
     request: &WriteRequest,
@@ -3015,10 +3215,12 @@ fn serve_request_locked(
     if drain_in_flight || !reopen_backoff.should_attempt() {
         return Err(reply);
     }
-    match begin_index_op(root, "infigraph daemon", Duration::from_secs(30)) {
+    let shared = crate::place::StorePlace::of(root).is_shared();
+    match begin_index_op(root, "infigraph daemon", index_lock_wait(shared)) {
         Ok(IndexOpOutcome::Acquired(_guard)) => {
             serve_on_graph(root, request, reply, registry, held, reopen_backoff)
         }
+        Ok(IndexOpOutcome::AlreadyRunning(_)) if shared => Err(reply),
         Ok(o @ IndexOpOutcome::AlreadyRunning(_)) => {
             eprintln!(
                 "[daemon] request-serving busy ({}), retrying next tick",
@@ -3103,6 +3305,11 @@ fn serve_embeddings_unlocked(
 /// prints the whole context chain, which is where `CodeIndex::init`
 /// names the lock holder's pid.
 fn log_reopen_failure(root: &Path, tag: &str, backoff: &mut ReopenBackoff, e: &anyhow::Error) {
+    // Not a failure to back off from: the other worktrees' coordinators are
+    // letting go of the handle, and the next tick asks again.
+    if crate::graph::shared::is_held_retired(e) {
+        return;
+    }
     let delay = backoff.failed(root);
     eprintln!(
         "[{tag}] failed to reopen graph connection (consecutive failures: {}), next attempt in \
@@ -3132,6 +3339,11 @@ struct FullReindexTaskOutput {
     /// What the build lost while it ran (#209), for the `reindex` record
     /// `finish_full_reindex` writes once the swap has landed or not.
     tally: crate::last_run::Tally,
+    /// Whether the build wrote this worktree's rows again inside the graph
+    /// its repository's worktrees share, so that there is nothing to swap
+    /// in. Decided once, when the build started: asked again at the swap, a
+    /// setting changed in between would have the two halves disagree.
+    in_place: bool,
 }
 
 /// A full-reindex build executing on the background `Task<T>`, plus every
@@ -3144,6 +3356,10 @@ struct PendingFullReindex {
     /// This rebuild's machine-wide slot (#150), when the cap applies. Held
     /// here, on the coordinator, until the rebuild has been swapped in.
     _slot: Option<crate::slots::Slot>,
+    /// See [`FullReindexTaskOutput::in_place`]. While such a build runs, the
+    /// worktree's view is part empty, and nothing that prunes against the
+    /// graph may run against it.
+    in_place: bool,
 }
 
 impl PendingFullReindex {
@@ -3224,7 +3440,11 @@ fn build_full_reindex(
     root: &Path,
     registry: crate::lang::LanguageRegistry,
     token: &CancellationToken,
+    in_place: bool,
 ) -> Result<FullReindexBuildOutcome> {
+    if in_place {
+        return rebuild_view_in_place(root, registry, token);
+    }
     const REBUILDING_NAME: &str = crate::graph::names::REBUILDING;
     let rebuilding_path = root.join(".infigraph").join(REBUILDING_NAME);
 
@@ -3293,6 +3513,58 @@ fn build_full_reindex(
     build_result
 }
 
+/// [`build_full_reindex`] for a worktree whose graph is its repository's.
+///
+/// There is no building aside and no swap: the file holds the other
+/// worktrees' rows, and a file built from this worktree alone would replace
+/// them. This worktree's view is emptied and filled again where it is, as
+/// `infigraph index --full` does for it. Until it is full again, a read of
+/// this worktree sees part of it; the other worktrees' reads are unchanged.
+///
+/// Opens the store the loop thread holds (one `Database` per file in a
+/// process), in the same view.
+fn rebuild_view_in_place(
+    root: &Path,
+    registry: crate::lang::LanguageRegistry,
+    token: &CancellationToken,
+) -> Result<FullReindexBuildOutcome> {
+    if token.is_cancelled() {
+        return Err(anyhow::anyhow!(
+            "full reindex build cancelled before starting"
+        ));
+    }
+    let mut prism = CodeIndex::open_shared(root, Arc::new(registry))?;
+    prism.init()?;
+    // The view only: the vectors and the rest beside the checkout stay, as
+    // they do across a rebuild of a graph of one checkout (see
+    // `swap_in_full_reindex`), and the loop thread may be writing them.
+    let refill = (|| {
+        prism.empty_view_in_shared_graph()?;
+        let result = prism.index()?;
+        let detected_languages: std::collections::HashSet<String> = result
+            .extractions
+            .iter()
+            .map(|e| e.language.clone())
+            .collect();
+        if let Some(backend) = prism.backend() {
+            if let Err(e) = backend.derive_tested_by_edges(None) {
+                eprintln!("[daemon] full-reindex: TESTED_BY derivation failed: {e}");
+            }
+        }
+        Ok(FullReindexBuildOutcome {
+            indexed_files: result.indexed_files,
+            detected_languages: detected_languages.into_iter().collect(),
+        })
+    })();
+    refill.map_err(|e: anyhow::Error| {
+        e.context(
+            "this worktree's rows in the graph it shares may have been removed and only \
+             partly written again; the daemon scans the worktree to complete them, and a \
+             full reindex asked again does the same",
+        )
+    })
+}
+
 /// Loop-thread entry point for a `WriteRequest::FullReindex` when none is
 /// running (`route_write` joins one that is, #164). Does the
 /// cheap, synchronous gating (never overlap a queue drain -- both write the
@@ -3348,12 +3620,16 @@ where
         reindex_gate::Admission::Wait => return Err(reply),
     };
 
+    // Asked once for this rebuild: how it waits, how it builds and how it
+    // lands all follow from it.
+    let in_place = crate::place::StorePlace::of(root).is_shared();
     let guard = match begin_index_op(
         root,
         "infigraph daemon (full reindex)",
-        Duration::from_secs(30),
+        index_lock_wait(in_place),
     ) {
         Ok(IndexOpOutcome::Acquired(guard)) => guard,
+        Ok(IndexOpOutcome::AlreadyRunning(_)) if in_place => return Err(reply),
         Ok(o @ IndexOpOutcome::AlreadyRunning(_)) => {
             eprintln!(
                 "[daemon] full-reindex busy ({}), retrying next tick",
@@ -3399,11 +3675,12 @@ where
         let _guard = drain_rt.enter();
         Task::spawn_blocking(daemon_token, "full-reindex-build", move |token| {
             let run = crate::last_run::begin(crate::last_run::Kind::Reindex);
-            let result = build_full_reindex(&root_buf, registry, &token);
+            let result = build_full_reindex(&root_buf, registry, &token, in_place);
             FullReindexTaskOutput {
                 result,
                 guard,
                 tally: run.end(),
+                in_place,
             }
         })
     };
@@ -3412,6 +3689,7 @@ where
         task,
         replies: vec![reply],
         _slot: slot,
+        in_place,
     }))
 }
 
@@ -3551,12 +3829,14 @@ fn try_start_scip_import(
         }
     };
 
+    let shared = crate::place::StorePlace::of(root).is_shared();
     let guard = match begin_index_op(
         root,
         "infigraph daemon (scip import)",
-        Duration::from_secs(30),
+        index_lock_wait(shared),
     ) {
         Ok(IndexOpOutcome::Acquired(guard)) => guard,
+        Ok(IndexOpOutcome::AlreadyRunning(_)) if shared => return Err(reply),
         Ok(o @ IndexOpOutcome::AlreadyRunning(_)) => {
             eprintln!(
                 "[daemon] scip-import busy ({}), retrying next tick",
@@ -3946,7 +4226,12 @@ fn swap_in_full_reindex(
     held: &mut HeldPrism,
     joined: std::result::Result<FullReindexTaskOutput, tokio::task::JoinError>,
 ) -> (Option<crate::ops::IndexOpGuard>, Option<Vec<String>>) {
-    let FullReindexTaskOutput { guard, result, .. } = match joined {
+    let FullReindexTaskOutput {
+        guard,
+        result,
+        in_place,
+        ..
+    } = match joined {
         Ok(output) => output,
         Err(join_err) => {
             eprintln!("[watch] full-reindex task panicked: {join_err}");
@@ -3973,6 +4258,34 @@ fn swap_in_full_reindex(
             return (Some(guard), None);
         }
     };
+
+    if in_place {
+        // Built in place (`rebuild_view_in_place`): there is nothing to swap
+        // and nothing to reopen, and the size baselines stay as they were,
+        // because one view filled again says nothing about the file's size.
+        fault::clear(&root.join(".infigraph"), None);
+        match watch_db(root, registry, held) {
+            Ok(prism) => {
+                if let Some(backend) = prism.backend() {
+                    if let Err(e) = crate::embed::update_embeddings(backend, root, &[]) {
+                        eprintln!("[daemon] full-reindex: embedding update failed: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!(
+                "[daemon] full-reindex: the graph did not reopen for the embedding update: {e:#}"
+            ),
+        }
+        answer_all(
+            replies,
+            WriteResult::FullReindexOk {
+                total_files: indexed_files,
+                indexed_files,
+                detected_languages: detected_languages.clone(),
+            },
+        );
+        return (Some(guard), Some(detected_languages));
+    }
 
     const LIVE_NAME: &str = crate::graph::names::STEM;
     const REBUILDING_NAME: &str = crate::graph::names::REBUILDING;
@@ -4631,6 +4944,15 @@ where
                 Err((request, reply)) => Routed::NotYet(request, reply),
             }
         }
+        // Deferred while this worktree's view is being refilled in place,
+        // for the reason the SCIP reconcile is: it prunes against the graph.
+        embed @ WriteRequest::UpdateEmbeddings { .. }
+            if full_reindex_in_flight
+                .as_ref()
+                .is_some_and(|rebuild| rebuild.in_place) =>
+        {
+            Routed::NotYet(embed, reply)
+        }
         embed @ WriteRequest::UpdateEmbeddings { .. } => {
             match serve_embeddings_unlocked(root, &embed, reply, registry, held, reopen_backoff) {
                 Ok(()) => Routed::Done,
@@ -5089,6 +5411,119 @@ mod tests {
             !held.graph_replaced(&graph),
             "a released handle pins nothing"
         );
+    }
+
+    /// Two coordinators of one process on the graph their worktrees share
+    /// hold one store. When one of them lets go of it for cause, the other
+    /// has to let go too, or the first waits for a close that never comes.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_handle_one_coordinator_retires_is_let_go_by_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = Arc::new(crate::lang::LanguageRegistry::new());
+        let mut one = HeldPrism::on_shared_store();
+        let mut other = HeldPrism::on_shared_store();
+        let first = watch_db(root, &registry, &mut one)
+            .unwrap()
+            .graph_store()
+            .unwrap();
+        let same = watch_db(root, &registry, &mut other)
+            .unwrap()
+            .graph_store()
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &same),
+            "one store per file in a process"
+        );
+        drop((first, same));
+        assert!(!other.store_retired());
+
+        poison_watch_db(&mut one);
+        assert!(other.store_retired(), "the other holder is not told");
+
+        // Until the other lets go, the first is refused at once: its loop
+        // has requests to answer and is not parked on the wait, nobody new
+        // is handed the retired store, and the refusal is no fault of the
+        // graph's.
+        let graph = graph_path(root);
+        let file = path_identity(&graph);
+        let asked = std::time::Instant::now();
+        let refused = watch_db(root, &registry, &mut one)
+            .err()
+            .expect("the store is still open in the other coordinator");
+        assert!(
+            crate::graph::shared::is_held_retired(&refused),
+            "{refused:#}"
+        );
+        let late = open_transient(root, &registry)
+            .err()
+            .expect("a late opener joined the retired store, or opened a second one");
+        assert!(crate::graph::shared::is_held_retired(&late), "{late:#}");
+        assert!(crate::graph::store::is_refused_open(&late));
+        assert!(asked.elapsed() < Duration::from_secs(2), "it waited");
+        assert_eq!(path_identity(&graph), file, "the graph was set aside");
+        assert!(
+            fault::live_fault(&root.join(".infigraph")).is_none(),
+            "a wait inside the process was recorded as a fault"
+        );
+
+        // The other coordinator's next read or write lets go of the retired
+        // handle first and opens the graph afresh; the first then joins it.
+        let fresh = watch_db(root, &registry, &mut other)
+            .unwrap()
+            .graph_store()
+            .unwrap();
+        assert!(!fresh.is_retired(), "the reopen got the retired store back");
+        let joined = watch_db(root, &registry, &mut one)
+            .unwrap()
+            .graph_store()
+            .unwrap();
+        assert!(Arc::ptr_eq(&fresh, &joined));
+    }
+
+    /// Letting go of a handle to free memory says nothing against it: the
+    /// other coordinator keeps it, and the first gets it back without a wait.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_handle_released_while_idle_is_joined_again_without_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = Arc::new(crate::lang::LanguageRegistry::new());
+        let mut one = HeldPrism::on_shared_store();
+        let mut other = HeldPrism::on_shared_store();
+        watch_db(root, &registry, &mut one).unwrap();
+        let kept = watch_db(root, &registry, &mut other)
+            .unwrap()
+            .graph_store()
+            .unwrap();
+
+        one.release();
+        assert!(!other.store_retired());
+        let asked = std::time::Instant::now();
+        let again = watch_db(root, &registry, &mut one)
+            .unwrap()
+            .graph_store()
+            .unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(5), "it waited");
+        assert!(Arc::ptr_eq(&kept, &again));
+    }
+
+    /// A coordinator with its graph to itself marks nothing: whoever else
+    /// holds its store (a read in flight) goes on as before.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_lone_coordinator_retires_no_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = Arc::new(crate::lang::LanguageRegistry::new());
+        let mut held = HeldPrism::new();
+        let store = watch_db(root, &registry, &mut held)
+            .unwrap()
+            .graph_store()
+            .unwrap();
+        poison_watch_db(&mut held);
+        assert!(!store.is_retired());
     }
 
     #[test]
