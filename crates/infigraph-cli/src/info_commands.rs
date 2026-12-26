@@ -422,8 +422,8 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
             let host = std::sync::Arc::clone(&served);
             let dir = store_dir.clone();
             Some(
-                infigraph_core::daemon::host::Listener::start(store_dir, move |more| {
-                    host.serve_more(&dir, more, debounce)
+                infigraph_core::daemon::host::Listener::start(store_dir, move |request| {
+                    host.answer(&dir, request, debounce)
                 })
                 .with_context(|| {
                     format!(
@@ -527,7 +527,23 @@ struct ServedState {
 
 struct ServedRoot {
     stop: std::sync::mpsc::Sender<()>,
+    /// The root's own token, a child of the process's.
+    token: tokio_util::sync::CancellationToken,
     lock_path: std::path::PathBuf,
+    /// Its coordinator has returned: still in the list, and on its way out
+    /// of it. A root told to stop reads the same by its cancelled token.
+    leaving: bool,
+}
+
+/// What [`Served::wait_while_leaving`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// Served, and not on its way out.
+    Served,
+    /// Not in the list.
+    Gone,
+    /// Still on its way out when the wait ran out.
+    StillLeaving,
 }
 
 impl Served {
@@ -549,16 +565,83 @@ impl Served {
         &self,
         root: &Path,
         stop: std::sync::mpsc::Sender<()>,
+        token: tokio_util::sync::CancellationToken,
         lock_path: std::path::PathBuf,
     ) -> Result<()> {
         let mut state = self.state();
         if state.closed {
             anyhow::bail!(infigraph_core::daemon::host::EXITING);
         }
-        state
-            .roots
-            .insert(root.to_path_buf(), ServedRoot { stop, lock_path });
+        state.roots.insert(
+            root.to_path_buf(),
+            ServedRoot {
+                stop,
+                token,
+                lock_path,
+                leaving: false,
+            },
+        );
         Ok(())
+    }
+
+    /// Whether `root` is in the list, on its way out of it or not.
+    fn serves(&self, root: &Path) -> bool {
+        self.state().roots.contains_key(root)
+    }
+
+    /// Whether the list takes on no more roots: its last one has gone, or a
+    /// signal came.
+    fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
+    /// `root`'s coordinator has returned: what is left is its teardown.
+    fn mark_leaving(&self, root: &Path) {
+        if let Some(served) = self.state().roots.get_mut(root) {
+            served.leaving = true;
+        }
+    }
+
+    /// Tell one root to stop, as a signal tells them all: its coordinator's
+    /// stop channel and its own token. `false` when it is not served.
+    fn release(&self, root: &Path) -> bool {
+        let state = self.state();
+        let Some(served) = state.roots.get(root) else {
+            return false;
+        };
+        // The cancelled token is what says it is on its way out
+        // (`wait_while_leaving`), as it does for a root a signal stops.
+        let _ = served.stop.send(());
+        served.token.cancel();
+        true
+    }
+
+    /// Where `root` stands, once it is not on its way out or `limit` is up.
+    /// A root that is leaving still holds its `watch.lock`, so whoever wants
+    /// it served waits for it to go and then starts it afresh.
+    fn wait_while_leaving(&self, root: &Path, limit: std::time::Duration) -> Standing {
+        let until = std::time::Instant::now() + limit;
+        let mut state = self.state();
+        loop {
+            match state.roots.get(root) {
+                None => return Standing::Gone,
+                // A cancelled token is a root that was told to stop and has
+                // yet to say it is leaving.
+                Some(served) if !served.leaving && !served.token.is_cancelled() => {
+                    return Standing::Served
+                }
+                Some(_) => {}
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Standing::StillLeaving;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     /// `root` is served no longer; the last one to go closes the list.
@@ -568,10 +651,6 @@ impl Served {
             state.closed = true;
         }
         self.changed.notify_all();
-    }
-
-    fn serves(&self, root: &Path) -> bool {
-        self.state().roots.contains_key(root)
     }
 
     /// Ask every root to stop, and take on no more. Returns the roots that
@@ -597,6 +676,34 @@ impl Served {
         state.closed = true;
     }
 
+    /// What a host answers on its own endpoint.
+    fn answer(
+        self: &std::sync::Arc<Self>,
+        store_dir: &Path,
+        request: &infigraph_core::daemon::host::Request,
+        debounce: u64,
+    ) -> std::result::Result<infigraph_core::daemon::host::Answer, String> {
+        use infigraph_core::daemon::host::{Answer, Request, EXITING};
+        let spelled = infigraph_core::project::canonicalize_lenient;
+        match request {
+            Request::Serve(more) => self
+                .serve_more(store_dir, &more.serve_root, debounce)
+                .map(|()| Answer::Done),
+            Request::Release(one) => {
+                let root = spelled(&one.release_root);
+                let was_served = self.release(&root);
+                if was_served {
+                    eprintln!("[daemon] asked to let {} go; stopping it", root.display());
+                }
+                Ok(Answer::Is(was_served))
+            }
+            // A host that takes on no more roots says so, and not "no":
+            // whoever asks is deciding whether this process goes on.
+            Request::Serves(_) if self.is_closed() => Err(EXITING.to_string()),
+            Request::Serves(asked) => Ok(Answer::Is(self.serves(&spelled(&asked.served_root)))),
+        }
+    }
+
     /// A host's answer to [`infigraph_core::daemon::host::ask_to_serve`]:
     /// start serving `root` on a thread of its own, and return once its
     /// `watch.lock` is held.
@@ -618,9 +725,25 @@ impl Served {
                 store_dir.display()
             ));
         }
+        // Waited for outside `starting`: a root that takes its time to leave
+        // holds up nobody who asks for another.
+        let still_leaving = || {
+            Err(format!(
+                "{} is still being stopped; try again once it has",
+                root.display()
+            ))
+        };
+        match self.wait_while_leaving(&root, START) {
+            Standing::Served => return Ok(()),
+            Standing::Gone => {}
+            Standing::StillLeaving => return still_leaving(),
+        }
         let _one_at_a_time = self.starting.lock().unwrap_or_else(|e| e.into_inner());
-        if self.serves(&root) {
-            return Ok(());
+        // Again under it: another request for this root may have started it.
+        match self.wait_while_leaving(&root, std::time::Duration::ZERO) {
+            Standing::Served => return Ok(()),
+            Standing::Gone => {}
+            Standing::StillLeaving => return still_leaving(),
         }
         infigraph_core::daemon::ensure_watchable_root(&root).map_err(|e| format!("{e:#}"))?;
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -672,8 +795,11 @@ impl Drop for StartedRoot {
         // exit, and an exit that overtook the lock's own drop would leave its
         // payload naming a dead process (#188).
         drop(self.lock.take());
-        self.served.remove(&self.root);
+        // The mark before the list: leaving the list lets a waiting request
+        // start this root afresh, and its new mark must not be taken off by
+        // this one's end.
         infigraph_core::daemon::lease::unmark_self_daemon(&self.root);
+        self.served.remove(&self.root);
     }
 }
 
@@ -751,7 +877,7 @@ fn start_root(root: &Path, served: &std::sync::Arc<Served>, debounce: u64) -> Re
         token: served.token.child_token(),
         lock: Some(lock),
     };
-    served.add(root, stop_tx, lock_path)?;
+    served.add(root, stop_tx, started.token.clone(), lock_path)?;
     Ok(started)
 }
 
@@ -1121,7 +1247,26 @@ fn run_root(mut started: StartedRoot, debounce: u64) -> Result<()> {
     // the token (stop_rx, the watch.stop sentinel, a vanished root) still
     // tear down everything hanging off it.
     started.token.cancel();
-    doc_watch.lock().unwrap().stop();
+    // From here the root only tears down: whoever asks for it now waits for
+    // that and starts it afresh.
+    started.served.mark_leaving(&started.root);
+    let stragglers = {
+        let mut doc_watch = doc_watch.lock().unwrap();
+        doc_watch.stop();
+        std::mem::take(&mut doc_watch.stragglers)
+    };
+    if started.served.host.is_some() && !stragglers.is_empty() {
+        // A daemon of one root leaves a reindex that will not stop to end
+        // with the process. A host goes on, so the reindex would go on
+        // writing in a worktree that reads as let go: the root stays held,
+        // and on its way out, until the reindex ends.
+        eprintln!(
+            "[daemon] {} is held until its document reindex ends: this process goes on \
+             serving other worktrees",
+            started.root.display()
+        );
+        DocWatchThread::wait_out_stragglers(stragglers);
+    }
     coordinator?;
 
     println!("Watch stopped.");
@@ -1140,6 +1285,9 @@ struct DocWatchThread {
     submitter: DocSubmitterSlot,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// Threads a stop gave up waiting for: each is inside a reindex it
+    /// cannot be called out of, and ends when that does.
+    stragglers: Vec<std::thread::JoinHandle<()>>,
 }
 
 type DocSubmitterSlot = std::sync::Arc<
@@ -1237,6 +1385,16 @@ impl DocWatchThread {
             submitter: DocSubmitterSlot::default(),
             shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handle: None,
+            stragglers: Vec::new(),
+        }
+    }
+
+    /// Wait for every thread a stop gave up on. For a process that goes on
+    /// after this root has stopped: left alone, they would go on writing the
+    /// root's document index under whoever believes the root is let go.
+    fn wait_out_stragglers(stragglers: Vec<std::thread::JoinHandle<()>>) {
+        for reindex in stragglers {
+            let _ = reindex.join();
         }
     }
 
@@ -1273,17 +1431,25 @@ impl DocWatchThread {
         }));
     }
 
+    /// Stop the thread, waiting [`DOC_WATCH_STOP_GRACE`] for it. One still
+    /// reindexing after that is kept in `stragglers`.
     fn stop(&mut self) {
+        self.stop_within(DOC_WATCH_STOP_GRACE)
+    }
+
+    fn stop_within(&mut self, grace: std::time::Duration) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stragglers.retain(|reindex| !reindex.is_finished());
         if let Some(handle) = self.handle.take() {
-            if !join_within(handle, DOC_WATCH_STOP_GRACE) {
+            if let Err(still_running) = join_within(handle, grace) {
                 eprintln!(
                     "{} [doc-watch-daemon] still reindexing {}s after a stop was asked; not \
                      waiting for it any longer",
                     infigraph_core::watch::log_stamp(),
-                    DOC_WATCH_STOP_GRACE.as_secs()
+                    grace.as_secs()
                 );
+                self.stragglers.push(still_running);
             }
         }
     }
@@ -1297,17 +1463,60 @@ impl DocWatchThread {
 const DOC_WATCH_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Joins `handle` if it finishes within `grace`; otherwise leaves it running
-/// (it ends with the process) and says so by returning false.
-fn join_within(handle: std::thread::JoinHandle<()>, grace: std::time::Duration) -> bool {
+/// and hands it back, for a caller that has to wait it out. Dropped, it ends
+/// with the process.
+fn join_within(
+    handle: std::thread::JoinHandle<()>,
+    grace: std::time::Duration,
+) -> Result<(), std::thread::JoinHandle<()>> {
     let deadline = std::time::Instant::now() + grace;
     while !handle.is_finished() {
         if std::time::Instant::now() >= deadline {
-            return false;
+            return Err(handle);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let _ = handle.join();
-    true
+    Ok(())
+}
+
+#[cfg(test)]
+mod doc_watch_straggler_tests {
+    use super::DocWatchThread;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A reindex that outlasts a stop is kept, not dropped: a process that
+    /// goes on serving other worktrees waits it out before it lets the
+    /// worktree go.
+    #[test]
+    fn a_reindex_that_outlasts_a_stop_is_kept_and_can_be_waited_out() {
+        let done = Arc::new(AtomicBool::new(false));
+        let mut thread = DocWatchThread::new(std::path::PathBuf::from("/nowhere"), 0);
+        thread.handle = Some(std::thread::spawn({
+            let done = Arc::clone(&done);
+            move || {
+                std::thread::sleep(Duration::from_millis(600));
+                done.store(true, Ordering::SeqCst);
+            }
+        }));
+
+        thread.stop_within(Duration::from_millis(50));
+
+        assert!(!done.load(Ordering::SeqCst), "the stop gave up on it");
+        assert_eq!(thread.stragglers.len(), 1, "and kept it");
+        DocWatchThread::wait_out_stragglers(std::mem::take(&mut thread.stragglers));
+        assert!(done.load(Ordering::SeqCst), "waited out, it has ended");
+    }
+
+    #[test]
+    fn a_reindex_that_ends_in_time_leaves_nothing_to_wait_for() {
+        let mut thread = DocWatchThread::new(std::path::PathBuf::from("/nowhere"), 0);
+        thread.handle = Some(std::thread::spawn(|| {}));
+        thread.stop_within(Duration::from_secs(5));
+        assert!(thread.stragglers.is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -1318,14 +1527,14 @@ mod join_within_tests {
     #[test]
     fn a_thread_that_finishes_in_time_is_joined() {
         let handle = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(50)));
-        assert!(join_within(handle, Duration::from_secs(5)));
+        assert!(join_within(handle, Duration::from_secs(5)).is_ok());
     }
 
     #[test]
     fn a_thread_that_does_not_finish_is_given_up_on_at_the_deadline() {
         let handle = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(5)));
         let started = Instant::now();
-        assert!(!join_within(handle, Duration::from_millis(200)));
+        assert!(join_within(handle, Duration::from_millis(200)).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
@@ -1388,13 +1597,84 @@ pub(crate) fn cmd_watch_status(root: &Path) -> Result<()> {
 
 /// Whether a daemon is running for `root`: the lock says so, or -- for one
 /// whose `watch.lock` was unlinked out from under it -- a live
-/// `infigraph daemon` process has `root` as its cwd. A caller that trusted
-/// the lock alone would report "No daemon running" (stop) or start a second
-/// writer beside the first (restart).
+/// `infigraph daemon` process has `root` as its cwd, or the daemon that
+/// hosts the repository's worktrees says it serves `root` (a host's cwd is
+/// beside the graph, not in any worktree). A caller that trusted the lock
+/// alone would report "No daemon running" (stop) or start a second writer
+/// beside the first (restart).
 fn daemon_present(root: &Path) -> bool {
     use infigraph_core::daemon::lifecycle as lc;
     lc::daemon_is_alive(&root.join(".infigraph").join("watch.lock"))
         || !lc::find_daemons_for(root).is_empty()
+        || infigraph_core::daemon::host::host_of(root).is_some()
+}
+
+/// [`stop_daemon_and_wait`] for a worktree served by `host`, the process that
+/// serves every worktree of its repository: ask the worktree's coordinator to
+/// stop, and wait for its `watch.lock` to come free, which it does last,
+/// after the coordinator has returned and its document watcher has stopped.
+/// If the worktree's own endpoint does not get it there, the host is asked to
+/// let it go. The host itself is never signalled here.
+fn stop_hosted_root_and_wait(
+    root: &Path,
+    host: &infigraph_core::daemon::host::Host,
+    budget: std::time::Duration,
+) -> Result<()> {
+    use infigraph_core::daemon::control::ControlError;
+    use infigraph_core::daemon::host as hosting;
+    use infigraph_core::daemon::lifecycle as lc;
+    let lock_path = root.join(".infigraph").join("watch.lock");
+    let spelled = infigraph_core::project::canonicalize_lenient(root);
+    // The lock, and then the host's own word: the lock's file can be removed
+    // from under a host that still serves the worktree, and a missing file
+    // reads as free.
+    let still_served = || {
+        if lc::daemon_is_alive(&lock_path) {
+            return true;
+        }
+        match hosting::serves(&host.store_dir, &spelled) {
+            Ok(serves) => serves,
+            Err(ControlError::NoDaemon) => false,
+            // Exiting, or not answering: it has let go once it is gone.
+            Err(_) => !lc::live_daemons(&[host.pid]).is_empty(),
+        }
+    };
+    let let_go = |budget: std::time::Duration| {
+        let until = std::time::Instant::now() + budget;
+        loop {
+            if !still_served() {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let asked_at = std::time::Instant::now();
+    // The worktree's own endpoint first: its coordinator answers once it has
+    // taken the stop. One that is not reached this way is not waited for.
+    if matches!(request_daemon_stop(root)?, DaemonStop::Stopped) && let_go(budget) {
+        return Ok(());
+    }
+    let asked = hosting::ask_to_release(&host.store_dir, &spelled);
+    if let_go(budget) {
+        return Ok(());
+    }
+    let pid = host.pid;
+    anyhow::bail!(
+        "daemon {pid}, which hosts this repository's worktrees, did not stop serving {} within \
+         {}s of a stop request and of being asked to let it go ({}), so it may still write there: \
+         a write that is under way is finished first. Retry in a moment; `infigraph kill {pid}` \
+         stops the daemon for every worktree, and each is served again on its next command.",
+        root.display(),
+        asked_at.elapsed().as_secs(),
+        match asked {
+            Ok(true) => "it took the request".to_string(),
+            Ok(false) => "it says it does not serve it".to_string(),
+            Err(e) => e.to_string(),
+        }
+    )
 }
 
 /// Ask `root`'s daemon to stop, then wait up to 10s for its PROCESS to exit,
@@ -1409,6 +1689,14 @@ pub(crate) fn stop_daemon_and_wait(root: &Path) -> Result<()> {
     use infigraph_core::daemon::lifecycle as lc;
     const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
     let lock_path = root.join(".infigraph").join("watch.lock");
+    // A worktree its repository's host serves has no process of its own to
+    // wait out or to signal: the process serves the other worktrees too.
+    if let Some(host) = infigraph_core::daemon::host::host_of(root) {
+        return stop_hosted_root_and_wait(root, &host, BUDGET);
+    }
+    // Never signalled from here, whatever a lock's payload says: it serves
+    // other worktrees.
+    let host_pid = infigraph_core::daemon::host::host_at(root).map(|host| host.pid);
     // Read the holder BEFORE asking it to stop: the lock payload naming it
     // is gone by the time we need it to confirm the exit.
     let holder_pid = infigraph_core::lockfile::read_holder(&lock_path).map(|h| h.pid);
@@ -1423,6 +1711,7 @@ pub(crate) fn stop_daemon_and_wait(root: &Path) -> Result<()> {
             candidates.push(pid);
         }
     }
+    candidates.retain(|pid| Some(*pid) != host_pid);
     // Whatever the stop's outcome, the checks below decide whether the
     // daemon actually went.
     request_daemon_stop(root)?;
@@ -1488,8 +1777,19 @@ pub(crate) fn cmd_daemon_stop(root: &Path, wait: bool) -> Result<()> {
         return Ok(());
     }
     if wait {
+        use infigraph_core::daemon::host as hosting;
+        let host = hosting::host_of(root);
         stop_daemon_and_wait(root)?;
-        println!("Daemon stopped and exited.");
+        // A host whose last worktree this was has exited by now: the wait
+        // above is for the process then, as it is for a daemon of one root.
+        match host.filter(|was| hosting::host_at(root).is_some_and(|now| now.pid == was.pid)) {
+            Some(host) => println!(
+                "Stopped serving this worktree. The daemon (PID {}) goes on serving the \
+                 repository's other worktrees.",
+                host.pid
+            ),
+            None => println!("Daemon stopped and exited."),
+        }
         return Ok(());
     }
     match request_daemon_stop(root)? {
@@ -1505,27 +1805,80 @@ pub(crate) fn cmd_daemon_stop(root: &Path, wait: bool) -> Result<()> {
 }
 
 pub(crate) fn cmd_daemon_restart(root: &Path) -> Result<()> {
-    // Same liveness check as cmd_daemon_stop -- if nothing is running,
-    // there is nothing to stop-and-wait-for, so skip straight to spawning.
-    if daemon_present(root) {
+    use infigraph_core::daemon::host as hosting;
+    use infigraph_core::daemon::lifecycle as lc;
+    // A restart is of the process: a fresh one is what clears a wedged
+    // daemon or picks up a new build. Where one process hosts the worktrees
+    // of the repository, that process is what goes, asked the graceful way a
+    // signal asks every worktree at once; the others are served again by the
+    // new one on their next command. The host is the one to replace whether
+    // or not it serves this worktree yet: this worktree's next daemon would
+    // be handed to it otherwise, and nothing would have restarted.
+    let host = hosting::host_of(root).or_else(|| {
+        infigraph_core::place::StorePlace::of(root)
+            .is_shared()
+            .then(|| hosting::host_at(root))
+            .flatten()
+    });
+    // A daemon of this worktree alone, which a change of
+    // `[graph] shared_worktrees` can leave beside a host.
+    let own_daemon = {
+        let lock = root.join(".infigraph").join("watch.lock");
+        let holder = infigraph_core::lockfile::read_holder(&lock).map(|h| h.pid);
+        let host_pid = host.as_ref().map(|host| host.pid);
+        (lc::daemon_is_alive(&lock) && holder != host_pid) || !lc::find_daemons_for(root).is_empty()
+    };
+    if own_daemon {
         // A daemon can only stop itself (`Control { role: Daemon }` has no
         // real Restart), so stop it and re-spawn from the CLI side, mirroring
         // `ensure_daemon_running`. Refusing to spawn when the old one has
         // not gone is strictly better than quietly creating a second writer.
         stop_daemon_and_wait(root).context("refusing to start a second daemon alongside it")?;
     }
+    if let Some(host) = &host {
+        const BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+        let pid = host.pid;
+        let survivors = lc::terminate_and_wait(&[pid], BUDGET);
+        // The lock too: a process this build cannot tell for a daemon is
+        // never signalled, and reads as no survivor.
+        let still_host = hosting::host_at(root).is_some_and(|now| now.pid == pid);
+        if !survivors.is_empty() || still_host {
+            anyhow::bail!(
+                "refusing to start a second daemon alongside it: daemon {pid}, which hosts \
+                 this repository's worktrees, did not exit within 15s of a SIGTERM, so it \
+                 still holds the graph. It finishes a write that is under way first, for any \
+                 of its worktrees: retry in a moment. Check `infigraph ps` and, if it stays, \
+                 `infigraph kill {pid}`, then retry."
+            );
+        }
+    }
 
+    let hosted_line = || {
+        println!(
+            "It hosted every worktree of this repository; the others are served again on their \
+             next command."
+        )
+    };
     let watch_binary = std::env::current_exe()?;
-    match infigraph_core::daemon::lifecycle::ensure_daemon_running_required(root, &watch_binary) {
-        infigraph_core::daemon::lifecycle::DaemonStartOutcome::Spawned => {
+    match lc::ensure_daemon_running_required(root, &watch_binary) {
+        lc::DaemonStartOutcome::Spawned => {
             println!("Daemon restarted.");
+            if host.is_some() {
+                hosted_line();
+            }
             Ok(())
         }
-        infigraph_core::daemon::lifecycle::DaemonStartOutcome::AlreadyRunning => {
+        // Another worktree's command can start the new host first.
+        lc::DaemonStartOutcome::AlreadyRunning if host.is_some() => {
+            println!("Daemon restarted (another worktree's command started the new one first).");
+            hosted_line();
+            Ok(())
+        }
+        lc::DaemonStartOutcome::AlreadyRunning => {
             println!("Daemon already running (unexpected after a confirmed stop).");
             Ok(())
         }
-        infigraph_core::daemon::lifecycle::DaemonStartOutcome::Failed(e) => {
+        lc::DaemonStartOutcome::Failed(e) => {
             anyhow::bail!("failed to restart daemon: {e}")
         }
     }
@@ -2444,6 +2797,110 @@ mod watch_cli_action_tests {
             watch_cli_action_to_watch_action(&WatchCliAction::Restart),
             WatchAction::Restart
         );
+    }
+}
+
+#[cfg(test)]
+mod served_roots_tests {
+    use super::{Served, Standing};
+    use std::path::Path;
+
+    fn served_root(served: &Served, root: &Path) -> std::sync::mpsc::Receiver<()> {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        served
+            .add(
+                root,
+                stop,
+                served.token.child_token(),
+                root.join(".infigraph").join("watch.lock"),
+            )
+            .unwrap();
+        stopped
+    }
+
+    #[test]
+    fn a_root_on_its_way_out_is_waited_for_and_then_gone() {
+        let served = std::sync::Arc::new(Served::new(None));
+        let (a, b) = (Path::new("/repo/a"), Path::new("/repo/b"));
+        let _a = served_root(&served, a);
+        let _b = served_root(&served, b);
+        let soon = std::time::Duration::from_secs(5);
+        assert_eq!(served.wait_while_leaving(a, soon), Standing::Served);
+        assert_eq!(
+            served.wait_while_leaving(Path::new("/repo/never"), soon),
+            Standing::Gone
+        );
+
+        // Its coordinator has returned and it has yet to leave the list: not
+        // served, and not startable either.
+        served.mark_leaving(a);
+        assert_eq!(
+            served.wait_while_leaving(a, std::time::Duration::from_millis(50)),
+            Standing::StillLeaving
+        );
+        assert_eq!(served.wait_while_leaving(b, soon), Standing::Served);
+
+        let leaving = std::sync::Arc::clone(&served);
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            leaving.remove(Path::new("/repo/a"));
+        });
+        assert_eq!(served.wait_while_leaving(a, soon), Standing::Gone);
+        gone.join().unwrap();
+    }
+
+    #[test]
+    fn a_host_says_which_roots_it_serves_until_its_last_has_gone() {
+        use infigraph_core::daemon::host::{Answer, Request, Serves, EXITING};
+        let served = std::sync::Arc::new(Served::new(Some("/repo/.git/infigraph".into())));
+        let (a, b) = (Path::new("/repo/a"), Path::new("/repo/b"));
+        let _a = served_root(&served, a);
+        let asks = |root: &Path| {
+            served.answer(
+                Path::new("/repo/.git/infigraph"),
+                &Request::Serves(Serves {
+                    served_root: root.to_path_buf(),
+                }),
+                0,
+            )
+        };
+        assert_eq!(asks(a), Ok(Answer::Is(true)));
+        assert_eq!(asks(b), Ok(Answer::Is(false)));
+
+        // Its last root gone, the host is on its way out: "no" would read as
+        // a host that goes on serving the others.
+        served.remove(a);
+        assert_eq!(asks(a), Err(EXITING.to_string()));
+        assert_eq!(asks(b), Err(EXITING.to_string()));
+    }
+
+    #[test]
+    fn letting_one_root_go_stops_that_root_only() {
+        let served = Served::new(None);
+        let (a, b) = (Path::new("/repo/a"), Path::new("/repo/b"));
+        let a_stopped = served_root(&served, a);
+        let b_stopped = served_root(&served, b);
+        let token_of = |root: &Path| served.state().roots[root].token.clone();
+        let (a_token, b_token) = (token_of(a), token_of(b));
+
+        assert!(served.release(a));
+        assert!(a_stopped.try_recv().is_ok(), "its coordinator was not told");
+        assert!(a_token.is_cancelled(), "its tasks were not cancelled");
+        assert!(
+            b_stopped.try_recv().is_err(),
+            "another root was told to stop"
+        );
+        assert!(!b_token.is_cancelled());
+        assert!(
+            !served.token.is_cancelled(),
+            "the whole process was stopped"
+        );
+        assert_eq!(
+            served.wait_while_leaving(a, std::time::Duration::from_millis(10)),
+            Standing::StillLeaving,
+            "a root told to stop still reads as served"
+        );
+        assert!(!served.release(Path::new("/repo/never")));
     }
 }
 

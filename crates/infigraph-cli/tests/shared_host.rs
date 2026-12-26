@@ -435,6 +435,242 @@ fn a_signal_to_the_host_stops_every_worktree() {
 }
 
 #[test]
+fn a_stop_that_waits_stops_one_worktree_and_leaves_the_others_served() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+
+    let asked = std::time::Instant::now();
+    let said = repo.run(&repo.linked, &["daemon-stop", "--wait"]);
+    let took = asked.elapsed();
+    // Back once the worktree is let go: it has no process of its own to
+    // wait out, and no signal to send the one that serves the others.
+    assert!(
+        took < Duration::from_secs(8),
+        "the stop took {took:?}:\n{said}"
+    );
+    assert!(
+        daemon_pid(&repo.linked).is_none(),
+        "the stopped worktree is still served"
+    );
+    assert!(alive(host), "the stop ended the host:\n{said}");
+    assert_eq!(daemon_pid(&repo.main), Some(host));
+    assert!(repo.files(&repo.main).contains("helpers.py"));
+    assert!(
+        said.contains(&host.to_string()),
+        "the stop never said which process still serves the others:\n{said}"
+    );
+
+    // And the worktree is served again, by the same host, when next used.
+    assert!(repo.files(&repo.linked).contains("helpers.py"));
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+}
+
+#[test]
+fn a_host_asked_to_let_one_worktree_go_keeps_the_others() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+
+    // The second way to stop a worktree, for when its own endpoint is out of
+    // reach: the host is asked on its own.
+    let was_served = infigraph_core::daemon::host::ask_to_release(&repo.place(), &repo.linked)
+        .expect("the host takes the request");
+    assert!(was_served, "the host said it did not serve the worktree");
+    assert!(
+        support::eventually(Duration::from_secs(30), || daemon_pid(&repo.linked)
+            .is_none()),
+        "the worktree the host was asked to let go is still served"
+    );
+    assert!(alive(host), "letting one worktree go ended the host");
+    assert_eq!(daemon_pid(&repo.main), Some(host));
+    assert!(repo.files(&repo.main).contains("helpers.py"));
+    // Asked again, the host says what is so: it does not serve it.
+    assert!(
+        support::eventually(Duration::from_secs(10), || {
+            infigraph_core::daemon::host::serves(&repo.place(), &repo.linked) == Ok(false)
+        }),
+        "the host still lists the worktree it let go"
+    );
+    assert_eq!(
+        infigraph_core::daemon::host::ask_to_release(&repo.place(), &repo.linked),
+        Ok(false)
+    );
+}
+
+#[test]
+fn a_stop_that_waits_in_the_hosts_first_worktree_leaves_the_other_served() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+
+    // The worktree the host was started for is one of its worktrees like
+    // any other.
+    let said = repo.run(&repo.main, &["daemon-stop", "--wait"]);
+    assert!(daemon_pid(&repo.main).is_none(), "still served:\n{said}");
+    assert!(alive(host), "the stop ended the host:\n{said}");
+    assert!(
+        said.contains("goes on serving"),
+        "the stop never said the daemon goes on:\n{said}"
+    );
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+    assert!(repo.files(&repo.linked).contains("helpers.py"));
+}
+
+#[test]
+fn a_stop_that_waits_in_the_last_worktree_ends_the_daemon_and_says_so() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+
+    let said = repo.run(&repo.main, &["daemon-stop", "--wait"]);
+    // Back once the process has gone, as for a daemon of one worktree: there
+    // is no other worktree for it to go on serving.
+    assert!(!alive(host), "the host outlived the stop:\n{said}");
+    assert!(
+        said.contains("Daemon stopped and exited."),
+        "the stop said the daemon goes on, and it has not:\n{said}"
+    );
+}
+
+#[test]
+fn a_worktree_whose_lock_file_was_removed_is_still_stopped() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+
+    // A `git clean`, or a hand `rm`: the host still serves the worktree, and
+    // its lock reads as free.
+    std::fs::remove_file(watch_lock(&repo.linked)).unwrap();
+    assert!(daemon_pid(&repo.linked).is_none());
+
+    let said = repo.run(&repo.linked, &["daemon-stop", "--wait"]);
+    assert!(
+        !said.contains("No daemon running"),
+        "the stop took a served worktree for one with no daemon:\n{said}"
+    );
+    assert_eq!(
+        infigraph_core::daemon::host::serves(&repo.place(), &repo.linked),
+        Ok(false),
+        "the host still serves the worktree after a stop that waited:\n{said}"
+    );
+    assert!(alive(host), "the stop ended the host:\n{said}");
+    assert_eq!(daemon_pid(&repo.main), Some(host));
+
+    // Served again, with a lock again, when next used.
+    assert!(repo.files(&repo.linked).contains("helpers.py"));
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+}
+
+#[test]
+fn a_host_is_found_after_the_setting_is_turned_off() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+
+    // The host keeps the place it started with. A command that reads the
+    // setting as off must not take the host for this worktree's own daemon,
+    // and signal it.
+    std::fs::write(
+        repo.main.join(".infigraph/config.toml"),
+        "[graph]\nshared_worktrees = false\n",
+    )
+    .unwrap();
+
+    let said = repo.run(&repo.linked, &["daemon-stop", "--wait"]);
+    assert!(daemon_pid(&repo.linked).is_none(), "still served:\n{said}");
+    assert!(alive(host), "the stop ended the host:\n{said}");
+    assert_eq!(daemon_pid(&repo.main), Some(host));
+}
+
+#[test]
+fn a_daemon_of_one_worktree_is_stopped_as_before_once_the_setting_is_on() {
+    let repo = repo(false);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    let own = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+
+    // Turned on under a daemon that serves one worktree: there is no host,
+    // and the daemon is stopped the way it always was.
+    std::fs::write(
+        repo.main.join(".infigraph/config.toml"),
+        "[graph]\nshared_worktrees = true\n",
+    )
+    .unwrap();
+
+    let said = repo.run(&repo.main, &["daemon-stop", "--wait"]);
+    assert!(!alive(own), "the daemon outlived the stop:\n{said}");
+    assert!(said.contains("Daemon stopped and exited."), "{said}");
+}
+
+#[test]
+fn a_restart_from_a_worktree_the_host_does_not_serve_replaces_it() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    repo.run(&repo.linked, &["daemon-stop", "--wait"]);
+    assert!(daemon_pid(&repo.linked).is_none());
+    assert!(alive(host));
+
+    // Its next daemon would be handed to the old host: a restart that left
+    // the host alone would have restarted nothing.
+    let said = repo.run(&repo.linked, &["daemon-restart"]);
+    assert!(!alive(host), "the old host is still running:\n{said}");
+    assert!(
+        said.contains("It hosted every worktree of this repository"),
+        "the restart never said it stopped the others' daemon:\n{said}"
+    );
+    let next = support::eventually(Duration::from_secs(30), || {
+        daemon_pid(&repo.linked).is_some_and(|pid| pid != host)
+    });
+    assert!(next, "no new daemon serves the restarted worktree:\n{said}");
+}
+
+#[test]
+fn a_restart_in_one_worktree_replaces_the_host() {
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+
+    let asked = std::time::Instant::now();
+    let said = repo.run(&repo.linked, &["daemon-restart"]);
+    let took = asked.elapsed();
+    assert!(!alive(host), "the old host is still running:\n{said}");
+    assert!(
+        took < Duration::from_secs(10),
+        "the restart took {took:?}:\n{said}"
+    );
+    assert!(
+        said.contains("It hosted every worktree of this repository"),
+        "the restart never said it stopped the others' daemon:\n{said}"
+    );
+    let next = support::eventually(Duration::from_secs(30), || {
+        daemon_pid(&repo.linked).is_some_and(|pid| pid != host)
+    });
+    assert!(next, "no new daemon serves the restarted worktree:\n{said}");
+    let next = daemon_pid(&repo.linked).unwrap();
+
+    // The other worktree is served by the new host from its next command.
+    assert!(repo.files(&repo.main).contains("helpers.py"));
+    assert_eq!(daemon_pid(&repo.main), Some(next));
+    let log = std::fs::read_to_string(repo.place().join("daemon.log"))
+        .expect("the host kept a log beside the graph");
+    assert!(!log.contains("hard exit"), "a host was cut short:\n{log}");
+}
+
+#[test]
 fn the_host_goes_when_its_last_worktree_stops_and_the_next_command_starts_another() {
     let repo = repo(true);
     repo.run(&repo.main, &["index", "--no-embed"]);
