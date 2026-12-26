@@ -275,9 +275,9 @@ over_transports!(a_shielded_plain_eprintln_survives_a_closed_reader => shielded_
 /// race by itself and only a missing drain loses lines now and then.
 fn a_reading_client_receives_every_line_even_when_the_process_exits_at_once(transport: Transport) {
     for round in 0..20 {
-        let (_dir, out) = shielded_run(Reader::Reads, transport, 40);
+        let (_dir, out) = shielded_run(Reader::Reads, transport, PLAIN_LINES);
         assert!(out.status.success(), "round {round}: {:?}", out.status);
-        for i in 0..40 {
+        for i in 0..PLAIN_LINES {
             assert!(
                 out.stderr.contains(&format!("shielded line {i:06} ")),
                 "{transport:?} round {round}: line {i} never reached the client ({} bytes arrived)",
@@ -362,6 +362,14 @@ fn many_threads_writing_to_a_client_that_never_reads_finish(transport: Transport
 }
 over_transports!(many_threads_writing_to_a_client_that_never_reads_finish => hammer_a_silent_pipe, hammer_a_silent_socket);
 
+/// How many lines a child writes in one go when none may be dropped. The shield drops what the client's end
+/// cannot take at once, so the burst has to fit before the parent has read any of it. The tight case is a
+/// unix socket on Linux: it counts the kernel's buffer for each write (768 bytes for a short line), not the
+/// line, and stops polling writable at a quarter of `SO_SNDBUF`, which is 70 writes at the default size.
+const DIRECT_LINES: usize = 40;
+/// The same for plain `eprintln!`s, which reach the shield as up to five writes a line.
+const PLAIN_LINES: usize = 10;
+
 /// `write_stderr_async_safe` goes to the real stderr itself, so even a `_exit` right after it (no `atexit`, no
 /// drain, the forwarder killed with the process) loses nothing.
 #[test]
@@ -369,7 +377,7 @@ fn child_writes_straight_to_the_real_stderr_then_dies_at_once() {
     let Some(dir) = child_dir() else { return };
     wait_for_go(&dir);
     infigraph_core::proclog::shield_stderr().unwrap();
-    for i in 0..100 {
+    for i in 0..DIRECT_LINES {
         infigraph_core::proclog::write_stderr_async_safe(
             format!("direct line {i:03}\n").as_bytes(),
         );
@@ -388,7 +396,7 @@ fn a_direct_write_survives_a_process_that_dies_at_once(transport: Transport) {
             transport,
         );
         assert!(out.status.success(), "{:?}", out.status);
-        for i in 0..100 {
+        for i in 0..DIRECT_LINES {
             assert!(
                 out.stderr.contains(&format!("direct line {i:03}\n")),
                 "{transport:?} round {round}: direct line {i} lost"

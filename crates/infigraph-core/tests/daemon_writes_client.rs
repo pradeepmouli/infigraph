@@ -204,9 +204,12 @@ fn an_admission_refusal_is_refused() {
 #[test]
 fn a_silent_daemon_times_out_at_the_callers_deadline() {
     let dir = tempfile::tempdir().unwrap();
-    let f = fake(dir.path(), |s| {
+    // Silent until the client has given up, so an early return can only be the
+    // deadline, however slow the machine.
+    let (done, client_is_done) = std::sync::mpsc::channel::<()>();
+    let f = fake(dir.path(), move |s| {
         write_reply(s, &OpReply::Ok(())).unwrap();
-        std::thread::sleep(Duration::from_secs(2));
+        let _ = client_is_done.recv_timeout(Duration::from_secs(60));
     });
     let started = Instant::now();
     let err = submit(
@@ -216,7 +219,8 @@ fn a_silent_daemon_times_out_at_the_callers_deadline() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("FullReindex"), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    done.send(()).unwrap();
     f.join().unwrap();
 }
 
