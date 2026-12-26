@@ -613,9 +613,12 @@ pub(crate) fn resolve_import_candidate<'a>(
 /// rule as the loaders ([`import_stem`], [`resolve_import_candidate`]): an import that
 /// names no module of the project, or more than one, gets no edge.
 ///
-/// Not covered: a file nobody rewrote whose import would resolve differently now,
-/// because a file it names was added in this write or a second file of that name was.
-/// Its edge is as its last write left it, until that file or everything is indexed again.
+/// Not covered: a file this write does not rewrite whose import would resolve
+/// differently now. A file it names was added, or came back after a removal; or a
+/// second file of that name was added or removed, which makes the name ambiguous or
+/// settles it. The graph does not keep what a file imports by name, only the edges, so
+/// that file's edges are as its last write left them (and [`IncomingEdges`] carries
+/// them over an edit of their target) until it, or everything, is indexed again.
 pub(crate) fn write_resolved_imports<'a>(
     conn: &GatedConnection<'_>,
     extractions: impl IntoIterator<Item = &'a crate::model::FileExtraction>,
@@ -1113,8 +1116,9 @@ pub(crate) struct IncomingEdges {
 }
 
 impl IncomingEdges {
-    /// The edges `scope` holds into the symbols of `files`. Each keeps the `views` it had,
-    /// so an edge more than one view holds is written back for all of them.
+    /// The edges `scope` holds into the symbols and the modules of `files`. Each keeps
+    /// the `views` it had, so an edge more than one view holds is written back for all
+    /// of them.
     pub(crate) fn capture(
         conn: &GatedConnection<'_>,
         files: &[&str],
@@ -1127,10 +1131,14 @@ impl IncomingEdges {
         let list: Vec<String> = files.iter().map(|f| format!("'{}'", escape(f))).collect();
         let list = list.join(", ");
         let mut saved = Vec::new();
-        for &table in super::schema::SYMBOL_EDGE_TABLES {
+        let tables = super::schema::SYMBOL_EDGE_TABLES
+            .iter()
+            .map(|&table| ("Symbol", table))
+            .chain([("Module", MODULE_EDGE_TABLE)]);
+        for (label, table) in tables {
             let rows = conn
                 .query(&format!(
-                    "MATCH (a:Symbol)-[r:{table}]->(b:Symbol) \
+                    "MATCH (a:{label})-[r:{table}]->(b:{label}) \
                      WHERE {in_view} AND b.file IN [{list}] AND NOT (a.file IN [{list}]) \
                      RETURN a.id, b.id, r.views"
                 ))
@@ -1149,39 +1157,12 @@ impl IncomingEdges {
             }
             for (views, pairs) in by_views {
                 saved.push(SavedEdges {
-                    label: "Symbol",
+                    label,
                     table,
                     views,
                     pairs,
                 });
             }
-        }
-        let rows = conn
-            .query(&format!(
-                "MATCH (a:Module)-[r:{MODULE_EDGE_TABLE}]->(b:Module) \
-                 WHERE {in_view} AND b.file IN [{list}] AND NOT (a.file IN [{list}]) \
-                 RETURN a.id, b.id, r.views"
-            ))
-            .map_err(|e| anyhow::anyhow!("reading the incoming {MODULE_EDGE_TABLE} edges: {e}"))?;
-        let mut by_views: std::collections::BTreeMap<i64, Vec<(String, String)>> =
-            std::collections::BTreeMap::new();
-        for row in rows.filter(|row| row.len() >= 3) {
-            let views = match &row[2] {
-                kuzu::Value::Int64(v) => *v,
-                _ => scope.bit(),
-            };
-            by_views.entry(views).or_default().push((
-                raw_string(&row[0]).to_string(),
-                raw_string(&row[1]).to_string(),
-            ));
-        }
-        for (views, pairs) in by_views {
-            saved.push(SavedEdges {
-                label: "Module",
-                table: MODULE_EDGE_TABLE,
-                views,
-                pairs,
-            });
         }
         Ok(Self {
             saved,
@@ -1190,7 +1171,8 @@ impl IncomingEdges {
     }
 
     /// Writes the captured edges back. Call after the replaced symbols and modules
-    /// exist again, in the same transaction as their delete. An edge whose target
+    /// exist again: in the transaction of their delete where the write is one, after
+    /// the loads where it is not (a batch the bulk loader takes). An edge whose target
     /// was not written again (a removed file, a removed symbol) is dropped.
     pub(crate) fn restore(self, conn: &GatedConnection<'_>) -> Result<()> {
         let Some(scope) = self.scope else {

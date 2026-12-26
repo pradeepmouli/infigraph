@@ -14,6 +14,20 @@ use super::store_util::{
 };
 use crate::model::{FileExtraction, RelationKind};
 
+/// Where the bulk loader looks for the module an import names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportsFrom {
+    /// Among the files of the batch, and the loader writes the `IMPORTS` edges. Right
+    /// when the batch is every file the graph will hold: a full index.
+    TheBatch,
+    /// Among every module the graph holds, which the loader cannot see: it writes no
+    /// `IMPORTS` edge, and its caller writes them once the batch is loaded
+    /// (`store_util::write_resolved_imports`). For a batch over a graph that holds other
+    /// files, where an import mostly names a file outside the batch, and where the one
+    /// file of the batch that answers to a name is not the only one that does.
+    TheGraph,
+}
+
 impl GraphStore {
     /// Create Folder nodes and edges for a set of file paths in bulk.
     /// More efficient than per-file upsert_folder_hierarchy calls.
@@ -229,7 +243,8 @@ impl GraphStore {
     }
 
     /// Bulk write all extractions using COPY FROM Parquet -- binary format eliminates escaping issues.
-    /// Used for --full index. Incremental index still uses upsert_file_conn_no_delete.
+    /// Used for --full index, and for an incremental batch of more than a hundred files
+    /// (`KuzuBackend::upsert_files_bulk`); a smaller one uses upsert_file_conn_no_delete.
     pub fn upsert_all_parquet(&self, extractions: &[FileExtraction], scope: Scope) -> Result<()> {
         if extractions.is_empty() {
             return Ok(());
@@ -243,8 +258,20 @@ impl GraphStore {
         &self,
         conn: &GatedConnection<'_>,
         extractions: &[FileExtraction],
+        witness: &WriteLock,
+        scope: Scope,
+    ) -> Result<()> {
+        self.load_parquet_conn(conn, extractions, witness, scope, ImportsFrom::TheBatch)
+    }
+
+    /// [`Self::upsert_all_parquet_conn`], saying where an import's module is looked for.
+    pub(crate) fn load_parquet_conn(
+        &self,
+        conn: &GatedConnection<'_>,
+        extractions: &[FileExtraction],
         _witness: &WriteLock,
         scope: Scope,
+        imports: ImportsFrom,
     ) -> Result<()> {
         if extractions.is_empty() {
             return Ok(());
@@ -381,6 +408,8 @@ impl GraphStore {
                 let src = rel.source_id.clone();
                 let tgt = rel.target_id.clone();
                 match &rel.kind {
+                    RelationKind::Imports | RelationKind::ImportedBy
+                        if imports == ImportsFrom::TheGraph => {}
                     RelationKind::Imports | RelationKind::ImportedBy => {
                         // tgt is "{file}::{module_name}"; resolve the bare module
                         // name to the imported file's Module id. External/unknown

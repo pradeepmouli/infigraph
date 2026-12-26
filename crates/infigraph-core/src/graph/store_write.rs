@@ -81,9 +81,9 @@ impl GraphStore {
             escape(&extraction.file)
         ));
         self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
-        super::store_util::write_resolved_imports(conn, [extraction], scope)?;
         scip.restore(conn)?;
-        incoming.restore(conn)
+        incoming.restore(conn)?;
+        super::store_util::write_resolved_imports(conn, [extraction], scope)
     }
 
     pub fn upsert_file_conn_no_delete(

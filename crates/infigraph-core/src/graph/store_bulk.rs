@@ -127,10 +127,9 @@ impl GraphStore {
         // path). Without this, the IMPORTS write below matched b.id against a
         // "{file}::{module}" string that no Module node ever has, so zero
         // Module->Module edges were created and get_file_deps was always empty
-        // (AIF3X-331 #20b). Built from the current batch — on a full index that
-        // is every file; incremental single-file re-index can't resolve a
-        // cross-file import target here, which is acceptable (get_file_deps is
-        // computed against the persisted full graph).
+        // (AIF3X-331 #20b). Built from the current batch: on a full index that
+        // is every file. A write of some files of a graph resolves against the
+        // graph instead (`store_util::write_resolved_imports`).
         let mut module_by_stem: HashMap<String, Vec<&str>> = HashMap::new();
         for e in extractions {
             module_by_stem
