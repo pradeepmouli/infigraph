@@ -88,7 +88,7 @@ fn a_graph_from_schema_3_keeps_its_generations_in_view_zero() {
     );
     assert_eq!(
         rows(&store, "MATCH (g:GraphMeta) RETURN g.schema_version"),
-        [["4"]]
+        [[SCHEMA_VERSION.to_string()]]
     );
     assert_eq!(store.current_ast_generation().unwrap(), 7);
     assert_eq!(store.current_scip_generation().unwrap(), 5);

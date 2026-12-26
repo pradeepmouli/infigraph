@@ -445,35 +445,56 @@ impl GraphBackend for KuzuBackend {
             )
         };
 
+        let files: Vec<&str> = files_of(extractions).collect();
+        // What the write's last transaction still has to put back, the files it then
+        // marks whole besides the ones written, and the ones written.
+        let mut carried = None;
+        let mut callers: Vec<String> = Vec::new();
+        let written: Vec<&str>;
         if use_csv {
             // Parquet bulk path: delete stale → COPY FROM → folders
-            if !existing_hashes_empty {
-                let _phase = crate::write_phase::enter(&"bulk-index: delete batch", batch);
-                self.store
-                    .transaction(|conn| self.delete_files_data(conn, extractions, &write_lock))
-                    .context("delete transaction for the bulk-index batch")?;
-            }
+            let _phase = crate::write_phase::enter(&"bulk-index: delete batch", batch);
+            callers = self
+                .store
+                .transaction(|conn| {
+                    if existing_hashes_empty {
+                        // The caller saw no file in the graph. A half-written version
+                        // would still be in the load's way.
+                        crate::graph::complete::discard_incomplete(
+                            &self.store,
+                            conn,
+                            &write_lock,
+                            &files,
+                            self.scope,
+                        )?;
+                        return Ok(Vec::new());
+                    }
+                    // The files outside the batch that own the edges read above are
+                    // short of them from this commit to the write's last one.
+                    let callers = crate::graph::complete::mark_incomplete(
+                        conn,
+                        &incoming.source_files(),
+                        self.scope,
+                    )?;
+                    self.delete_files_data(conn, extractions, &write_lock)?;
+                    Ok(callers)
+                })
+                .context("delete transaction for the bulk-index batch")?;
             let _phase = crate::write_phase::enter(&"bulk-index: COPY FROM parquet", batch);
             let conn = self.store.connection()?;
             self.store
                 .upsert_all_parquet_conn(&conn, extractions, &write_lock, self.scope)?;
             drop(conn);
-            let _phase = crate::write_phase::enter(&"bulk-index: restore incoming edges", batch);
-            // The write's last transaction: with it the versions are whole.
-            self.store
-                .transaction(|conn| {
-                    scip.restore(conn)?;
-                    incoming.restore(conn)?;
-                    crate::graph::complete::mark_complete(conn, files_of(extractions), self.scope)
-                })
-                .context("restoring the SCIP data of the replaced symbols")?;
+            carried = Some((scip, incoming));
+            written = files.clone();
         } else {
             // Per-file UNWIND path for small incremental updates. The gate
             // re-runs the growth check every few files (#132 gap 1): the
             // preflight above only saw the graph once, before the batch.
             let _phase = crate::write_phase::enter(&"bulk-index: per-file UNWIND", batch);
             let mut gate = self.store.growth_gate(GROWTH_CHECK_EVERY_FILES);
-            self.store
+            let reached = self
+                .store
                 .transaction(|conn| {
                     self.delete_files_data(conn, extractions, &write_lock)?;
                     if several_views {
@@ -515,12 +536,7 @@ impl GraphBackend for KuzuBackend {
                         }
                         scip.restore(conn)?;
                         incoming.restore(conn)?;
-                        // A version taken from another view is whole already.
-                        let written = extractions
-                            .iter()
-                            .filter(|e| !reached.contains(&e.file))
-                            .map(|e| e.file.as_str());
-                        return crate::graph::complete::mark_complete(conn, written, self.scope);
+                        return Ok(reached);
                     }
                     for extraction in extractions {
                         gate.tick()?;
@@ -533,22 +549,46 @@ impl GraphBackend for KuzuBackend {
                     }
                     scip.restore(conn)?;
                     incoming.restore(conn)?;
-                    crate::graph::complete::mark_complete(conn, files_of(extractions), self.scope)
+                    Ok(HashSet::new())
                 })
                 .context("index transaction for the incremental batch")?;
+            // A version taken from another view is whole already, and not this view's
+            // to mark.
+            written = files
+                .iter()
+                .copied()
+                .filter(|file| !reached.contains(*file))
+                .collect();
         }
 
         // Upsert folder hierarchy
         let _phase = crate::write_phase::enter(&"bulk-index: folders + generation bump", batch);
-        let file_paths: Vec<&str> = extractions.iter().map(|e| e.file.as_str()).collect();
         let conn = self.store.connection()?;
         self.store
-            .upsert_folders_bulk_conn(&conn, &file_paths, &write_lock, self.scope)?;
+            .upsert_folders_bulk_conn(&conn, &files, &write_lock, self.scope)?;
+        drop(conn);
 
-        // R3.3.3: bump once per completed write, so sidecars built from a
-        // now-stale generation can be detected rather than served.
+        // The write's last transaction. Everything a version needs is in the graph or
+        // goes in here, and the mark is its last statement: a write that is cut off
+        // anywhere before this commit leaves the versions untrusted, and the next index
+        // writes them again.
         self.store
-            .bump_ast_generation_conn(&conn, &write_lock, self.scope)?;
+            .transaction(|conn| {
+                if let Some((scip, incoming)) = carried {
+                    scip.restore(conn)?;
+                    incoming.restore(conn)?;
+                }
+                // R3.3.3: bump once per completed write, so sidecars built from a
+                // now-stale generation can be detected rather than served.
+                self.store
+                    .bump_ast_generation_conn(conn, &write_lock, self.scope)?;
+                let whole = written
+                    .iter()
+                    .copied()
+                    .chain(callers.iter().map(String::as_str));
+                crate::graph::complete::mark_complete(conn, whole, self.scope)
+            })
+            .context("the last transaction of the index batch")?;
 
         if let Some(dir) = self.store.db_dir() {
             crate::graph::store_util::stamp_healthy_graph_size_if_unset(

@@ -250,7 +250,9 @@ impl GraphStore {
         }
         let lock = self.write_lock()?;
         let conn = self.connection()?;
-        self.upsert_all_parquet_conn(&conn, extractions, &lock, scope)
+        self.upsert_all_parquet_conn(&conn, extractions, &lock, scope)?;
+        // This is the whole write for a caller that loads and nothing more.
+        super::complete::mark_complete(&conn, extractions.iter().map(|e| e.file.as_str()), scope)
     }
 
     pub fn upsert_all_parquet_conn(
@@ -605,7 +607,7 @@ impl GraphStore {
             fwd_slash_path(&mod_pq)
         ))
         .map_err(|e| anyhow::anyhow!("COPY Module failed: {e}"))?;
-        super::complete::die_in_bulk_load_if_asked("modules");
+        super::complete::cut_write_if_asked("modules")?;
         gate.tick()?;
         conn.query(&format!(
             "COPY File ({}id, name, path, language, symbol_count, views) FROM '{}'",
@@ -656,7 +658,7 @@ impl GraphStore {
             ))
             .map_err(|e| anyhow::anyhow!("COPY Statement failed: {e}"))?;
         }
-        super::complete::die_in_bulk_load_if_asked("nodes");
+        super::complete::cut_write_if_asked("nodes")?;
 
         // Edge tables -- write parquet and COPY FROM with in-memory UNWIND fallback
         #[allow(clippy::type_complexity)]
@@ -713,7 +715,6 @@ impl GraphStore {
         let _ = std::fs::remove_file(&sym_pq);
         let _ = std::fs::remove_file(&stmt_pq);
 
-        super::complete::die_in_bulk_load_if_asked("loads");
-        Ok(())
+        super::complete::cut_write_if_asked("loads")
     }
 }

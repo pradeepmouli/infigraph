@@ -42,17 +42,26 @@ impl GraphStore {
 
         let _phase = crate::write_phase::enter(&"index-file: upsert", 1);
         let conn = self.connection()?;
+        // The write, the view's generation, then the mark that says the version is
+        // whole (`graph::complete`): nothing the version needs comes after the mark.
+        let finish = |conn: &GatedConnection<'_>, also: Vec<String>| -> Result<()> {
+            self.bump_ast_generation_conn(conn, &lock, scope)?;
+            let whole =
+                std::iter::once(extraction.file.as_str()).chain(also.iter().map(String::as_str));
+            super::complete::mark_complete(conn, whole, scope)
+        };
         if self.several_views(&conn)? {
             // All or nothing: a version half written here would be the half another
             // view takes when it comes to hold the same content.
             drop(conn);
-            self.transaction(|conn| self.upsert_file_conn(conn, extraction, &lock, scope))
-                .context("writing one file on a store of several views")?;
-            let conn = self.connection()?;
-            self.bump_ast_generation_conn(&conn, &lock, scope)?;
+            self.transaction(|conn| {
+                let also = self.write_file_conn(conn, extraction, &lock, scope)?;
+                finish(conn, also)
+            })
+            .context("writing one file on a store of several views")?;
         } else {
-            self.upsert_file_conn(&conn, extraction, &lock, scope)?;
-            self.bump_ast_generation_conn(&conn, &lock, scope)?;
+            let also = self.write_file_conn(&conn, extraction, &lock, scope)?;
+            finish(&conn, also)?;
         }
         if let Some(dir) = self.db_dir() {
             super::store_util::stamp_healthy_graph_size_if_unset(
@@ -63,6 +72,9 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Replace the rows of one file and say that its version is whole. For a caller
+    /// that holds a connection and counts generations itself; [`Self::upsert_file`]
+    /// is the write a file edit goes through.
     pub fn upsert_file_conn(
         &self,
         conn: &GatedConnection<'_>,
@@ -70,6 +82,22 @@ impl GraphStore {
         witness: &WriteLock,
         scope: Scope,
     ) -> Result<()> {
+        let also = self.write_file_conn(conn, extraction, witness, scope)?;
+        let whole =
+            std::iter::once(extraction.file.as_str()).chain(also.iter().map(String::as_str));
+        super::complete::mark_complete(conn, whole, scope)
+    }
+
+    /// Replace the rows of one file. The version is not marked whole here: the caller
+    /// does that last, for this file and for the files this returns, which are the ones
+    /// outside it whose edges into it were taken away and put back by this write.
+    fn write_file_conn(
+        &self,
+        conn: &GatedConnection<'_>,
+        extraction: &FileExtraction,
+        witness: &WriteLock,
+        scope: Scope,
+    ) -> Result<Vec<String>> {
         // Edges into this file's symbols from other files die with the
         // DETACH DELETE below and are not re-extracted, so read them first.
         let incoming = IncomingEdges::capture(conn, &[extraction.file.as_str()], scope)?;
@@ -79,12 +107,15 @@ impl GraphStore {
         super::complete::discard_incomplete(self, conn, witness, &file, scope)?;
         if self.several_views(conn)? {
             // Another view may hold these rows: the view lets go of them (`view_share`).
-            super::view_share::leave_files(conn, &[extraction.file.as_str()], scope)?;
+            super::view_share::leave_files(conn, &file, scope)?;
             self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
             scip.restore(conn)?;
             incoming.restore(conn)?;
-            return super::complete::mark_complete(conn, file, scope);
+            return Ok(Vec::new());
         }
+        // Nothing here is one transaction on a store of one view. The files that own
+        // the edges read above are short of them until they are written back.
+        let callers = super::complete::mark_incomplete(conn, &incoming.source_files(), scope)?;
         // Remove the file's old rows, each found by the file's path and never by a key
         // (see `remove_file_conn`): `Module` last, `File` by its id.
         let file_lit = escape(&extraction.file);
@@ -106,7 +137,7 @@ impl GraphStore {
         self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
         scip.restore(conn)?;
         incoming.restore(conn)?;
-        super::complete::mark_complete(conn, file, scope)
+        Ok(callers)
     }
 
     pub fn upsert_file_conn_no_delete(
@@ -126,6 +157,7 @@ impl GraphStore {
         if !reached {
             self.insert_version_rows(conn, extraction, scope)?;
         }
+        super::complete::cut_write_if_asked("rows")?;
         self.write_version_edges(conn, extraction, scope)?;
         if !reached {
             self.insert_version_statements(conn, extraction, scope)?;

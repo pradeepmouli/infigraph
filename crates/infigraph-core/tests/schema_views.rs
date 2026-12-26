@@ -140,7 +140,7 @@ fn an_old_graph_gains_views_and_every_existing_row_reads_one() {
             &store,
             "MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version"
         ),
-        [["4"]],
+        [[infigraph_core::graph::SCHEMA_VERSION.to_string()]],
         "the store's own row is stamped with the version this build writes"
     );
     assert_eq!(

@@ -582,10 +582,12 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         )) {
             Ok(rows) => rows,
             // A graph no writer of this build has opened yet has no such column, and
-            // every version it holds counts as whole.
-            Err(_) if self.predates_complete() => self.raw_query(&format!(
-                "MATCH (m:Module) WHERE {in_view} RETURN m.file, m.content_hash, true"
-            ))?,
+            // every version it holds counts as whole. Only for that: any other failure
+            // is the read's failure, and never "everything is whole".
+            Err(e) if format!("{e:#}").contains("complete") && self.predates_complete() => self
+                .raw_query(&format!(
+                    "MATCH (m:Module) WHERE {in_view} RETURN m.file, m.content_hash, true"
+                ))?,
             Err(e) => return Err(e),
         };
         Ok(rows
@@ -599,12 +601,17 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     /// Whether the graph's stamp is from a schema whose `Module` rows did not say
-    /// whether they are whole.
+    /// whether they are whole, or the graph has no stamp. A stamp that cannot be read
+    /// answers no.
     fn predates_complete(&self) -> bool {
         self.raw_query("MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version")
             .ok()
-            .and_then(|rows| rows.first()?.first()?.parse::<i64>().ok())
-            .is_some_and(|stamp| stamp < super::schema::COMPLETE_SINCE_SCHEMA)
+            .is_some_and(|rows| {
+                let stamp = rows
+                    .first()
+                    .and_then(|row| row.first()?.parse::<i64>().ok());
+                stamp.is_none_or(|stamp| stamp < super::schema::COMPLETE_SINCE_SCHEMA)
+            })
     }
 
     /// Every file as the SCIP indexers' inputs see it (`scip::freshness`): its

@@ -324,7 +324,7 @@ pub(super) fn counts_on_graph_meta(conn: &GatedConnection<'_>) -> bool {
     graph_meta_number(conn, "schema_version").is_none_or(|v| v < VIEW_TABLE_SINCE_SCHEMA)
 }
 
-pub(super) fn graph_meta_number(conn: &GatedConnection<'_>, field: &'static str) -> Option<i64> {
+fn graph_meta_number(conn: &GatedConnection<'_>, field: &'static str) -> Option<i64> {
     conn.query(&format!(
         "MATCH (g:GraphMeta {{id: 'singleton'}}) RETURN g.{field}"
     ))

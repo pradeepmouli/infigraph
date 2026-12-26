@@ -1204,6 +1204,18 @@ impl IncomingEdges {
         })
     }
 
+    /// The files the captured edges start in. Until the edges are written back, those
+    /// files are short of them (`graph::complete`).
+    pub(crate) fn source_files(&self) -> Vec<String> {
+        let files: std::collections::BTreeSet<&str> = self
+            .saved
+            .iter()
+            .flat_map(|(_, _, pairs)| pairs.iter())
+            .map(|(source, _)| super::view_map::path_of(source))
+            .collect();
+        files.into_iter().map(str::to_string).collect()
+    }
+
     /// Writes the captured edges back. Call after the replaced symbols exist
     /// again, in the same transaction as their delete.
     pub(crate) fn restore(self, conn: &GatedConnection<'_>) -> Result<()> {

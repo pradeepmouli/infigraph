@@ -270,6 +270,7 @@ impl GraphStore {
             ));
         }
 
-        Ok(())
+        // This is the whole write for a caller that inserts and nothing more.
+        super::complete::mark_complete(conn, extractions.iter().map(|e| e.file.as_str()), scope)
     }
 }

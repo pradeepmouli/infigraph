@@ -2014,7 +2014,7 @@ impl GraphStore {
         super::views::ensure_first_view(&conn)?;
         // And before the stamp: the versions a graph held before `Module.complete` are
         // the ones it trusted, so they count as whole.
-        super::complete::count_held_versions_whole(&conn)?;
+        super::complete::trust_versions_from_before(&conn)?;
         // R8.1 (#85): stamp the schema version this binary just ensured.
         // ON CREATE initializes BOTH generation counters explicitly --
         // Kuzu's NULL+1=NULL arithmetic on a never-initialized column bit
@@ -2188,12 +2188,12 @@ impl GraphStore {
         &self,
         conn: &GatedConnection<'_>,
         file: &str,
-        _witness: &WriteLock,
+        witness: &WriteLock,
         scope: Scope,
     ) -> Result<()> {
         let _phase = crate::write_phase::enter(&"remove-file", 1);
         // A half-written version of the file goes whole, with the rows no edge reaches.
-        super::complete::discard_incomplete(self, conn, _witness, &[file], scope)?;
+        super::complete::discard_incomplete(self, conn, witness, &[file], scope)?;
         if self.several_views(conn)? {
             super::view_share::leave_files(conn, &[file], scope)?;
             return conn
@@ -3782,14 +3782,15 @@ mod tests {
         drop(GraphStore::open(&db_path).unwrap());
 
         let db = Database::new(&db_path, SystemConfig::default()).unwrap();
-        assert_eq!(read_stored_schema_version(&db), 4);
+        let this = super::super::schema::SCHEMA_VERSION;
+        assert_eq!(read_stored_schema_version(&db), this);
         let err = refuse_schema_newer_than(&db, &db_path, 1)
             .expect_err("a binary of schema 1 must refuse a graph of a later schema");
         let text = err.to_string();
         assert!(text.contains("newer infigraph"), "{text}");
-        assert!(text.contains("schema v4"), "{text}");
+        assert!(text.contains(&format!("schema v{this}")), "{text}");
         assert!(text.contains("up to v1"), "{text}");
-        refuse_schema_newer_than(&db, &db_path, 4).expect("this build opens it");
+        refuse_schema_newer_than(&db, &db_path, this).expect("this build opens it");
     }
 
     /// Schema 3 keys the file rows by `vkey`. A binary that knows schema 2 creates those
@@ -3805,7 +3806,8 @@ mod tests {
         let err = refuse_schema_newer_than(&db, &db_path, 2)
             .expect_err("a binary of schema 2 must refuse a graph of a later schema");
         let text = err.to_string();
-        assert!(text.contains("schema v4"), "{text}");
+        let this = super::super::schema::SCHEMA_VERSION;
+        assert!(text.contains(&format!("schema v{this}")), "{text}");
         assert!(text.contains("up to v2"), "{text}");
     }
 
@@ -3822,8 +3824,27 @@ mod tests {
         let err = refuse_schema_newer_than(&db, &db_path, 3)
             .expect_err("a binary of schema 3 must refuse a graph of schema 4");
         let text = err.to_string();
-        assert!(text.contains("schema v4"), "{text}");
+        let this = super::super::schema::SCHEMA_VERSION;
+        assert!(text.contains(&format!("schema v{this}")), "{text}");
         assert!(text.contains("up to v3"), "{text}");
+    }
+
+    /// Schema 5 has `Module` rows say whether their file version was written to its end.
+    /// A binary that knows only schema 4 trusts every `Module` row, so it would take a
+    /// half-written version for an indexed file.
+    #[test]
+    fn a_binary_that_knows_schema_four_refuses_schema_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(crate::graph::names::STEM);
+        drop(GraphStore::open(&db_path).unwrap());
+
+        let db = Database::new(&db_path, SystemConfig::default()).unwrap();
+        assert!(read_stored_schema_version(&db) >= 5);
+        let err = refuse_schema_newer_than(&db, &db_path, 4)
+            .expect_err("a binary of schema 4 must refuse a graph of schema 5");
+        let text = err.to_string();
+        assert!(text.contains("newer infigraph"), "{text}");
+        assert!(text.contains("up to v4"), "{text}");
     }
 
     /// The epoch check on a view's map: rows read before a commit say less than the

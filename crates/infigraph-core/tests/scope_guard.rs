@@ -171,24 +171,20 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "infigraph-core/src/graph/complete.rs",
-        "MATCH (st:Statement) WHERE st.parent_symbol STARTS WITH '{path}::'{} DETACH DELETE st",
+        "UNWIND [{}] AS k MATCH (n:{table}) WHERE n.{key} = k DETACH DELETE n",
         "a file version that was never written to its end is removed for every view that \
          holds it: none of them trusts it, and its rows stand in the way of the whole one",
     ),
     (
         "infigraph-core/src/graph/complete.rs",
-        "MATCH (s:Symbol) WHERE s.file = '{path}'{} DETACH DELETE s",
-        "the same half-written version's symbols, for every view",
+        "MATCH (s:Symbol) WHERE s.file IN [{}] RETURN s.{symbol_key}, s.file, s.id",
+        "the read that finds a half-written version's symbols, in whichever view",
     ),
     (
         "infigraph-core/src/graph/complete.rs",
-        "MATCH (f:File) WHERE f.{key} = '{key_lit}' DETACH DELETE f",
-        "the same half-written version's file row, for every view",
-    ),
-    (
-        "infigraph-core/src/graph/complete.rs",
-        "MATCH (m:Module) WHERE m.{key} = '{key_lit}' DETACH DELETE m",
-        "the same half-written version's module row, for every view",
+        "MATCH (st:Statement) RETURN st.{statement_key}, st.parent_symbol",
+        "the read that finds a half-written version's statements, in whichever view; it \
+         runs only once a half-written version was found",
     ),
     (
         "infigraph-core/src/graph/complete.rs",
@@ -250,7 +246,7 @@ const BY_ID_COUNT: usize = 8;
 
 /// How many entries [`ALLOWED`] has. A statement added to the list is a statement that
 /// runs across views: changing this number is meant to be seen in review.
-const ALLOWED_COUNT: usize = 23;
+const ALLOWED_COUNT: usize = 22;
 
 /// A floor on the scoped statements the walk finds, well under today's count.
 const SCOPED_STATEMENTS_AT_LEAST: usize = 200;
