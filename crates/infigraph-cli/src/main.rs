@@ -1241,10 +1241,13 @@ pub(crate) fn should_auto_watch(command: &Commands, root: &Path) -> bool {
     if !infigraph_core::watch::config::watch_enabled_at(root, "watch") {
         return false;
     }
-    // A daemon serves the checkout's own graph. Started for a worktree this
-    // process reads through the graph its repository shares, it would build
-    // and keep a second graph beside the one in use.
-    if infigraph_core::place::StorePlace::of(root).is_shared() {
+    // A graph worktrees share is watched by the repository's one daemon,
+    // which a process that routes through it has started already. A process
+    // that opens the shared graph itself starts none: the daemon would hold
+    // the file this process writes.
+    if infigraph_core::place::StorePlace::of(root).is_shared()
+        && !infigraph_core::daemon_backend_selected()
+    {
         return false;
     }
     matches!(
@@ -1815,14 +1818,23 @@ mod tests {
         std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
         assert!(should_auto_watch(&index, &root), "its own graph: watched");
 
-        // A daemon serves the checkout's own graph, which is not the one a
-        // process that shares reads.
+        // A process that opens the shared graph itself starts no daemon
+        // beside it.
         std::fs::write(
             root.join(".infigraph/config.toml"),
             "[graph]\nshared_worktrees = true\n",
         )
         .unwrap();
         assert!(!should_auto_watch(&index, &root));
+
+        // One that routes through the repository's daemon is watched by it.
+        std::env::set_var(infigraph_core::BACKEND_ENV, "daemon");
+        let routed = should_auto_watch(&index, &root);
+        std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
+        assert!(
+            routed,
+            "routed through the daemon that hosts the repository"
+        );
     }
 
     #[test]

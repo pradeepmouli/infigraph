@@ -257,11 +257,11 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
             // sets a torn WAL aside and opens. Retry once on that evidence
             // alone, and say so; a daemon that died any other way is not
             // retried.
-            let deaths_before =
-                infigraph_core::recovery::open_deaths(&root.join(".infigraph")).len();
+            let beside_the_graph = infigraph_core::place::store_dir(root);
+            let deaths_before = infigraph_core::recovery::open_deaths(&beside_the_graph).len();
             let result = match attempt() {
                 Err(first)
-                    if infigraph_core::recovery::open_deaths(&root.join(".infigraph")).len()
+                    if infigraph_core::recovery::open_deaths(&beside_the_graph).len()
                         > deaths_before =>
                 {
                     eprintln!(

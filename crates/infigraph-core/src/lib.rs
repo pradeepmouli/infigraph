@@ -463,6 +463,18 @@ impl CodeIndex {
     }
 
     fn bootstrap_graph_for_routing(&self) -> Result<()> {
+        if self.place.is_shared() {
+            // A daemon is started for a root that has an `.infigraph` of its
+            // own. The graph is the repository's, and may be there already
+            // when this worktree is used for the first time.
+            let own = self.root.join(".infigraph");
+            std::fs::create_dir_all(&own).with_context(|| {
+                format!(
+                    "could not create {} to route through a daemon",
+                    own.display()
+                )
+            })?;
+        }
         if self.db_path.exists() {
             return Ok(());
         }

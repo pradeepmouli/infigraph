@@ -4,6 +4,7 @@ pub mod coordinator_port;
 pub(crate) mod drain;
 pub(crate) mod embed_settle;
 pub mod fault;
+pub mod host;
 pub mod idle_exit;
 pub(crate) mod job_gate;
 pub mod lease;

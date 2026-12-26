@@ -1,6 +1,7 @@
-//! A process that does not open graphs itself shares nothing
-//! (`infigraph_core::place`): one that routes through a daemon, and one that
-//! serves a root to others. Its own binary, and one test, because both
+//! Which processes find a root's graph at the place its repository's
+//! worktrees share (`infigraph_core::place`): one that opens graphs itself and
+//! one that routes through the repository's daemon do, and one that serves a
+//! single root to others does not. Its own binary, and one test, because both
 //! answers are the process's: the backend is read from its environment, and
 //! "this process serves one root" is said once and never taken back.
 
@@ -20,7 +21,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 #[test]
-fn a_process_that_routes_or_serves_keeps_each_roots_own_graph() {
+fn a_process_that_serves_one_root_keeps_that_roots_own_graph() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap().join("main");
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -37,8 +38,23 @@ fn a_process_that_routes_or_serves_keeps_each_roots_own_graph() {
     let shared = StorePlace::of(&root);
     assert!(shared.is_shared(), "it opens graphs itself: {shared:?}");
 
+    // With a graph there and nobody watching it: a process that opens it
+    // itself has no watcher to start, one that routes through the
+    // repository's daemon is missing its watcher.
+    std::fs::create_dir_all(shared.dir()).unwrap();
+    std::fs::write(shared.graph(), b"").unwrap();
+    assert_eq!(infigraph_core::degraded::watcher_missing(&root), None);
+
     std::env::set_var(infigraph_core::BACKEND_ENV, "daemon");
-    assert_eq!(StorePlace::of(&root), own, "routed through a daemon");
+    assert_eq!(
+        StorePlace::of(&root),
+        shared,
+        "routed through the daemon that hosts the repository"
+    );
+    assert!(
+        infigraph_core::degraded::watcher_missing(&root).is_some(),
+        "routed, and no daemon holds the root"
+    );
 
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
     assert_eq!(StorePlace::of(&root), shared);

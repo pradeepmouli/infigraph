@@ -864,9 +864,10 @@ pub fn watcher_missing(root: &Path) -> Option<DegradedMode> {
     if crate::daemon::lifecycle::is_remote_backend() || !crate::place::code_store_present(root) {
         return None;
     }
-    // A graph worktrees share has no watcher in this build, and starting one
-    // is refused: not a thing to report as missing, with a remedy that fails.
-    if crate::place::StorePlace::of(root).is_shared() {
+    // A process that opens a graph worktrees share itself has no watcher to
+    // start beside it: not a thing to report as missing, with a remedy that
+    // fails. One that routes through the repository's daemon has.
+    if crate::place::StorePlace::of(root).is_shared() && !crate::daemon_backend_selected() {
         return None;
     }
     if crate::lockfile::is_held(&ig.join("watch.lock")) {

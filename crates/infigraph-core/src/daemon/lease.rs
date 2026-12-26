@@ -106,7 +106,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 static HELD: Mutex<Option<HashMap<PathBuf, Arc<Lease>>>> = Mutex::new(None);
-static SELF_DAEMON: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The roots this process is the daemon of: one, or every worktree a host
+/// serves.
+static SELF_DAEMON: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 static PINNED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 /// See [`set_release_guard`].
 type ReleaseGuard = fn(&Path) -> bool;
@@ -175,12 +177,23 @@ fn with_held<T>(f: impl FnOnce(&mut HashMap<PathBuf, Arc<Lease>>) -> T) -> T {
 /// Called by `cmd_daemon` before its coordinator starts: a daemon holding a
 /// lease on itself would never idle out.
 pub fn mark_self_daemon(root: &Path) {
-    *lock(&SELF_DAEMON) = Some(key(root));
+    lock(&SELF_DAEMON)
+        .get_or_insert_with(HashSet::new)
+        .insert(key(root));
+}
+
+/// The reverse, when a host stops serving `root` and lives on for others.
+pub fn unmark_self_daemon(root: &Path) {
+    if let Some(roots) = lock(&SELF_DAEMON).as_mut() {
+        roots.remove(&key(root));
+    }
 }
 
 /// Whether this process is `root`'s daemon.
 pub fn is_self_daemon(root: &Path) -> bool {
-    lock(&SELF_DAEMON).as_ref() == Some(&key(root))
+    lock(&SELF_DAEMON)
+        .as_ref()
+        .is_some_and(|roots| roots.contains(&key(root)))
 }
 
 /// Whether this process holds, or is establishing, a lease on `root`'s daemon.
@@ -261,7 +274,10 @@ pub fn in_use(root: &Path) -> InUse {
 /// release checks it under.
 fn hold_inner(root: &Path, just_spawned: bool, claim: bool) -> Option<Arc<Lease>> {
     let root = key(root);
-    if lock(&SELF_DAEMON).as_ref() == Some(&root) {
+    if lock(&SELF_DAEMON)
+        .as_ref()
+        .is_some_and(|roots| roots.contains(&root))
+    {
         return None;
     }
     let grace = grace_for(&root);
@@ -621,5 +637,33 @@ mod tests {
             1,
             "the spawned daemon must be leased once it is up"
         );
+    }
+
+    #[test]
+    fn a_process_can_be_the_daemon_of_several_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, other) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("other"),
+        );
+        for root in [&a, &b, &other] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        mark_self_daemon(&a);
+        mark_self_daemon(&b);
+        assert!(is_self_daemon(&a) && is_self_daemon(&b));
+        assert!(!is_self_daemon(&other));
+        // A daemon never leases itself, whichever of its roots is asked for.
+        assert!(hold_inner(&a, false, false).is_none());
+        assert!(hold_inner(&b, false, false).is_none());
+
+        unmark_self_daemon(&a);
+        assert!(
+            !is_self_daemon(&a),
+            "a root no longer served is still marked"
+        );
+        assert!(is_self_daemon(&b));
+        unmark_self_daemon(&b);
     }
 }
