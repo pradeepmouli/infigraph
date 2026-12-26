@@ -14,6 +14,10 @@ INFIGRAPH_REGISTRY_REAL_HOME_REDIRECT = { value = "target/test-registry-home", r
 # release, so the library linked depends on the day of the build, not on the crate version. It
 # must equal the lbug version in Cargo.lock; tests/lbug_pin.rs fails if not.
 LBUG_VERSION = "0.23.1"
+# lbug 0.23.1's bridge (src/lbug_rs.cpp) calls std::numeric_limits<uint64_t>::max() after its headers
+# included windows.h, which defines `max` as a macro, so MSVC cannot parse the line. NOMINMAX turns the
+# macro off; lbug's own CMake build defines it already. Read only when building for this target.
+CXXFLAGS_x86_64_pc_windows_msvc = "/DNOMINMAX"
 
 # usearch and lbug both vendor simsimd, causing duplicate symbol errors on Linux
 # where the linker treats them as hard errors. Allow multiple definitions so the

@@ -33,7 +33,11 @@ hex = "0.4"
 fs2 = "0.4"
 toml = "0.8"
 dirs-next = "2"
-ort = { version = "=2.0.0-rc.12",features = ["download-binaries"], optional = true }
+# ort's default features without `copy-dylibs`. That one copies DirectML.dll on Windows to the
+# directory three levels above the build script's output, plus `examples` and `deps` there. Cargo's
+# current layout (1.100) is one level deeper, so that is `<profile>/build`, which has neither, and the
+# build script panics. Nothing here needs the copy: Windows ships DirectML.dll.
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-24"], optional = true }
 ndarray = { version = "0.16", optional = true }
 tokenizers = { version = "0.21", default-features = false, features = ["onig"], optional = true }
 
