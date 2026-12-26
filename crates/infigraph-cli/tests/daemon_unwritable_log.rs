@@ -8,7 +8,8 @@
 //! The failing write is made with `RLIMIT_FSIZE` rather than a full volume, which cannot be arranged
 //! reliably: the daemon's log is pre-sized to just under a 10 MiB limit, so its first lines cross it and the
 //! write returns EFBIG (SIGXFSZ ignored, so the write fails instead of killing the process). The failing call is the same one a
-//! full disk fails.
+//! full disk fails. Linux writes what still fits of the line that crosses the limit; macOS refuses the whole line, so
+//! there the file stops short of the limit.
 
 #![cfg(unix)]
 
@@ -18,6 +19,8 @@ use std::time::Duration;
 mod support;
 
 const LIMIT_BYTES: u64 = 10 * 1024 * 1024;
+/// Room left in the log: the daemon's first line (about 70 bytes) fits, its second does not.
+const ROOM_BYTES: u64 = 100;
 
 #[test]
 fn a_daemon_whose_log_cannot_be_written_stays_up_answers_reads_and_stops_cleanly() {
@@ -46,7 +49,7 @@ fn a_daemon_whose_log_cannot_be_written_stays_up_answers_reads_and_stops_cleanly
         .append(true)
         .open(&log_path)
         .unwrap();
-    log.set_len(LIMIT_BYTES - 100).unwrap();
+    log.set_len(LIMIT_BYTES - ROOM_BYTES).unwrap();
 
     let mut command = support::infigraph();
     command
@@ -91,13 +94,6 @@ fn a_daemon_whose_log_cannot_be_written_stays_up_answers_reads_and_stops_cleanly
     if let Some(status) = daemon.0.try_wait().unwrap() {
         panic!("the daemon exited ({status:?}) when its log became unwritable");
     }
-    let log_len = std::fs::metadata(&log_path).unwrap().len();
-    assert_eq!(
-        log_len,
-        LIMIT_BYTES,
-        "the log should have hit its size limit, or this test no longer makes the daemon's writes fail; its tail: {:?}",
-        String::from_utf8_lossy(&std::fs::read(&log_path).unwrap()[(LIMIT_BYTES - 100) as usize..log_len as usize])
-    );
 
     // It still answers a read through its socket.
     let stats = support::run(&root, &home, "daemon", &["stats"]);
@@ -124,5 +120,14 @@ fn a_daemon_whose_log_cannot_be_written_stays_up_answers_reads_and_stops_cleanly
     assert!(
         status.success(),
         "the daemon's exit after daemon-stop: {status:?}"
+    );
+
+    // After a whole run the log holds the one line that fitted and at most a piece of the next.
+    let log = std::fs::read(&log_path).unwrap();
+    let written = String::from_utf8_lossy(&log[(LIMIT_BYTES - ROOM_BYTES) as usize..]);
+    assert!(
+        written.starts_with("[daemon-start]") && written.matches('\n').count() == 1,
+        "the log should have hit its size limit on the second line, or this test no longer makes the \
+         daemon's writes fail; what the daemon wrote: {written:?}"
     );
 }

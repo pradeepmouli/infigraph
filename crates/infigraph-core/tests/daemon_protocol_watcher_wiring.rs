@@ -1,5 +1,6 @@
 use infigraph_core::daemon::writes::{submit, WriteOpts};
 use infigraph_core::daemon_protocol::{WriteRequest, WriteResult};
+use infigraph_core::graph::GraphBackend as _;
 use infigraph_languages::bundled_registry;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -64,15 +65,30 @@ fn watch_loop_serves_write_requests_when_serve_requests_is_true() {
     )
     .unwrap();
 
+    // The reply is the wiring. Its count is not asserted: the watcher queues a
+    // whole-project pass when it starts, and when that pass runs before the
+    // request it has indexed the file already and the request finds none left.
     #[allow(unreachable_patterns)]
     match result {
-        WriteResult::Ok { indexed_files, .. } => assert_eq!(indexed_files, 1),
+        WriteResult::Ok { indexed_files, .. } => assert!(indexed_files <= 1, "{indexed_files}"),
         WriteResult::Err { message } => panic!("expected Ok, got Err: {message}"),
         other => panic!("unexpected WriteResult for Index: {other:?}"),
     }
 
     stop_tx.send(()).unwrap();
     handle.join().unwrap().unwrap();
+
+    let graph = infigraph_core::graph::KuzuBackend::open_read_only(
+        &project_dir
+            .path()
+            .join(".infigraph")
+            .join(infigraph_core::graph::names::STEM),
+    )
+    .unwrap();
+    let hello = graph
+        .raw_query("MATCH (s:Symbol) WHERE s.id = 'main.py::hello' RETURN s.id")
+        .unwrap();
+    assert_eq!(hello.len(), 1, "the file is in the graph, once: {hello:?}");
 }
 
 #[test]

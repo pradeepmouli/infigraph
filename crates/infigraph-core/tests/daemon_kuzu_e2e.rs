@@ -278,6 +278,47 @@ fn run_cli_index(project_dir: &Path, extra_env: &[(&str, &str)]) -> String {
     output
 }
 
+/// Keeps the daemon's watcher from handing on any change until dropped, by
+/// rewriting `main.lua` with its own bytes well inside the watcher's 1s window.
+struct HeldWindow {
+    stop: std::sync::mpsc::Sender<()>,
+    writer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeldWindow {
+    fn open(project_dir: &Path) -> Self {
+        let path = project_dir.join("main.lua");
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write as _;
+            let bytes = std::fs::read(&path).unwrap();
+            loop {
+                // Not truncated first: a reader must never see it empty.
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.write_all(&bytes).unwrap();
+                drop(file);
+                match stopped.recv_timeout(Duration::from_millis(200)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return,
+                }
+            }
+        });
+        Self {
+            stop,
+            writer: Some(writer),
+        }
+    }
+}
+
+impl Drop for HeldWindow {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
 /// Whether `cmd_index` printed its per-language breakdown, which it derives
 /// purely from `IndexResult::extractions`. That makes this an exact,
 /// observable proxy for "the client did the parsing itself and kept its
@@ -328,7 +369,10 @@ fn real_cli_index_against_a_real_daemon_completes_and_writes() {
     // The daemon is also a watcher on this directory and can pick a new file
     // up on its own inside its 1s batch window, which would leave our run
     // with nothing to parse and make the extractions assertion vacuous.
-    // Retry with a fresh file until we win that race.
+    // It takes a change up only after its window has passed with no other, so
+    // hold the window open while our run looks. The pass the watcher queues
+    // when it starts waits for no window: retry with a fresh file if that one
+    // got there first.
     let mut default_file = String::new();
     let mut default_output = String::new();
     for attempt in 0..5 {
@@ -338,7 +382,9 @@ fn real_cli_index_against_a_real_daemon_completes_and_writes() {
             "function helper()\nend\n\nfunction caller()\n  helper()\nend\n",
         )
         .unwrap();
+        let window = HeldWindow::open(project_dir.path());
         default_output = run_cli_index(project_dir.path(), &[]);
+        drop(window);
         if default_output.contains("Indexed ") {
             break;
         }
