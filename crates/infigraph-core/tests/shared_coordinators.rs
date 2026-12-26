@@ -573,3 +573,21 @@ fn a_stopped_coordinator_on_a_shared_graph_waits_for_its_documents_write() {
         "the coordinator returned after {stopped_after:?}, under a write of {delay:?}"
     );
 }
+
+/// The search and vector caches are the process's. A coordinator may empty
+/// them on the last-client rule only when no coordinator of the process has
+/// a client, so each one's clients have to be known to the process.
+#[test]
+fn a_coordinators_client_is_known_to_the_process() {
+    use infigraph_core::daemon::liveness::{other_coordinators_unused, Liveness};
+    let repo = repo();
+    let main = start(&repo.main);
+
+    infigraph_core::daemon::lease::hold(&repo.main);
+    let another = Liveness::new();
+    eventually("the coordinator's client is counted", || {
+        !other_coordinators_unused(&another)
+    });
+
+    stop(main);
+}

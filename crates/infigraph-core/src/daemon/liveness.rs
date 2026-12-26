@@ -23,6 +23,32 @@ pub struct Liveness {
     owners: std::sync::Mutex<Vec<super::read_protocol::LeaseOwner>>,
 }
 
+/// The record of every write coordinator this process runs. A daemon that
+/// hosts several worktrees has one each, and what the process shares between
+/// them (the search and vector caches) is in use while any of them is.
+static COORDINATORS: std::sync::Mutex<Vec<std::sync::Weak<Liveness>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether every coordinator of this process other than `asking` is without
+/// a client and without a read in flight.
+pub fn other_coordinators_unused(asking: &Liveness) -> bool {
+    let mut coordinators = COORDINATORS.lock().unwrap_or_else(|e| e.into_inner());
+    coordinators.retain(|record| record.strong_count() > 0);
+    unused_but(
+        asking,
+        coordinators.iter().filter_map(std::sync::Weak::upgrade),
+    )
+}
+
+fn unused_but(
+    asking: &Liveness,
+    coordinators: impl IntoIterator<Item = std::sync::Arc<Liveness>>,
+) -> bool {
+    coordinators
+        .into_iter()
+        .all(|other| std::ptr::eq(&*other, asking) || other.no_clients_or_reads())
+}
+
 impl Default for Liveness {
     fn default() -> Self {
         Self::new()
@@ -38,6 +64,26 @@ impl Liveness {
             last_activity: AtomicU64::new(now_secs()),
             owners: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// The record of one write coordinator, which the process then knows of
+    /// for as long as the coordinator keeps it.
+    pub fn of_coordinator() -> std::sync::Arc<Self> {
+        let record = std::sync::Arc::new(Self::new());
+        let mut coordinators = COORDINATORS.lock().unwrap_or_else(|e| e.into_inner());
+        coordinators.retain(|known| known.strong_count() > 0);
+        coordinators.push(std::sync::Arc::downgrade(&record));
+        record
+    }
+
+    /// The coordinator that kept this record has returned: its clients, if
+    /// a connection of one still holds the record, no longer count for the
+    /// process.
+    pub fn coordinator_returned(&self) {
+        COORDINATORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|known| !std::ptr::eq(known.as_ptr(), self));
     }
 
     pub fn lease_opened(&self) {
@@ -207,5 +253,61 @@ mod tests {
         assert!(l.idle_for(now_secs()).unwrap() >= Duration::from_secs(100));
         l.touch();
         assert!(l.idle_for(now_secs()).unwrap() < Duration::from_secs(2));
+    }
+
+    /// One process, two coordinators: the last-client rule is about the
+    /// process's caches, so one coordinator without clients does not speak
+    /// for another that has some.
+    #[test]
+    fn a_coordinator_with_a_client_keeps_the_others_from_speaking_for_the_process() {
+        let idle = Liveness::of_coordinator();
+        let busy = Liveness::of_coordinator();
+        assert!(unused_but(&idle, [idle.clone(), busy.clone()]));
+
+        busy.lease_opened();
+        assert!(!unused_but(&idle, [idle.clone(), busy.clone()]));
+        assert!(!other_coordinators_unused(&idle), "the process forgot it");
+        // The one asking is not asked about itself.
+        assert!(unused_but(&busy, [idle.clone(), busy.clone()]));
+
+        busy.lease_closed();
+        let reading = busy.begin_read();
+        assert!(!unused_but(&idle, [idle.clone(), busy.clone()]));
+        drop(reading);
+        assert!(unused_but(&idle, [idle.clone(), busy.clone()]));
+    }
+
+    #[test]
+    fn a_coordinator_that_returned_no_longer_counts_whoever_holds_its_record() {
+        let returned = Liveness::of_coordinator();
+        returned.lease_opened();
+        let asking = Liveness::new();
+        assert!(!other_coordinators_unused(&asking));
+
+        // A connection can outlive its coordinator and keep the record.
+        let _kept_by_a_connection = returned.clone();
+        returned.coordinator_returned();
+        let coordinators = COORDINATORS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !coordinators
+                .iter()
+                .any(|known| std::ptr::eq(known.as_ptr(), &*returned)),
+            "a coordinator that returned is still asked"
+        );
+    }
+
+    #[test]
+    fn a_coordinator_that_has_gone_is_forgotten() {
+        let gone = Liveness::of_coordinator();
+        gone.lease_opened();
+        let weak = std::sync::Arc::downgrade(&gone);
+        drop(gone);
+        let asking = Liveness::new();
+        let _ = other_coordinators_unused(&asking);
+        let coordinators = COORDINATORS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !coordinators.iter().any(|record| record.ptr_eq(&weak)),
+            "a record nobody holds was kept"
+        );
     }
 }

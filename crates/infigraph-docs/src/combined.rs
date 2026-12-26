@@ -71,8 +71,9 @@ pub fn build_combined_docs(registry: &Registry, group_name: &str) -> Result<Comb
     let mut combined_embeddings = HashMap::new();
     let mut embedding_dimension = None;
 
-    // DocStore intentionally serializes Kuzu access process-wide. Export each source
-    // completely before opening the next source or the combined destination.
+    // One store is open at a time here on purpose: each source is exported
+    // completely before the next source or the combined destination is opened,
+    // which keeps one buffer pool resident, not one per source.
     for (repo_idx, repo_name) in group.repos.iter().enumerate() {
         let entry = registry
             .repos

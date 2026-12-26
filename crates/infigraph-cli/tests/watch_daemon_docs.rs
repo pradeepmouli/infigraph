@@ -96,7 +96,7 @@ impl Drop for KillOnDrop {
 ///    "reindexed: N files, M chunks" line, NOT by opening `docs.kuzu` a
 ///    second time from the test process. A second concurrent
 ///    `DocIndex::open` would race the daemon's own open: `DocStore`'s
-///    `DB_LOCK` (store.rs) is a process-local `static Mutex` -- it protects
+///    per-file turn (store.rs, `OPEN_STORES`) is process-local -- it protects
 ///    concurrent opens *within* one process (as in Task 1's in-process
 ///    test) but gives zero protection across the process boundary here,
 ///    where the daemon runs as a real child process. `DocIndex::init()`'s

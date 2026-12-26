@@ -512,3 +512,47 @@ fn a_whole_tree_pass_from_the_watcher_never_opts_a_project_in() {
     assert_eq!(docs_enabled_recorded(&root), None);
     assert!(!docs_store_path(&root).exists());
 }
+
+/// One process can serve several projects. A documents index holds its
+/// store open with a buffer pool and engine threads sized for one run at a
+/// time, so the runs of different projects take turns; and a project that
+/// waits for its turn does not hold its own docs lock meanwhile, which
+/// would turn its readers away for another project's work.
+#[test]
+fn two_projects_index_their_documents_one_after_the_other() {
+    use std::time::{Duration, Instant};
+    let _env = Isolated::new();
+    let (_tmp_a, first_root) = project_with_readme();
+    let (_tmp_b, second_root) = project_with_readme();
+    for root in [&first_root, &second_root] {
+        std::fs::create_dir_all(root.join(".infigraph")).unwrap();
+    }
+    // Every run takes this much longer, as a large document set does.
+    std::env::set_var("INFIGRAPH_TEST_DOC_REINDEX_PAD_MS", "1500");
+    let started = Instant::now();
+    let run = |root: std::path::PathBuf| {
+        std::thread::spawn(move || {
+            index_docs(&root, false).unwrap();
+            started.elapsed()
+        })
+    };
+
+    let first = run(first_root.clone());
+    std::thread::sleep(Duration::from_millis(400));
+    let second = run(second_root.clone());
+    std::thread::sleep(Duration::from_millis(400));
+    let second_lock_was_free = infigraph_core::docs_switch::try_lock_docs_op(&second_root)
+        .unwrap()
+        .is_some();
+
+    let (first_done, second_done) = (first.join().unwrap(), second.join().unwrap());
+    std::env::remove_var("INFIGRAPH_TEST_DOC_REINDEX_PAD_MS");
+    assert!(
+        second_lock_was_free,
+        "the second project held its docs lock while it waited for the first's run"
+    );
+    assert!(
+        second_done >= first_done + Duration::from_millis(1400),
+        "the two runs overlapped: the first ended at {first_done:?}, the second at {second_done:?}"
+    );
+}

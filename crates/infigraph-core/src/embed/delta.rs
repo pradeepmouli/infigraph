@@ -295,7 +295,7 @@ pub fn write_delta(emb_path: &Path, delta: &Delta) -> Result<()> {
     }
     std::fs::rename(&tmp, &path).context("atomically replace embeddings delta")?;
     invalidate_delta_cache();
-    super::invalidate_embeddings_cache();
+    super::invalidate_embeddings_cache_for(emb_path);
     Ok(())
 }
 
@@ -392,13 +392,19 @@ pub fn delta_for(emb_path: &Path, binding: Option<BaseBinding>) -> Option<Delta>
         Ok(Some(delta)) if delta.binding == binding => Some(delta),
         Ok(_) => None,
         Err(e) => {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            // Once for each file: one process can read the vectors of
+            // several projects, and the second unreadable one is news too.
+            static WARNED: std::sync::Mutex<Vec<std::path::PathBuf>> =
+                std::sync::Mutex::new(Vec::new());
+            let delta = delta_path(emb_path);
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if !warned.contains(&delta) {
                 eprintln!(
-                    "warning: ignoring an unreadable embeddings delta ({e:#}); the next \
-                     embeddings update re-embeds what it held"
+                    "warning: ignoring an unreadable embeddings delta at {} ({e:#}); the next \
+                     embeddings update re-embeds what it held",
+                    delta.display()
                 );
+                warned.push(delta);
             }
             None
         }

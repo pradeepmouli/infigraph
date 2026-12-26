@@ -128,7 +128,7 @@ fn document_reads_fail_without_a_daemon() {
 
 /// The source must not hold `docs.kuzu` open between reads.
 ///
-/// `DocStore::open` takes the process-wide `DB_LOCK` and holds the guard for
+/// `DocStore::open` takes the store file's one turn in the process and holds it for
 /// the store's lifetime, so a source that kept one open for the daemon's
 /// lifetime would block the doc watcher's next `DocIndex::init()` forever --
 /// which is exactly what the first version of this did.
@@ -141,7 +141,7 @@ fn the_source_does_not_hold_the_store_open_between_reads() {
     let docs = infigraph_docs::daemon_source::daemon_row_source(root).unwrap();
     let svc = ReadService::start_with_sources(root, graph_source(root), Some(docs), 2).unwrap();
 
-    // Checked BEFORE any read: if the source holds DB_LOCK, a read blocks
+    // Checked BEFORE any read: if the source holds the store's turn, a read blocks
     // inside the service and the client waits on the socket forever, so
     // probing the lock first is what turns this into a clean failure
     // instead of a hung test.
@@ -155,7 +155,7 @@ fn the_source_does_not_hold_the_store_open_between_reads() {
     });
     let opened = rx
         .recv_timeout(std::time::Duration::from_secs(20))
-        .expect("opening a second DocStore blocked -- the source is holding DB_LOCK");
+        .expect("opening a second DocStore blocked -- the source is holding the store's turn");
     assert!(
         opened,
         "the doc watcher must still be able to open the store"
@@ -364,7 +364,7 @@ fn a_direct_read_of_a_project_without_a_store_creates_nothing() {
 // ── helpers ──────────────────────────────────────────────────────────
 
 /// Seed one document through the docs store's own open path, then drop it:
-/// `DocStore` holds the process-wide DB_LOCK, so it must be released before
+/// `DocStore` holds the store file's turn in the process, so it must be released before
 /// `daemon_row_source` opens its own.
 fn seed_one_document(root: &Path) {
     let path = root.join(".infigraph").join("docs.kuzu");

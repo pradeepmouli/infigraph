@@ -338,7 +338,20 @@ pub fn load_embeddings_cached(path: &Path) -> Result<Vec<(String, Vec<f32>)>> {
     Ok(data)
 }
 
-/// Invalidate the embeddings cache (call after save_embeddings or update_embeddings).
+/// Drop the cached vectors of `path`, after a write to it. The cache holds
+/// one file's vectors for the whole process, and one process can serve
+/// several projects: a write to one project's file is no reason to drop
+/// another's, which a reader would only load again.
+pub fn invalidate_embeddings_cache_for(path: &Path) {
+    let written = crate::project::canonicalize_lenient(path);
+    let removed = cache_lock()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_if(|cached| cached.path == written));
+    drop(removed);
+}
+
+/// Invalidate the embeddings cache, whichever file it holds.
 pub fn invalidate_embeddings_cache() {
     let removed = cache_lock().lock().ok().and_then(|mut guard| guard.take());
     drop(removed);
@@ -922,7 +935,7 @@ fn write_embeddings_file<'a>(
     // is folded in or superseded. Left behind (a crash right here), it names
     // a base that no longer exists and every reader passes over it.
     delta::remove_delta(path);
-    invalidate_embeddings_cache();
+    invalidate_embeddings_cache_for(path);
     Ok(())
 }
 
@@ -1680,7 +1693,7 @@ pub fn build_hnsw_index_with(
         embeddings,
     )?;
 
-    invalidate_hnsw_cache();
+    invalidate_hnsw_cache_for(index_path);
     Ok(n)
 }
 
@@ -1749,7 +1762,7 @@ fn sync_hnsw(
     embeddings_path: &Path,
     threshold: usize,
 ) -> HnswSync {
-    invalidate_hnsw_cache();
+    invalidate_hnsw_cache_for(index_path);
     if embeddings.len() < threshold {
         let _ = std::fs::remove_file(index_path.with_extension("meta"));
         let _ = std::fs::remove_file(index_path);
@@ -1909,7 +1922,18 @@ fn patch_hnsw_index(
     Ok(Patch::Patched)
 }
 
-/// Invalidate the HNSW cache.
+/// Drop the cached index at `index_path`, before or after a write to it.
+/// By file, for the reason [`invalidate_embeddings_cache_for`] gives.
+pub fn invalidate_hnsw_cache_for(index_path: &Path) {
+    let written = crate::project::canonicalize_lenient(index_path);
+    let removed = hnsw_cache_lock()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_if(|cached| cached.path == written));
+    drop(removed);
+}
+
+/// Invalidate the HNSW cache, whichever index it holds.
 pub fn invalidate_hnsw_cache() {
     let removed = hnsw_cache_lock()
         .lock()

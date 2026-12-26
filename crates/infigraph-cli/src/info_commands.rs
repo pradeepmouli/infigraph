@@ -799,6 +799,12 @@ impl Drop for StartedRoot {
         // start this root afresh, and its new mark must not be taken off by
         // this one's end.
         infigraph_core::daemon::lease::unmark_self_daemon(&self.root);
+        if self.served.host.is_some() {
+            // What a daemon of one worktree gives up by exiting, a host
+            // gives up here: it lives on, and may serve this root again.
+            infigraph_core::degraded::live::root_left(&self.root);
+            infigraph_core::daemon::fault::forget_own(&self.root.join(".infigraph"));
+        }
         self.served.remove(&self.root);
     }
 }
@@ -1040,7 +1046,10 @@ fn run_root(mut started: StartedRoot, debounce: u64) -> Result<()> {
     // coordinator, which lives in infigraph-core and knows nothing about
     // doc-watching (#155).
     let docs_control: std::sync::Arc<dyn infigraph_core::daemon::DocsHandle> =
-        std::sync::Arc::new(DocWatchHandle(std::sync::Arc::clone(&doc_watch)));
+        std::sync::Arc::new(DocWatchHandle(
+            std::sync::Arc::clone(&doc_watch),
+            infigraph_core::project::canonicalize_lenient(root),
+        ));
 
     let on_full_reindex: std::sync::Arc<infigraph_core::daemon::FullReindexCallback> =
         std::sync::Arc::new(
@@ -1316,7 +1325,12 @@ impl infigraph_docs::path_queue::DocSubmit for CoordinatorSubmit {
 }
 
 /// `cmd_daemon`'s doc-watch thread as the coordinator's `DocsHandle`.
-struct DocWatchHandle(std::sync::Arc<std::sync::Mutex<DocWatchThread>>);
+struct DocWatchHandle(
+    std::sync::Arc<std::sync::Mutex<DocWatchThread>>,
+    /// The root in its canonical spelling, for `is_busy`, which the
+    /// coordinator asks on every tick.
+    std::path::PathBuf,
+);
 
 impl infigraph_core::daemon::DocsHandle for DocWatchHandle {
     fn control(
@@ -1336,7 +1350,7 @@ impl infigraph_core::daemon::DocsHandle for DocWatchHandle {
     }
 
     fn is_busy(&self) -> bool {
-        infigraph_docs::watch::reindex_in_progress()
+        infigraph_docs::watch::reindex_in_progress_at(&self.1)
     }
     fn bind_submitter(
         &self,

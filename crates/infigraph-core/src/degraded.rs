@@ -747,6 +747,17 @@ pub mod live {
         }
     }
 
+    /// This process no longer serves `root`: nothing it reported or ruled
+    /// out for it stands. The module's premise is that nothing here outlives
+    /// the process that judged it; a daemon that hosts several worktrees
+    /// outlives its serving of one, and may serve it again, when it
+    /// re-registers, reopens and recomputes as a fresh process would.
+    pub fn root_left(root: &Path) {
+        let root = key(root);
+        lock().retain(|(of, _), _| *of != root);
+        judged_lock().retain(|(of, _)| *of != root);
+    }
+
     /// The mode with `mode_key` no longer holds for `root`.
     pub fn clear(root: &Path, mode_key: &str) {
         lock().remove(&(key(root), mode_key.to_string()));
@@ -1595,5 +1606,41 @@ mod tests {
             .find(|n| n.key == SCIP_UNKNOWN_LANGUAGE)
             .unwrap_or_else(|| panic!("no notice: {notices:?}"));
         assert!(notice.message.contains("`pyton`"), "{notice:?}");
+    }
+
+    /// A daemon that hosts several worktrees lets one go and may serve it
+    /// again: what it reported and ruled out for it does not carry over.
+    #[test]
+    fn a_root_this_process_no_longer_serves_keeps_no_notice() {
+        let left = Project::new();
+        left.embeddings(10);
+        let sidecar = left.root().join(".infigraph/embeddings.bin");
+        crate::embed::write_generation_marker(&sidecar, 3).unwrap();
+        live::note_embeddings_generation(left.root(), 7);
+        let stays = tempfile::tempdir().unwrap();
+        for root in [left.root(), stays.path()] {
+            live::set(
+                root,
+                DegradedMode::DocReadsUnavailable {
+                    reason: "r".to_string(),
+                },
+            );
+        }
+        assert_eq!(live::for_root(left.root()).len(), 2);
+        assert!(!live::judged_for(left.root()).is_empty());
+
+        live::root_left(left.root());
+
+        assert_eq!(live::for_root(left.root()), vec![], "a notice outlived it");
+        assert!(
+            live::judged_for(left.root()).is_empty(),
+            "a judgement outlived it"
+        );
+        assert_eq!(
+            live::for_root(stays.path()).len(),
+            1,
+            "another root lost its notice"
+        );
+        live::root_left(stays.path());
     }
 }

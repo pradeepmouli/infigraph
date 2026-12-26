@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -262,6 +262,10 @@ fn reindex_if_enabled(root: &Path, log_prefix: &str, trigger: &Trigger) -> Reind
     if !root.join(".infigraph").is_dir() || !infigraph_core::docs_switch::docs_enabled(root) {
         return Reindex::Done { wrote: false };
     }
+    // Another project's run in this process: as busy as this project's own.
+    let Some(_turn) = try_index_turn() else {
+        return Reindex::Busy;
+    };
     let _op = match infigraph_core::docs_switch::try_lock_docs_op(root) {
         Ok(Some(guard)) => guard,
         Ok(None) => return Reindex::Busy,
@@ -273,7 +277,7 @@ fn reindex_if_enabled(root: &Path, log_prefix: &str, trigger: &Trigger) -> Reind
     if !infigraph_core::docs_switch::docs_enabled(root) {
         return Reindex::Done { wrote: false };
     }
-    let _reindexing = ReindexGuard::enter();
+    let _reindexing = ReindexGuard::enter(root);
     REINDEX_RUNS.fetch_add(1, Ordering::SeqCst);
     let started = Instant::now();
     log(
@@ -391,28 +395,71 @@ fn directory_arrived(kind: &notify::EventKind) -> bool {
     )
 }
 
-/// Doc reindexes running in this process. The daemon counts one as work in
-/// flight, so its idle exit never cuts a reindex short (#203).
-static REINDEXING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// One documents index run at a time in a process. A run holds its store
+/// open with a buffer pool and a set of engine threads of its own, sized for
+/// one at a time; the store's own lock used to be the process's, which made
+/// that so by accident. Reads are not bound by this: a store that is only
+/// read is open for the length of a query.
+static INDEX_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Whether a doc reindex is running in this process right now.
-pub fn reindex_in_progress() -> bool {
-    REINDEXING.load(Ordering::SeqCst) > 0
+/// Wait for this process's turn to index documents. Taken before the
+/// project's docs lock, never under it: a project that waits here for
+/// another's run must not hold its own readers off meanwhile.
+pub(crate) fn index_turn() -> std::sync::MutexGuard<'static, ()> {
+    INDEX_TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Marks a doc reindex as running for as long as it is held.
-pub(crate) struct ReindexGuard;
+/// [`index_turn`] for a caller that comes back later instead of waiting.
+pub(crate) fn try_index_turn() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match INDEX_TURN.try_lock() {
+        Ok(turn) => Some(turn),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The projects whose documents are being reindexed in this process, once
+/// for each reindex. The daemon counts one as work in flight, so its idle
+/// exit never cuts a reindex short (#203). By project: a daemon that hosts
+/// several worktrees asks for each, and one worktree's reindex is not
+/// another's work.
+static REINDEXING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a doc reindex of `root` is running in this process right now.
+pub fn reindex_in_progress(root: &Path) -> bool {
+    reindex_in_progress_at(&infigraph_core::project::canonicalize_lenient(root))
+}
+
+/// [`reindex_in_progress`] for a root that is already in its canonical
+/// spelling, for a caller that asks several times a second.
+pub fn reindex_in_progress_at(canonical_root: &Path) -> bool {
+    REINDEXING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|root| root == canonical_root)
+}
+
+/// Marks a doc reindex of one project as running for as long as it is held.
+pub(crate) struct ReindexGuard(PathBuf);
 
 impl ReindexGuard {
-    pub(crate) fn enter() -> Self {
-        REINDEXING.fetch_add(1, Ordering::SeqCst);
-        ReindexGuard
+    pub(crate) fn enter(root: &Path) -> Self {
+        let root = infigraph_core::project::canonicalize_lenient(root);
+        REINDEXING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(root.clone());
+        ReindexGuard(root)
     }
 }
 
 impl Drop for ReindexGuard {
     fn drop(&mut self) {
-        REINDEXING.fetch_sub(1, Ordering::SeqCst);
+        let mut running = REINDEXING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = running.iter().position(|root| *root == self.0) {
+            running.swap_remove(at);
+        }
     }
 }
 
@@ -531,12 +578,31 @@ mod tests {
     /// idle exit waits for it.
     #[test]
     fn a_reindex_guard_marks_a_reindex_in_progress() {
-        assert!(!reindex_in_progress());
+        let root = Path::new("/a-reindex-guard-test/project");
+        assert!(!reindex_in_progress(root));
         {
-            let _guard = ReindexGuard::enter();
-            assert!(reindex_in_progress());
+            let _guard = ReindexGuard::enter(root);
+            assert!(reindex_in_progress(root));
         }
-        assert!(!reindex_in_progress());
+        assert!(!reindex_in_progress(root));
+    }
+
+    /// One process can serve several projects: a reindex of one is not work
+    /// in flight for another, and two of one are over only when both are.
+    #[test]
+    fn a_reindex_is_in_progress_for_its_own_project_only() {
+        let (mine, other) = (
+            Path::new("/a-reindex-guard-test/mine"),
+            Path::new("/a-reindex-guard-test/other"),
+        );
+        let first = ReindexGuard::enter(mine);
+        assert!(reindex_in_progress(mine));
+        assert!(!reindex_in_progress(other));
+        let second = ReindexGuard::enter(mine);
+        drop(first);
+        assert!(reindex_in_progress(mine));
+        drop(second);
+        assert!(!reindex_in_progress(mine));
     }
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -758,10 +824,10 @@ mod tests {
     /// This helper opens a second, independent `DocIndex`/`DocStore` handle
     /// against the same `docs.kuzu` while the daemon thread under test may
     /// concurrently be mid-`open`/`init`/`index`/`drop` on its own handle.
-    /// That's safe: `DocStore::open` (see `store.rs`) takes a process-wide
-    /// `static DB_LOCK: Mutex<()>` and holds the guard for the `DocStore`'s
-    /// whole lifetime, so two `DocStore::open` calls in this test binary
-    /// cannot run concurrently -- the second simply blocks on `Mutex::lock()`
+    /// That's safe: `DocStore::open` (see `store.rs`) takes the file's one
+    /// turn in the process (`OPEN_STORES`) and holds it for the `DocStore`'s
+    /// whole lifetime, so two `DocStore::open` calls on this file in this
+    /// test binary cannot run concurrently -- the second simply waits
     /// until the first is dropped, it does not error out. Since
     /// `DocIndex::init()`'s wipe-and-rebuild-on-failure path only triggers on
     /// an actual `Err` from `DocStore::open`, ordinary lock contention here
@@ -1474,7 +1540,7 @@ mod churn {
         let until = Instant::now() + Duration::from_secs(6);
         while Instant::now() < until {
             samples += 1;
-            if reindex_in_progress() {
+            if reindex_in_progress(&root) {
                 busy += 1;
             }
             std::thread::sleep(Duration::from_millis(10));

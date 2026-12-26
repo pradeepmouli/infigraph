@@ -45,9 +45,38 @@ pub fn docs(root: &Path, doc_search: DocSearchRequest) -> Result<Vec<DocSearchRe
 /// releases state sooner. External indexers can run for minutes and must not
 /// keep unused search data alive. Owned results and nonblocking cache locks
 /// protect any background operation still using its own data.
+///
+/// The caches are the process's, and a daemon that hosts several worktrees
+/// runs this for each of them: "the last client" is the last client of any
+/// of them. One worktree without clients used to empty the caches every
+/// second under another that was being searched.
 pub fn maintain_caches(liveness: &super::liveness::Liveness, timeout: Duration) -> usize {
     if liveness.reads_in_flight() {
         return 0;
     }
-    crate::search::service::maintain_caches(timeout, liveness.no_clients_or_reads())
+    crate::search::service::maintain_caches(timeout, process_has_no_clients_or_reads(liveness))
+}
+
+fn process_has_no_clients_or_reads(liveness: &super::liveness::Liveness) -> bool {
+    liveness.no_clients_or_reads() && super::liveness::other_coordinators_unused(liveness)
+}
+
+#[cfg(test)]
+mod cache_rule_tests {
+    use super::super::liveness::Liveness;
+    use super::process_has_no_clients_or_reads;
+
+    #[test]
+    fn a_coordinator_without_clients_does_not_speak_for_one_that_has_some() {
+        let unused = Liveness::of_coordinator();
+        let searched = Liveness::of_coordinator();
+        searched.lease_opened();
+        assert!(
+            !process_has_no_clients_or_reads(&unused),
+            "the caches would be emptied under the other coordinator's client"
+        );
+        // A coordinator with a client of its own never applies the rule.
+        assert!(!process_has_no_clients_or_reads(&searched));
+        searched.lease_closed();
+    }
 }

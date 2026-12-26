@@ -696,3 +696,51 @@ fn the_host_goes_when_its_last_worktree_stops_and_the_next_command_starts_anothe
     let next = daemon_pid(&repo.main).expect("a command started a daemon again");
     assert_ne!(next, host);
 }
+
+/// A daemon of one worktree takes its fault record with it when it exits: a
+/// record is live while its writer runs. A host lives on after it lets a
+/// worktree go, so it removes the record it wrote there; left, it would
+/// refuse that worktree's writes with no coordinator to clear it.
+#[test]
+fn a_host_that_lets_a_worktree_go_takes_its_fault_record_with_it() {
+    use infigraph_core::daemon::fault;
+    let repo = repo(true);
+    repo.run(&repo.main, &["index", "--no-embed"]);
+    repo.run(&repo.linked, &["index", "--no-embed"]);
+    let host = daemon_pid(&repo.main).expect("the main worktree has a daemon");
+    assert_eq!(daemon_pid(&repo.linked), Some(host));
+
+    // What the host's coordinator for the linked worktree would have
+    // written: a record that carries the host's own identity.
+    let written_by_the_host = fault::DaemonFault {
+        holder: infigraph_core::lockfile::read_holder(&infigraph_core::daemon::host::lock_path(
+            &repo.place(),
+        ))
+        .expect("the host's lock names it"),
+        class: fault::FaultClass::GrowthRefused,
+        error: "a write was refused".to_string(),
+        since: 1,
+    };
+    let dir = repo.linked.join(".infigraph");
+    std::fs::write(
+        fault::fault_path(&dir),
+        serde_json::to_string(&written_by_the_host).unwrap(),
+    )
+    .unwrap();
+    assert!(fault::live_fault(&dir).is_some(), "the record is not live");
+
+    let said = repo.run(&repo.linked, &["daemon-stop", "--wait"]);
+    assert!(alive(host), "the stop ended the host:\n{said}");
+    assert!(
+        fault::live_fault(&dir).is_none(),
+        "the fault of a worktree the host let go still reads as live"
+    );
+    // Removed because the worktree was let go, not by a write that went
+    // through meanwhile: the host says which.
+    let log = std::fs::read_to_string(repo.place().join("daemon.log"))
+        .expect("the host kept a log beside the graph");
+    assert!(
+        log.contains("forgot the GrowthRefused fault"),
+        "the record went some other way:\n{log}"
+    );
+}

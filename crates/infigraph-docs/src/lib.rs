@@ -179,7 +179,8 @@ impl DocIndex {
         // removed (`daemon::lifecycle`), so it falls through to the local
         // `DocStore` below and never routes into its own read service --
         // which would deadlock, since indexing reads through a store it is
-        // holding and `DocStore::open` takes the process-wide `DB_LOCK`.
+        // holding and `DocStore::open` waits for that file's one turn in the
+        // process (`OPEN_STORES`).
         if infigraph_core::daemon_backend_selected() {
             // Same hard requirement the code graph has: with reads routed,
             // no daemon means no document reads at all. Start one (or fail
@@ -289,8 +290,8 @@ impl DocIndex {
         let _ = std::fs::remove_file(tg_dir.join("docs_embeddings.bin"));
         let _ = std::fs::remove_file(tg_dir.join("docs_hnsw_index.usearch"));
         let _ = std::fs::remove_file(tg_dir.join("docs_hnsw_index.meta"));
-        infigraph_core::embed::invalidate_embeddings_cache();
-        infigraph_core::embed::invalidate_hnsw_cache();
+        infigraph_core::embed::invalidate_embeddings_cache_for(&tg_dir.join("docs_embeddings.bin"));
+        infigraph_core::embed::invalidate_hnsw_cache_for(&tg_dir.join("docs_hnsw_index.usearch"));
         Ok(())
     }
 

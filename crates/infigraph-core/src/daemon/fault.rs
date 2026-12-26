@@ -188,6 +188,30 @@ pub fn clear(infigraph_dir: &Path, only: Option<FaultClass>) {
     }
 }
 
+/// Remove a record this process wrote, because it no longer serves the
+/// project: the coordinator that latched the fault has gone, and its process
+/// has not. A record is live while its writer runs, which for a daemon of
+/// one project is while anything could clear it. A daemon that hosts
+/// several worktrees outlives the coordinator of one it lets go, and the
+/// record would go on refusing that worktree's writes with nothing left to
+/// clear it. The next coordinator there finds the fault again if it holds.
+pub fn forget_own(infigraph_dir: &Path) {
+    let path = fault_path(infigraph_dir);
+    let Some(fault) = read(&path) else {
+        return;
+    };
+    if fault.holder.pid != std::process::id() {
+        return;
+    }
+    if std::fs::remove_file(&path).is_ok() {
+        eprintln!(
+            "[daemon] forgot the {:?} fault of {}: this process no longer serves it",
+            fault.class,
+            infigraph_dir.display()
+        );
+    }
+}
+
 /// The fault the running daemon has latched, if any. A record whose writer
 /// has exited is stale and ignored.
 pub fn live_fault(infigraph_dir: &Path) -> Option<DaemonFault> {
@@ -352,6 +376,35 @@ mod tests {
             FaultClass::of_open_failure(&anyhow::anyhow!("Corrupted wal file")),
             Some(FaultClass::OpenFailed)
         );
+    }
+
+    /// A daemon that hosts several worktrees lets one go and lives on: the
+    /// fault its coordinator latched there has nobody left to clear it.
+    #[test]
+    fn a_fault_this_process_wrote_is_forgotten_when_it_lets_the_project_go() {
+        let dir = tempfile::tempdir().unwrap();
+        record(dir.path(), FaultClass::DiskFull, "no space left");
+        assert!(live_fault(dir.path()).is_some());
+
+        forget_own(dir.path());
+        assert!(live_fault(dir.path()).is_none());
+        assert!(!fault_path(dir.path()).exists());
+
+        // Another process's record is not this one's to remove.
+        let mut theirs = DaemonFault {
+            holder: LockInfo::current("daemon"),
+            class: FaultClass::DiskFull,
+            error: "no space left".into(),
+            since: 1,
+        };
+        theirs.holder.pid = std::process::id() + 1;
+        std::fs::write(
+            fault_path(dir.path()),
+            serde_json::to_string(&theirs).unwrap(),
+        )
+        .unwrap();
+        forget_own(dir.path());
+        assert!(fault_path(dir.path()).exists());
     }
 
     #[test]

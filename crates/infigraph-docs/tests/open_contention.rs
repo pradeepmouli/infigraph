@@ -5,8 +5,8 @@
 //! exists. `watch_daemon_docs`'s `cmd_watch_daemon_also_indexes_docs_without_restart`
 //! failed on macOS CI when its own direct open landed in one of those
 //! windows and was refused with "docs.kuzu is locked by another infigraph
-//! process". The holder has to be another process: within one, `DB_LOCK`
-//! serialises every open before lbug's file lock is ever reached.
+//! process". The holder has to be another process: within one, the file's turn
+//! (`OPEN_STORES`) serialises every open before lbug's file lock is ever reached.
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};

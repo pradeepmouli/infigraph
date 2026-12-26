@@ -22,7 +22,7 @@ use crate::store::DocStore;
 /// everything it wrote is committed by the time it lets go.
 ///
 /// Holding one open here instead would deadlock the daemon. `DocStore::open`
-/// takes the process-wide `DB_LOCK` and holds the guard for the store's
+/// takes the store file's one turn in the process and holds it for the store's
 /// lifetime, so a store kept for the daemon's lifetime would block the doc
 /// watcher's next `DocIndex::init()` forever.
 ///
