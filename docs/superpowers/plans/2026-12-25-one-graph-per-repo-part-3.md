@@ -313,6 +313,34 @@ Rulings, each with what it costs if wrong:
 
 *C1.4, what is still one per process.* The docs `DB_LOCK` and `REINDEXING`, the search `BUILD`, the cache sweeps driven by one root's idleness, the last-run registry, the warn-once flags.
 
+**Step C1.1 as built (2026-12-26).** Branch `feat/shared-daemon`, on `feat/shared-place`. Nothing a user runs changes yet: a coordinator still refuses a shared place unless its process said `place::this_process_hosts_roots()`, and only tests say it. The tests are `tests/shared_coordinators.rs` (two real coordinators, each with its read endpoint, in one test process on a repository with a linked worktree) and unit tests beside the code.
+
+What the coordinator does on a graph its repository's worktrees share:
+
+- **Paths.** The graph, its lock, the recovery marker and the size and compaction baselines are found at the place (`store_dir`, `graph_path`). Faults, the dirty set, the stop sentinel, the logs and the vectors stay under the checkout's `.infigraph`.
+- **`index.lock`.** Asked for with no wait, at all four sites (`index_lock_wait`). The holder is as a rule another coordinator of the same process, and a loop parked on the lock answers no control request and sees no stop. Work stays queued for the next tick. After a drain the lock is left free for one tick (`yields_turn`), since the others ask once a tick and a coordinator that took it again in the pass that released it would keep them out.
+- **Full reindex.** `rebuild_view_in_place`: the worktree's view is emptied and filled again in the same file (`CodeIndex::empty_view_in_shared_graph`, then `index`). Nothing is built aside and nothing is swapped. Whether a rebuild is in place is decided once, when it starts, and carried to where it lands (`in_place`).
+- **Rebuilds the daemon queues by itself.** None on a shared graph: compaction and the legacy sweep are skipped, outdated ids keep their degraded notice, and the recovery marker is looked at without the side effects of asking whether a rebuild is wanted. For the marker each coordinator scans its own worktree once (`mark_whole_project`) and the marker stays.
+- **Letting go of the handle.** One `Database` per file per process means every coordinator holds the same store. A coordinator that drops its handle for cause marks the store (`GraphStore::retire`); the others drop theirs at their next tick or before their next read or write (`open_watch_db`), `graph/shared.rs` hands a retired store to nobody, and an open that meets one is refused at once (`shared::HeldRetired`, classed with the refused opens: no retry, no fault, no backoff). An idle drop for memory, and the reopen Windows does on every call, mark nothing (`HeldPrism::release`).
+- **Idle fold.** Taken only with `index.lock`, asked for with no wait.
+- **Reads.** `Search` in the read service uses the root's view and that view's change count. A status reply lists the root's own notices.
+- **A client's view.** `scope::view_scope_behind(exec, root)` reads the `View` table through the daemon. `graph/observe.rs` and `DaemonKuzuBackend` use it in place of `sole_scope_behind`. Only a graph that says it has no such table is taken to hold one view; a list that could not be read is "could not ask". On "could not ask" with no earlier answer, a root whose repository may share (`place::sharing_may_apply`) gets an error where it used to read view 0 by id (`scope_when_unasked`).
+
+Rulings, each with what it costs if wrong:
+
+- Ruling: no cap on the files of one drain. The plan said 100. The queue's waiters and its whole-project flag are not divisible by path, so a cap is its own change. Cost: one worktree's large drain (a branch switch) keeps the other worktrees' writes waiting for its length; their reads and control requests are answered meanwhile.
+- Ruling: a full reindex in place shows the worktree a partly filled view while it runs, and vector search of that worktree returns less until the daemon has brought the vectors in line afterward. A graph of one checkout is read whole until the swap. Cost: wrong-looking answers in one worktree for the length of its own full reindex. A rebuild that keeps the old rows readable is step D's.
+- Ruling: a full reindex in place that fails queues a scan of the whole worktree, and a daemon killed half way is brought up to date by the scan every coordinator makes when it starts. Neither is tested here: nothing in the tests makes a refill fail half way. Cost: a partial view until the next scan if that reasoning has a hole.
+- Ruling: rows from `infigraph ingest` are not carried across a full reindex in place (they are in no source file, and the carry reads the graph's one view). Same as step C0's ruling for the command line. Cost: ingested rows of that worktree are gone after its full reindex until ingested again. Step D.
+- Ruling: the recovery marker on a shared graph is never cleared by a coordinator. Cost: every start of a host scans every served worktree once until step D's rebuild clears it.
+- Ruling: a coordinator whose store was retired while another coordinator's long task holds it (a full reindex in place) stays without a handle until that task ends; its reads are answered "not ready" meanwhile. Cost: one worktree unreadable for the length of another's full reindex, after a failure that is itself rare.
+- Ruling: `view_scope_behind` costs a routed client one more query every ten seconds, and an observer (`doctor`, `ps`) one more per call, with the setting on or off. Cost: measured below.
+- Ruling: a store with one view that is not view 0 is now read by a routed client in that view, where it was read in view 0. Direct readers already did. This changes an answer with the setting off only for a graph in that shape, which nothing but step A's copy-a-view call makes.
+
+Not tested, and said so in the PR: a retire across two running coordinators (the protocol is tested on two handles by hand), the lock given up for a tick, the fold taking its turn, a busy view registration (`views::view_unsettled`), SCIP import on a shared graph, and anything on Windows.
+
+Left for the later parts, found by the review of this one: an endpoint still answers text that names any view (C1.2); the process-wide caches are keyed by path and answer rightly but their idle sweeps follow one root (C1.4); each coordinator logs growth of the one file against its own work; a SCIP import or full reindex takes and gives back a machine-wide slot every tick while another worktree holds the lock.
+
 Why not one coordinator holding a map of roots, as first written: it rewrites the whole of `run_write_coordinator` and every client's way of finding a daemon, to arrive at the same process. One coordinator per root changes what is shared and leaves the rest.
 
 **Step D:** `worktree init` copies a view; `worktree clean` clears one; `index --full` in place; whatever replaces the graph file restores every view; growth per store; `doctor`, `ps`, `gc`, `verify`.
