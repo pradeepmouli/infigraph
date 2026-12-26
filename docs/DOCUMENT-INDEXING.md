@@ -314,7 +314,7 @@ Applied idempotently via `CREATE ... IF NOT EXISTS` in `init_schema` (`store.rs:
 
 ### Concurrency
 
-A global `DB_LOCK` (`store.rs:64`) mutex serializes all write access — required by Kùzu's single-writer constraint.
+Each store file has one open `DocStore` at a time in a process (`OPEN_STORES` in `store.rs`), which Kùzu's one-database-per-file constraint requires, and a process runs one documents index at a time (`INDEX_TURN` in `watch.rs`). Stores of different projects can be read side by side.
 
 ### Key methods
 

@@ -57,6 +57,15 @@ impl<T> IdleCache<T> {
         self.value.take()
     }
 
+    /// [`Self::take`] the entry only if it is the one `matches` names.
+    pub fn take_if(&mut self, matches: impl FnOnce(&T) -> bool) -> Option<T> {
+        if self.value.as_ref().is_some_and(matches) {
+            self.value.take()
+        } else {
+            None
+        }
+    }
+
     fn take_if_idle(&mut self, now: Instant, timeout: Duration) -> Option<T> {
         if timeout.is_zero() || now.saturating_duration_since(self.last_used) < timeout {
             return None;
@@ -99,6 +108,24 @@ fn release<T>(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// A write to one file drops that file's entry, not whatever the one
+    /// slot holds: the slot is the process's, and may hold another project's.
+    #[test]
+    fn take_if_takes_only_the_entry_it_names() {
+        let mut cache = IdleCache::default();
+        cache.insert("a/embeddings.bin");
+        assert_eq!(cache.take_if(|held| *held == "b/embeddings.bin"), None);
+        assert_eq!(
+            cache.get_if(|held| *held == "a/embeddings.bin"),
+            Some(&"a/embeddings.bin")
+        );
+        assert_eq!(
+            cache.take_if(|held| *held == "a/embeddings.bin"),
+            Some("a/embeddings.bin")
+        );
+        assert_eq!(cache.take_if(|_| true), None);
+    }
 
     #[test]
     fn expires_at_the_idle_boundary_and_repopulates() {

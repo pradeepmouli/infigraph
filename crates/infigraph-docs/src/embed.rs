@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use infigraph_core::embed::{
-    doc_embedder, embed_in_batches, invalidate_embeddings_cache, load_embeddings,
+    doc_embedder, embed_in_batches, invalidate_embeddings_cache_for, load_embeddings,
     read_unembedded_count, record_unchanged_generation, save_embeddings, sync_hnsw_index_delta,
     write_unembedded_count, EmbStamp, EmbedProvider, HnswDelta, HnswSync,
 };
@@ -240,7 +240,7 @@ pub(crate) fn update_doc_embeddings_with(
         None
     };
 
-    invalidate_embeddings_cache();
+    invalidate_embeddings_cache_for(&emb_path);
     Ok((
         DocEmbedOutcome {
             stored: count,

@@ -9,7 +9,7 @@
 //! back into its own read service -- which matters more here than on the
 //! graph side, because `DocIndex` reads through a store it is *holding*
 //! (`get_doc_hashes` during indexing), and a self-call would block on the
-//! process-wide `DB_LOCK`.
+//! store file's one turn in the process (`OPEN_STORES`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

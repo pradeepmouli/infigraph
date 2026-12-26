@@ -47,7 +47,7 @@ impl std::error::Error for DocsNotIndexed {}
 /// `.infigraph/docs-op.lock`. Exclusive for every operation that may create
 /// or delete the document store: the doc watcher's reindex, `index-docs`,
 /// `clean-docs`. Shared for every operation that needs the store to exist
-/// and stay: reads. `DocStore`'s `DB_LOCK` serializes opens within one
+/// and stay: reads. `DocStore` serializes opens of one store file within one
 /// process only, and `DocIndex::clean` takes no lock at all, so without this
 /// a `clean-docs` in the CLI could delete the store under the daemon's
 /// watcher, whose next open would bring it back.

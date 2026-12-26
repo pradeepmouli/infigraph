@@ -20,6 +20,7 @@ use crate::DocIndex;
 /// would route, and a routed store cannot write.
 pub fn index_docs(root: &Path, full: bool) -> Result<DocIndexStats> {
     docs_switch::ensure_switchable_root(root)?;
+    let _turn = crate::watch::index_turn();
     let _op = docs_switch::lock_docs_op(root, docs_switch::DOCS_OP_WAIT)?;
     // Recorded under the lock, not before it: a `clean-docs` that got the
     // lock first has already turned the switch off and deleted the store,
@@ -27,7 +28,7 @@ pub fn index_docs(root: &Path, full: bool) -> Result<DocIndexStats> {
     docs_switch::set_docs_enabled(root, true)?;
     // Work in flight for the daemon's idle exit (#203), like a watcher's
     // reindex.
-    let _busy = crate::watch::ReindexGuard::enter();
+    let _busy = crate::watch::ReindexGuard::enter(root);
     crate::watch::pad_for_test();
     let mut idx = DocIndex::open(root)?;
     let result = if full {
@@ -67,12 +68,13 @@ pub fn index_doc_paths(
     if !root.join(".infigraph").is_dir() || !docs_switch::docs_enabled(root) {
         return Ok(0);
     }
+    let _turn = crate::watch::index_turn();
     let _op = docs_switch::lock_docs_op(root, docs_switch::DOCS_OP_WAIT)?;
     if !docs_switch::docs_enabled(root) {
         return Ok(0);
     }
     // Work in flight for the daemon's idle exit (#203).
-    let _busy = crate::watch::ReindexGuard::enter();
+    let _busy = crate::watch::ReindexGuard::enter(root);
     crate::watch::pad_for_test();
     let mut idx = DocIndex::open(root)?;
     idx.init()?;
@@ -135,7 +137,7 @@ pub fn ack_docs(
     if !docs_switch::docs_indexed(root) {
         return Err(docs_switch::DocsNotIndexed.into());
     }
-    let _busy = crate::watch::ReindexGuard::enter();
+    let _busy = crate::watch::ReindexGuard::enter(root);
     let mut idx = DocIndex::open(root)?;
     idx.init_inner(false)?;
     idx.store()

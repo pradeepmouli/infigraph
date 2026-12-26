@@ -134,32 +134,122 @@ const CREATE_SCHEMA: &[&str] = &[
 
 pub struct DocStore {
     db: Database,
-    _db_guard: std::sync::MutexGuard<'static, ()>,
     /// Cross-process identity lock on `<db>.lock` (`docs.kuzu.lock`), held
     /// for the store's lifetime so a crashed holder is identifiable by its
     /// stale payload -- the signal `unclean_shutdown_wal_holder` needs to
     /// refuse a WAL replay that would crash the process (R3.1.3 / #93).
     /// Best-effort: `None` when another live process already holds it, in
     /// which case Kuzu's own file lock remains the arbiter exactly as
-    /// before this field existed.
+    /// before this field existed. Declared before the turn below, so it is
+    /// released first: the next store of this file in this process then
+    /// finds the lock free and records its own identity in it.
     _write_lock: Option<infigraph_core::lockfile::LockFile>,
+    /// This file's one turn in the process. Last, so the database is closed
+    /// and the identity lock released before another open goes ahead.
+    _db_guard: OpenStore,
 }
 
-static DB_LOCK: Mutex<()> = Mutex::new(());
+/// One open [`DocStore`] per store file in a process: a second `Database`
+/// on a file this process already has open is refused by the engine, and was
+/// never safe. Keyed by the file, so the stores of different projects, which
+/// one process can serve side by side, do not wait for each other; one lock
+/// for the whole process made a reindex in one project hold up every read
+/// and the start of every other.
+static OPEN_STORES: Mutex<Vec<StoreTurns>> = Mutex::new(Vec::new());
+
+/// One store file's gate, and how many guards hold or wait for it. Counted
+/// under [`OPEN_STORES`]' own lock, so the last one to go removes the entry
+/// and no entry is removed under anyone.
+struct StoreTurns {
+    path: std::path::PathBuf,
+    gate: Arc<StoreGate>,
+    users: usize,
+}
+
+#[derive(Default)]
+struct StoreGate {
+    open: Mutex<bool>,
+    closed: std::sync::Condvar,
+}
+
+/// The turn at one store file, held for the store's life.
+struct OpenStore {
+    path: std::path::PathBuf,
+    gate: Arc<StoreGate>,
+}
+
+impl OpenStore {
+    /// Wait for `path`'s store to be closed in this process, and take the
+    /// turn. Guards nothing but exclusivity, so no lock here is poisoned by
+    /// a panic while a store was open: treating that as an open failure used
+    /// to cascade into a wiped docs store (#144).
+    fn wait_for(path: &Path) -> Self {
+        let path = infigraph_core::project::canonicalize_lenient(path);
+        let gate = {
+            let mut stores = OPEN_STORES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match stores.iter_mut().find(|turns| turns.path == path) {
+                Some(turns) => {
+                    turns.users += 1;
+                    Arc::clone(&turns.gate)
+                }
+                None => {
+                    let gate = Arc::new(StoreGate::default());
+                    stores.push(StoreTurns {
+                        path: path.clone(),
+                        gate: Arc::clone(&gate),
+                        users: 1,
+                    });
+                    gate
+                }
+            }
+        };
+        let mut open = gate
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *open {
+            open = gate
+                .closed
+                .wait(open)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *open = true;
+        drop(open);
+        Self { path, gate }
+    }
+}
+
+impl Drop for OpenStore {
+    fn drop(&mut self) {
+        *self
+            .gate
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.gate.closed.notify_one();
+        // Forget a file nobody holds or waits for.
+        let mut stores = OPEN_STORES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = stores.iter().position(|turns| turns.path == self.path) {
+            stores[at].users -= 1;
+            if stores[at].users == 0 {
+                stores.swap_remove(at);
+            }
+        }
+    }
+}
 
 impl DocStore {
     pub fn open(path: &Path) -> Result<Self> {
-        // The mutex guards nothing but exclusivity, so a panic while a
-        // store was open leaves no invalid state behind it. Treating the
-        // poison as an open failure used to cascade: every later open in the
-        // process failed, and `DocIndex::init` read that failure as
-        // corruption and wiped the docs store (#144).
-        let guard = DB_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The parent first: the turn is keyed by the file's real path,
+        // which has one spelling only once its directory exists.
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let guard = OpenStore::wait_for(path);
         // Preflight: a truncated/corrupt file can abort or segfault inside
         // `Database::new` before any `Result` exists. Reject it here so
         // `DocIndex::init`'s wipe-and-rebuild recovery runs instead.
@@ -198,8 +288,8 @@ impl DocStore {
         .map_err(|e| anyhow::anyhow!("failed to open docs kuzu db: {e}"))?;
         let store = Self {
             db,
-            _db_guard: guard,
             _write_lock: write_lock,
+            _db_guard: guard,
         };
         store.init_schema()?;
         Ok(store)
@@ -1020,6 +1110,142 @@ pub(crate) fn parse_string_list(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One process can serve several worktrees, each with a document store
+    /// of its own: a store that is open, for as long as a reindex takes,
+    /// must not keep another worktree's store from opening.
+    #[test]
+    fn two_stores_at_different_paths_are_open_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DocStore::open(&dir.path().join("a").join("docs.kuzu")).unwrap();
+
+        let other = dir.path().join("b").join("docs.kuzu");
+        let (opened_tx, opened) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            let second = DocStore::open(&other).map(|_| ());
+            let _ = opened_tx.send(second.map_err(|e| format!("{e:#}")));
+        });
+        let second = opened.recv_timeout(std::time::Duration::from_secs(20));
+        drop(first);
+        opener.join().unwrap();
+        assert_eq!(
+            second,
+            Ok(Ok(())),
+            "the second store waited for the first to close"
+        );
+    }
+
+    /// The one thing the lock was for: a file has one open store in a
+    /// process, however its path is spelled.
+    #[test]
+    fn a_second_open_of_one_store_waits_for_the_first_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        let path = dir.path().join("a").join("docs.kuzu");
+        let first = DocStore::open(&path).unwrap();
+
+        let spelled_otherwise = dir.path().join("a").join("..").join("a").join("docs.kuzu");
+        let (opened_tx, opened) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            let second = DocStore::open(&spelled_otherwise).map(|_| ());
+            let _ = opened_tx.send(second.map_err(|e| format!("{e:#}")));
+        });
+        assert!(
+            opened
+                .recv_timeout(std::time::Duration::from_millis(700))
+                .is_err(),
+            "a second store was opened on a file that was already open"
+        );
+        drop(first);
+        assert_eq!(
+            opened.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(Ok(())),
+            "the second open never went ahead once the first store closed"
+        );
+        opener.join().unwrap();
+    }
+
+    /// A file stays listed while anyone holds or waits for it: forgotten
+    /// under a waiter, the next open would make a turn of its own and put a
+    /// second store on the file.
+    #[test]
+    fn a_third_open_waits_while_the_second_holds_the_store() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs.kuzu");
+        let first = DocStore::open(&path).unwrap();
+
+        let (second_open_tx, second_open) = mpsc::channel();
+        let (let_go_tx, let_go) = mpsc::channel::<()>();
+        let second = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let store = DocStore::open(&path).unwrap();
+                second_open_tx.send(()).unwrap();
+                let _ = let_go.recv();
+                drop(store);
+            })
+        };
+        // The second is waiting when the first closes.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(first);
+        second_open
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the second open never got its turn");
+
+        let (third_open_tx, third_open) = mpsc::channel();
+        let third = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let opened = DocStore::open(&path).map(|_| ());
+                let _ = third_open_tx.send(opened.map_err(|e| format!("{e:#}")));
+            })
+        };
+        assert!(
+            third_open.recv_timeout(Duration::from_millis(700)).is_err(),
+            "a third open went ahead while the second held the store"
+        );
+        let_go_tx.send(()).unwrap();
+        assert_eq!(
+            third_open.recv_timeout(Duration::from_secs(20)),
+            Ok(Ok(())),
+            "the third open never went ahead once the second closed"
+        );
+        second.join().unwrap();
+        third.join().unwrap();
+    }
+
+    /// An open that fails gives its turn back, and a file nobody holds or
+    /// waits for is forgotten.
+    #[test]
+    fn a_failed_open_gives_its_turn_back_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docs.kuzu");
+        std::fs::write(&path, b"garbage, way below one page").unwrap();
+        assert!(DocStore::open(&path).is_err());
+        // A second try is refused the same way, not left waiting for a turn
+        // the first never gave back.
+        let again = path.clone();
+        let (tried_tx, tried) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            let _ = tried_tx.send(DocStore::open(&again).is_err());
+        });
+        assert_eq!(
+            tried.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(true)
+        );
+        opener.join().unwrap();
+
+        let real = infigraph_core::project::canonicalize_lenient(&path);
+        let stores = OPEN_STORES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !stores.iter().any(|turns| turns.path == real),
+            "a file nobody holds is still listed"
+        );
+    }
 
     #[test]
     fn open_truncated_docs_db_file_returns_err() {

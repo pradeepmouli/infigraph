@@ -1111,7 +1111,16 @@ where
     // when its socket file is removed (#187).
     // #38: who still needs this daemon. Owned here, not by the service, so a
     // #187 rebind keeps counting into the same place.
-    let liveness = Arc::new(liveness::Liveness::new());
+    let liveness = liveness::Liveness::of_coordinator();
+    // The process stops counting this coordinator's clients when it returns,
+    // whoever still holds the record.
+    struct Returned(Arc<liveness::Liveness>);
+    impl Drop for Returned {
+        fn drop(&mut self) {
+            self.0.coordinator_returned();
+        }
+    }
+    let _returned = Returned(liveness.clone());
     let idle = daemon_idle_settings(root);
     // #155: what `Status` reads, and the channel `Control` reaches this loop
     // through. Owned here, like `liveness`, so a #187 rebind keeps it.

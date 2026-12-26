@@ -418,6 +418,33 @@ Rulings: a restart in one worktree stops every worktree of the repository for a 
 
 Not tested: a coordinator whose own endpoint is out of reach while its lock is held (the request to the host is tested by asking it directly, and through a worktree whose lock file was removed), a wedged coordinator, a real documents reindex that outlasts a stop (the wait is tested with a stand-in), a restart during another worktree's long write, Windows and macOS.
 
+**Step C1.4 as built (2026-12-26).** Branch `feat/shared-statics`, on `feat/shared-stop`. What a daemon keeps once per process and that assumed one project. A reader mapped every process-wide static of the four crates against a host that runs a coordinator, a documents watcher and read workers for several worktrees; this part fixes the ones that hurt and names the rest.
+
+Fixed:
+
+- *One open documents store per file, not per process.* `DocStore::open` took one lock for the whole process and held it for the store's life, which is the length of a reindex. In a host each worktree has a documents store of its own, so one worktree's reindex held up every document read of every other, a worktree's start (the documents open comes before its endpoint binds), and, through the read workers that were blocked, its code reads and its stop. The turn is now by store file (`OPEN_STORES`): what the lock was for, one `Database` per file in a process, still holds, however the path is spelled.
+- *One documents index at a time in a process, as before, and now on purpose.* The old lock also bounded a process to one documents `Database`, each with a buffer pool and engine threads sized for one run at a time, and documents writes take no slot of the heavy-job gate. So index runs of different projects take turns (`INDEX_TURN`), taken before the project's own docs lock: a project that waits its turn does not turn its own readers away meanwhile. Reads are not bound by it, and several stores can be open for reading at once, each for the length of a query.
+- *The last-client rule is about the process.* Every coordinator ran the cache sweep each second, and one whose own worktree had no client and no read emptied the search and vector caches for everyone. The caches are emptied on that rule only when no coordinator of the process has a client or a read (`liveness::other_coordinators_unused`). The idle timeout, which goes by each entry's own last use, is as it was.
+- *A documents reindex is work in flight for its own worktree.* The counter is by project (`reindex_in_progress(root)`), so one worktree's reindex no longer puts off another's idle exit or shows in its status.
+- *What a daemon of one worktree gives up by exiting, a host gives up when it lets a worktree go.* Its live notices and judgements (`degraded::live::root_left`), so a worktree served again starts with none, as it would in a fresh process; and a fault record this process wrote there (`fault::forget_own`), which read as live for as long as the host ran and went on refusing the worktree's writes with no coordinator left to clear it. The next coordinator finds the fault again if it still holds.
+- *A write drops its own file's cached vectors.* Every vector write emptied the one-slot vector and index caches whoever's they were, so an agent editing in one worktree made every search in another reload its vectors: the fault the last-client rule had, by another route. The writers in the core and the documents indexer now name the file (`invalidate_embeddings_cache_for`, `invalidate_hnsw_cache_for`); the group commands still empty the slot.
+- *A coordinator that has returned is no longer asked*, whoever still holds its record, and dead records are pruned when one is added, so a process that starts watchers and never sweeps does not collect them.
+- *An unreadable vector delta is warned about once for each file*, with the file named, where it was once for the process.
+
+Left as they are, each by a ruling:
+
+- *The search, vector, index and delta caches hold one entry each*, and the search build is one at a time for the process. Worktrees searched in turn evict each other and wait for each other's build. The answers are right (each entry is checked against its own key). One entry is a bound on memory: a slot for each worktree multiplies the largest things the daemon holds, and two builds at once double its peak. This wants a budget across worktrees, not a map, and is left for the step after the daemon step.
+- *The last-run registry is not keyed by project*: runs of two worktrees at once mark each other as overlapping, and a note from a thread with no run of its own goes to every run. Diagnostics only.
+- *The write-phase slot is one*, so a crash note can name a phase of another worktree. Diagnostics only.
+- *The settings and ignore-rule warnings are once per message*: the same bad value in two worktrees is warned about once, in the one log they share.
+- *A combined-group refresh asked for while one runs is dropped*; several worktrees in one group make that likelier than before. The next documents change in the group refreshes it.
+- *A failed first load of the documents embedder* makes every worktree use the fallback until the host exits, as it does for one project until its daemon exits.
+- *The host keeps the environment and the debounce of whoever started it*, each coordinator's memory watchdog measures the whole process, and a worktree served again by the same host does not reclaim the SCIP scratch files that carry the host's own pid until the periodic sweep of that scratch.
+
+Also left: commands queued for a worktree's watcher stay queued across a let-go and a re-serve, in order, and the lock probes keep one open descriptor for each path probed for the life of the process.
+
+Not tested: the documents store lock end to end through a host (the turn is tested on the store, the rule on the sweep's decision), the call of the sweep with that decision, the call that drops a let-go worktree's notices (the drop itself is), which file each writer names when it drops cached vectors, two worktrees indexing documents under load, Windows and macOS.
+
 ## What this plan does not decide
 
 1. Whether `View` holds the worktree's `HEAD`. Step D needs the nearest ancestor; it can ask git for each registered root when a view is added, and nothing is stored until that proves slow.
