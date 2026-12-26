@@ -762,11 +762,15 @@ pub fn open_failure_is_not_corruption(err: &anyhow::Error) -> bool {
 /// newer build wrote ([`refuse_newer_schema`]), or a store of several views met by a
 /// caller that names none (`views::SeveralViews`), or a root that has no view in a
 /// graph worktrees share and gets none from this open (`views::is_view_refusal`).
+/// Or a graph this process still has open on a handle that is being let go
+/// (`shared::HeldRetired`): the answer does change, but only once other threads of this
+/// process have acted, so the caller comes back to it and nothing waits here.
 /// Never retried, since the answer cannot change, and never recovered from, since
 /// nothing is wrong with the file.
 pub fn is_refused_open(err: &anyhow::Error) -> bool {
     super::views::is_several_views(err)
         || super::views::is_view_refusal(err)
+        || super::shared::is_held_retired(err)
         || err
             .chain()
             .any(|e| e.to_string().contains(NEWER_SCHEMA_REFUSAL))
@@ -953,6 +957,9 @@ pub struct GraphStore {
     /// Why a `CHECKPOINT` on this `Database` failed, once one has (#166).
     /// Latched for the handle's lifetime: see [`FoldError::Disabled`].
     fold_failure: std::sync::OnceLock<String>,
+    /// Set by a holder that found this handle must not be used again, for
+    /// the others that hold it: see [`GraphStore::retire`].
+    retired: std::sync::atomic::AtomicBool,
     /// No checkpoint runs while another statement executes on this `Database`
     /// (see [`super::gate`]); every connection this store hands out goes through it.
     gate: super::gate::FoldGate,
@@ -1233,6 +1240,7 @@ impl GraphStore {
             db_path: path.to_path_buf(),
             has_views: true,
             fold_failure: std::sync::OnceLock::new(),
+            retired: std::sync::atomic::AtomicBool::new(false),
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
             writer_thread: std::sync::Arc::default(),
@@ -1257,6 +1265,26 @@ impl GraphStore {
         }
         drop(lock);
         Ok(store)
+    }
+
+    /// Mark this handle as one to let go of.
+    ///
+    /// For a store several write coordinators of one process hold, each for
+    /// its own worktree. One of them can find the handle unfit to write
+    /// through again (a write failed half way, a checkpoint may not be
+    /// repeated), and dropping its own clone closes nothing while the others
+    /// keep theirs. Each holder asks [`GraphStore::is_retired`] between its
+    /// writes and drops its clone too; the file closes with the last, and
+    /// the next open is a fresh `Database`. A retired store is not handed to
+    /// a new opener either ([`super::shared`]).
+    pub fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a holder called [`GraphStore::retire`].
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The scope of a handle on this store while a store has one view.
@@ -1453,6 +1481,7 @@ impl GraphStore {
             db_path: path.to_path_buf(),
             has_views,
             fold_failure: std::sync::OnceLock::new(),
+            retired: std::sync::atomic::AtomicBool::new(false),
             gate: super::gate::FoldGate::new(),
             open_txs: std::sync::atomic::AtomicUsize::new(0),
             writer_thread: std::sync::Arc::default(),

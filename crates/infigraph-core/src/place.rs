@@ -136,6 +136,30 @@ fn serves_one_root() -> bool {
     SERVES_ONE_ROOT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+static HOSTS_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks this process as one that may run a write coordinator for each of
+/// several worktrees on the one graph they share. A coordinator refuses a
+/// shared place in any other process: there it would be a second writer of
+/// other worktrees' graph, with nothing between them.
+pub fn this_process_hosts_roots() {
+    HOSTS_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether [`this_process_hosts_roots`] was said.
+pub fn process_hosts_roots() -> bool {
+    HOSTS_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether `root` is a worktree of a repository whose worktrees are set to
+/// share one graph, whatever this process is and whichever backend it reads
+/// with. For a reader behind a daemon, which keeps the checkout's own place
+/// ([`StorePlace::of`]) and still has to know that the graph it is answered
+/// from may hold other worktrees' rows.
+pub fn sharing_may_apply(root: &Path) -> bool {
+    GitLayout::of(&canonicalize_lenient(root)).is_some_and(|layout| sharing_is_on(&layout))
+}
+
 fn sharing_is_on(layout: &GitLayout) -> bool {
     let scope = match &layout.main_root {
         Some(main) => ConfigScope::Project(main),

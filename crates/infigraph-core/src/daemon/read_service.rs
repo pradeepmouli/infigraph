@@ -218,6 +218,8 @@ impl ReadService {
         let pool = Pool::new(workers);
         let accept_stop = stop.clone();
         let root = root.to_path_buf();
+        // Asked once: every request of this service is for this one root.
+        let shared = crate::place::StorePlace::of(&root).is_shared();
         let accept = std::thread::spawn(move || {
             while !accept_stop.load(Ordering::Relaxed) {
                 let Ok(Some(stream)) = listener.accept_timeout(ACCEPT_POLL) else {
@@ -231,6 +233,7 @@ impl ReadService {
                 pool.execute(move || {
                     let served = serve_one(
                         &root,
+                        shared,
                         &source,
                         docs.as_ref(),
                         &leases,
@@ -322,6 +325,7 @@ fn note_connection(served: Result<()>) -> Option<String> {
 
 fn serve_one(
     root: &Path,
+    shared: bool,
     source: &StoreSource,
     docs: Option<&DocReadSources>,
     leases: &Arc<LeaseBook>,
@@ -339,19 +343,26 @@ fn serve_one(
         ClientFrame::Search(request) => {
             let result = (|| {
                 let store = source().ok_or_else(|| anyhow::anyhow!(NOT_READY))?;
+                // The root's own view of a graph worktrees share: its
+                // symbols, and its count of its own writes.
+                let scope = if shared {
+                    store.reader_scope(root)?
+                } else {
+                    store.sole_scope()
+                };
                 let key = crate::search::service::CacheKey::local(
                     root,
                     Arc::as_ptr(&store) as usize,
-                    store.current_ast_generation()?,
+                    store.current_ast_generation_in(scope)?,
                 );
                 crate::search::service::execute(key, &request.search, || {
                     let conn = store.connection()?;
-                    let rows = crate::graph::GraphQuery::new(&conn, store.sole_scope())
-                        .get_symbols_for_search()?;
+                    let rows =
+                        crate::graph::GraphQuery::new(&conn, scope).get_symbols_for_search()?;
                     let data = crate::search::service::data_from_rows(
                         root,
                         rows,
-                        store.current_ast_generation().ok(),
+                        store.current_ast_generation_in(scope).ok(),
                     )?;
                     Ok((data, true))
                 })
@@ -382,7 +393,16 @@ fn serve_one(
         }
         ClientFrame::Status(_) => {
             let reply = match control {
-                Some(port) => OpReply::Ok(port.state.report(&leases.liveness, now_secs())),
+                Some(port) => {
+                    let mut report = port.state.report(&leases.liveness, now_secs());
+                    if shared {
+                        // The process serves other worktrees too, and what
+                        // it reports for them is not this root's to show.
+                        report.degraded = crate::degraded::live::for_root(root);
+                        report.judged = crate::degraded::live::judged_for(root);
+                    }
+                    OpReply::Ok(report)
+                }
                 None => OpReply::Err(NO_CONTROL.to_string()),
             };
             write_reply(&mut stream, &reply)?;

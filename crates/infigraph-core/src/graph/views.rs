@@ -47,6 +47,18 @@ impl std::fmt::Display for SeveralViews {
 
 impl std::error::Error for SeveralViews {}
 
+/// A root whose view could not be read or registered on a store that is open: the lock
+/// its registration takes was busy, or the list of views did not come back. It reads as
+/// a refusal ([`is_view_refusal`]), not as a failed open: the file opened, and whoever
+/// opens a graph must not take this for a file to set aside.
+pub(super) fn view_unsettled(root: &Path, cause: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(ViewRefused(format!(
+        "the view of {} in the graph its repository's worktrees share could not be settled \
+         just now: {cause:#}",
+        root.display()
+    )))
+}
+
 /// Whether `err` is, or wraps, a [`SeveralViews`].
 pub fn is_several_views(err: &anyhow::Error) -> bool {
     err.chain()
@@ -207,6 +219,15 @@ impl GraphStore {
 }
 
 impl GraphStore {
+    /// The scope `root` reads this store in: its one view if it has one, and the view
+    /// registered for `root` if worktrees share it.
+    pub fn reader_scope(&self, root: &Path) -> Result<Scope> {
+        match self.only_view() {
+            Err(e) if e.is::<SeveralViews>() => self.view_of(root),
+            only => only,
+        }
+    }
+
     /// The scope of the store's one view, whatever its number: what a caller that names
     /// no view reads and writes as. A store that holds several has no such view, and the
     /// answer is [`SeveralViews`].

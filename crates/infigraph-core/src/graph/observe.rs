@@ -66,9 +66,12 @@ impl ObservedGraph {
         match self {
             Self::Daemon(remote) => {
                 let exec: &dyn QueryExec = remote;
-                // The daemon may be of the build before `views`: ask its graph.
-                let scope =
-                    super::scope::sole_scope_behind(exec).unwrap_or(super::Scope::SOLE_BY_ID);
+                // The daemon may be of the build before `views`, and its graph may be
+                // one worktrees share: ask the graph.
+                let scope = match super::scope::view_scope_behind(exec, remote.root())? {
+                    Some(scope) => scope,
+                    None => super::scope::scope_when_unasked(remote.root())?,
+                };
                 Ok(f(&GraphQuery::new_with(exec, scope)))
             }
             Self::Direct(store, shared_for) => {
@@ -97,9 +100,12 @@ impl ObservedGraph {
         match self {
             Self::Daemon(remote) => {
                 let exec: &dyn QueryExec = remote;
-                // The daemon may be of the build before `views`: ask its graph.
-                let scope =
-                    super::scope::sole_scope_behind(exec).unwrap_or(super::Scope::SOLE_BY_ID);
+                // The daemon may be of the build before `views`, and its graph may be
+                // one worktrees share: ask the graph.
+                let scope = match super::scope::view_scope_behind(exec, remote.root())? {
+                    Some(scope) => scope,
+                    None => super::scope::scope_when_unasked(remote.root())?,
+                };
                 Ok(f(exec, scope))
             }
             Self::Direct(store, shared_for) => {

@@ -1275,6 +1275,21 @@ impl CodeIndex {
     /// guard. Emptying a view frees nothing in a file other views weigh on,
     /// so the writes that fill it again would all be refused.
     pub fn start_over_in_shared_graph(&mut self) -> Result<bool> {
+        if !self.empty_view_in_shared_graph()? {
+            return Ok(false);
+        }
+        ops::wipe_view_sidecars(&self.root.join(".infigraph"))
+            .context("removing what was built from this worktree's view")?;
+        Ok(true)
+    }
+
+    /// The graph's half of [`CodeIndex::start_over_in_shared_graph`]: this worktree's
+    /// rows go, and what was built from them beside the checkout (vectors, the search
+    /// cache, SCIP's scratch) stays. For the daemon, whose loop thread may be writing
+    /// those files while a full reindex runs on another, and which brings the vectors
+    /// in line with the refilled view when it is done, as it does after a rebuild of a
+    /// graph of its own.
+    pub fn empty_view_in_shared_graph(&mut self) -> Result<bool> {
         if !self.place.is_shared() {
             return Ok(false);
         }
@@ -1299,8 +1314,6 @@ impl CodeIndex {
             let view = store.view_of(&self.root)?;
             store.clear_view(&conn, &lock, view)?;
         }
-        ops::wipe_view_sidecars(&self.root.join(".infigraph"))
-            .context("removing what was built from this worktree's view")?;
         Ok(true)
     }
 
