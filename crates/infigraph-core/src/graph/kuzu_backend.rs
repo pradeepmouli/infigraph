@@ -420,6 +420,12 @@ impl GraphBackend for KuzuBackend {
             let _phase = crate::write_phase::enter(&"bulk-index: restore incoming edges", batch);
             self.store
                 .transaction(|conn| {
+                    // The loaders resolved each import against this batch alone. Over
+                    // a graph that held rows already, the file an import names is
+                    // usually outside the batch.
+                    if !existing_hashes_empty {
+                        super::store_util::write_resolved_imports(conn, extractions, self.scope)?;
+                    }
                     scip.restore(conn)?;
                     incoming.restore(conn)
                 })
@@ -442,6 +448,7 @@ impl GraphBackend for KuzuBackend {
                             self.scope,
                         )?;
                     }
+                    super::store_util::write_resolved_imports(conn, extractions, self.scope)?;
                     scip.restore(conn)?;
                     incoming.restore(conn)
                 })

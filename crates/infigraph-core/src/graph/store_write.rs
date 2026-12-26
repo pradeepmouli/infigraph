@@ -81,6 +81,7 @@ impl GraphStore {
             escape(&extraction.file)
         ));
         self.upsert_file_conn_no_delete(conn, extraction, witness, scope)?;
+        super::store_util::write_resolved_imports(conn, [extraction], scope)?;
         scip.restore(conn)?;
         incoming.restore(conn)
     }
@@ -194,7 +195,6 @@ impl GraphStore {
         let mut inherits_pairs: Vec<(&str, &str)> = Vec::new();
         let mut implements_pairs: Vec<(&str, &str)> = Vec::new();
         let mut tested_by_pairs: Vec<(&str, &str)> = Vec::new();
-        let mut imports_pairs: Vec<(&str, &str)> = Vec::new();
         let mut reads_pairs: Vec<(&str, &str)> = Vec::new();
         let mut writes_pairs: Vec<(&str, &str)> = Vec::new();
         let mut custom_pairs: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
@@ -212,9 +212,7 @@ impl GraphStore {
                 RelationKind::TestedBy | RelationKind::Tests => {
                     tested_by_pairs.push((&rel.source_id, &rel.target_id))
                 }
-                RelationKind::Imports | RelationKind::ImportedBy => {
-                    imports_pairs.push((&rel.source_id, &rel.target_id))
-                }
+                RelationKind::Imports | RelationKind::ImportedBy => {}
                 RelationKind::Reads => reads_pairs.push((&rel.source_id, &rel.target_id)),
                 RelationKind::Writes => writes_pairs.push((&rel.source_id, &rel.target_id)),
                 RelationKind::Custom(name) => {
@@ -238,14 +236,9 @@ impl GraphStore {
                 conn, "Symbol", "Symbol", rel_type, pairs, scope,
             )?;
         }
-        super::store_util::write_absent_edges(
-            conn,
-            "Module",
-            "Module",
-            "IMPORTS",
-            &imports_pairs,
-            scope,
-        )?;
+        // `IMPORTS` is not written here: an import names a module, not a `Module` id,
+        // and it can name a file of this write that has no row yet. Whoever calls this
+        // writes them once every file's rows exist (`write_resolved_imports`).
         for (edge_name, pairs) in &custom_pairs {
             let _ = ensure_custom_edge_table(conn, edge_name);
             super::store_util::write_absent_edges(

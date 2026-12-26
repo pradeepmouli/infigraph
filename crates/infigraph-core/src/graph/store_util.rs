@@ -603,6 +603,63 @@ pub(crate) fn resolve_import_candidate<'a>(
     }
 }
 
+/// Writes the `IMPORTS` edges of `extractions`, each import resolved to a module the
+/// view holds. Call once the rows of every file of the write exist.
+///
+/// The bulk loaders resolve an import against the files of their own batch, which is
+/// every file on a full index. A write of a few files has to look at the graph instead:
+/// an extraction names what it imports by module name (`{file}::{module name}`), not by
+/// the imported file's id, and the file it imports is usually not in the write. Same
+/// rule as the loaders ([`import_stem`], [`resolve_import_candidate`]): an import that
+/// names no module of the project, or more than one, gets no edge.
+///
+/// Not covered: a file nobody rewrote whose import would resolve differently now,
+/// because a file it names was added in this write or a second file of that name was.
+/// Its edge is as its last write left it, until that file or everything is indexed again.
+pub(crate) fn write_resolved_imports<'a>(
+    conn: &GatedConnection<'_>,
+    extractions: impl IntoIterator<Item = &'a crate::model::FileExtraction>,
+    scope: Scope,
+) -> Result<()> {
+    use crate::model::RelationKind;
+    let imports: Vec<(&str, &str)> = extractions
+        .into_iter()
+        .flat_map(|e| e.relations.iter())
+        .filter(|rel| matches!(rel.kind, RelationKind::Imports | RelationKind::ImportedBy))
+        .map(|rel| (rel.source_id.as_str(), rel.target_id.as_str()))
+        .collect();
+    if imports.is_empty() {
+        return Ok(());
+    }
+    let in_view = scope.holds("m");
+    let modules: Vec<String> = conn
+        .query(&format!("MATCH (m:Module) WHERE {in_view} RETURN m.id"))
+        .map_err(|e| anyhow::anyhow!("reading the modules an import can name: {e}"))?
+        .filter_map(|row| row.first().map(|id| raw_string(id).to_string()))
+        .collect();
+    let known: HashSet<&str> = modules.iter().map(String::as_str).collect();
+    let mut by_stem: std::collections::HashMap<String, Vec<&str>> =
+        std::collections::HashMap::new();
+    for module in &modules {
+        by_stem.entry(file_stem(module)).or_default().push(module);
+    }
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for (source, target) in imports {
+        let module_name = target.rsplit("::").next().unwrap_or(target);
+        let Some(candidates) = by_stem.get(&import_stem(module_name)) else {
+            continue;
+        };
+        let Some(target_file) = resolve_import_candidate(module_name, candidates) else {
+            continue;
+        };
+        if known.contains(source) && target_file != source && seen.insert((source, target_file)) {
+            pairs.push((source, target_file));
+        }
+    }
+    write_absent_edges(conn, "Module", "Module", MODULE_EDGE_TABLE, &pairs, scope)
+}
+
 /// Batch-insert edges via UNWIND in chunks of 500, each chunk built by
 /// `pair_edge_statement` so it plans as primary-key lookups. This is the
 /// terminal fallback of `copy_edges_with_bad_record_retry`, so it runs on
@@ -1023,11 +1080,25 @@ pub(crate) fn write_absent_edges_stamped<S: AsRef<str>, D: AsRef<str>>(
     Ok(())
 }
 
-/// `(table, views, pairs)`: the edges of one table that carried one value of `views`.
-type SavedEdges = (&'static str, i64, Vec<(String, String)>);
+/// The edges of one table that carried one value of `views`, with the label of the rows
+/// at both ends (`Symbol` for a symbol edge, `Module` for `IMPORTS`).
+struct SavedEdges {
+    label: &'static str,
+    table: &'static str,
+    views: i64,
+    pairs: Vec<(String, String)>,
+}
 
-/// The edges into the symbols of `files` that come from other files, read
-/// before those symbols are deleted and written back by [`Self::restore`].
+/// The edge between two modules that an edit of the imported file must carry: it is
+/// written with the importing file, which an edit of the imported one does not rewrite.
+const MODULE_EDGE_TABLE: &str = "IMPORTS";
+
+/// The edges into the symbols and the modules of `files` that come from other files,
+/// read before those rows are deleted and written back by [`Self::restore`].
+///
+/// Into the modules: the `IMPORTS` edges of the files that import one of `files`. An
+/// importing file is not rewritten when the file it imports changes, so nothing else
+/// writes that edge again until the next full index.
 ///
 /// Cost follows the edges, not the files: one scoped read per table over the
 /// rows that point into `files`, then one [`write_absent_edges`] per table.
@@ -1077,8 +1148,40 @@ impl IncomingEdges {
                 ));
             }
             for (views, pairs) in by_views {
-                saved.push((table, views, pairs));
+                saved.push(SavedEdges {
+                    label: "Symbol",
+                    table,
+                    views,
+                    pairs,
+                });
             }
+        }
+        let rows = conn
+            .query(&format!(
+                "MATCH (a:Module)-[r:{MODULE_EDGE_TABLE}]->(b:Module) \
+                 WHERE {in_view} AND b.file IN [{list}] AND NOT (a.file IN [{list}]) \
+                 RETURN a.id, b.id, r.views"
+            ))
+            .map_err(|e| anyhow::anyhow!("reading the incoming {MODULE_EDGE_TABLE} edges: {e}"))?;
+        let mut by_views: std::collections::BTreeMap<i64, Vec<(String, String)>> =
+            std::collections::BTreeMap::new();
+        for row in rows.filter(|row| row.len() >= 3) {
+            let views = match &row[2] {
+                kuzu::Value::Int64(v) => *v,
+                _ => scope.bit(),
+            };
+            by_views.entry(views).or_default().push((
+                raw_string(&row[0]).to_string(),
+                raw_string(&row[1]).to_string(),
+            ));
+        }
+        for (views, pairs) in by_views {
+            saved.push(SavedEdges {
+                label: "Module",
+                table: MODULE_EDGE_TABLE,
+                views,
+                pairs,
+            });
         }
         Ok(Self {
             saved,
@@ -1086,14 +1189,23 @@ impl IncomingEdges {
         })
     }
 
-    /// Writes the captured edges back. Call after the replaced symbols exist
-    /// again, in the same transaction as their delete.
+    /// Writes the captured edges back. Call after the replaced symbols and modules
+    /// exist again, in the same transaction as their delete. An edge whose target
+    /// was not written again (a removed file, a removed symbol) is dropped.
     pub(crate) fn restore(self, conn: &GatedConnection<'_>) -> Result<()> {
         let Some(scope) = self.scope else {
             return Ok(());
         };
-        for (table, views, pairs) in self.saved {
-            write_absent_edges_stamped(conn, "Symbol", "Symbol", table, &pairs, scope, views)?;
+        for edges in self.saved {
+            write_absent_edges_stamped(
+                conn,
+                edges.label,
+                edges.label,
+                edges.table,
+                &edges.pairs,
+                scope,
+                edges.views,
+            )?;
         }
         Ok(())
     }
