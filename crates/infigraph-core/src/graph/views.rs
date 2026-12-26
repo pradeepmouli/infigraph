@@ -136,6 +136,76 @@ impl ViewRegistry {
     }
 }
 
+/// A root the store holds no view for: nothing has indexed it into this graph.
+#[derive(Debug)]
+pub struct NoView {
+    pub root: PathBuf,
+    pub graph: String,
+}
+
+impl std::fmt::Display for NoView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} has no index yet: the graph its repository's worktrees share ({}) holds no \
+             view of it. Run `infigraph index` there",
+            self.root.display(),
+            self.graph
+        )
+    }
+}
+
+impl std::error::Error for NoView {}
+
+/// A root the store will not register as a view: no number is free, or its path is one
+/// the store could not find again. A rule, not a fault of the file.
+#[derive(Debug)]
+pub struct ViewRefused(String);
+
+impl std::fmt::Display for ViewRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ViewRefused {}
+
+/// Whether `err` says a root has no view in a whole, readable store and gets none
+/// from this open: [`NoView`] for a reader, [`ViewRefused`] for a writer. Nothing is
+/// wrong with the file, so nothing retries, recovers or sets it aside.
+pub fn is_view_refusal(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.is::<NoView>() || cause.is::<ViewRefused>())
+}
+
+impl GraphStore {
+    /// The view of `root` in a store worktrees share, for a reader: a root nothing
+    /// registered has no view, and reading does not make one ([`NoView`]).
+    pub fn view_of(&self, root: &Path) -> Result<Scope> {
+        let conn = self.connection()?;
+        ViewRegistry::load(&conn)?.scope_of(root).ok_or_else(|| {
+            anyhow::Error::new(NoView {
+                root: root.to_path_buf(),
+                graph: self.db_path().display().to_string(),
+            })
+        })
+    }
+
+    /// The view of `root` in a store worktrees share, for a writer: registered on its
+    /// first use ([`GraphStore::register_view`]).
+    pub fn view_for(&self, root: &Path) -> Result<Scope> {
+        {
+            let conn = self.connection()?;
+            if let Some(scope) = ViewRegistry::load(&conn)?.scope_of(root) {
+                return Ok(scope);
+            }
+        }
+        let lock = self.write_lock()?;
+        let conn = self.connection()?;
+        self.register_view(&conn, &lock, root)
+    }
+}
+
 impl GraphStore {
     /// The scope of the store's one view, whatever its number: what a caller that names
     /// no view reads and writes as. A store that holds several has no such view, and the
@@ -178,11 +248,11 @@ impl GraphStore {
             .to_str()
             .filter(|text| !has_control_whitespace(text))
             .ok_or_else(|| {
-                anyhow!(
+                anyhow::Error::new(ViewRefused(format!(
                     "{root:?} cannot be registered as a worktree: its path holds a tab, a \
                      line break or bytes that are not UTF-8, and the store could not find it \
                      again under that path"
-                )
+                )))
             })?;
         let literal = escape(text);
         let sole_without_root = registry.len() == 1
@@ -198,13 +268,13 @@ impl GraphStore {
             0
         } else {
             let number = registry.lowest_free().ok_or_else(|| {
-                anyhow!(
+                anyhow::Error::new(ViewRefused(format!(
                     "no view is free for {}: one graph holds at most {MAX_VIEWS} views, and \
                      this one holds {}. Remove a worktree that is gone \
                      (`infigraph worktree clean`) and try again",
                     root.display(),
                     registry.len()
-                )
+                )))
             })?;
             conn.query(&format!(
                 "CREATE (:View {{number: {number}, root: '{literal}', \

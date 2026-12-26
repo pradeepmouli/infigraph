@@ -1241,6 +1241,12 @@ pub(crate) fn should_auto_watch(command: &Commands, root: &Path) -> bool {
     if !infigraph_core::watch::config::watch_enabled_at(root, "watch") {
         return false;
     }
+    // A daemon serves the checkout's own graph. Started for a worktree this
+    // process reads through the graph its repository shares, it would build
+    // and keep a second graph beside the one in use.
+    if infigraph_core::place::StorePlace::of(root).is_shared() {
+        return false;
+    }
     matches!(
         command,
         Commands::Index { .. }
@@ -1395,7 +1401,7 @@ fn run(command: Commands, root: &Path, root_given: bool) -> Result<()> {
             index::restamp_growth_baseline(root);
             println!(
                 "Growth-guard baseline re-recorded from the current graph ({}).",
-                root.join(".infigraph")
+                infigraph_core::place::store_dir(root)
                     .join(infigraph_core::graph::names::HEALTH)
                     .display()
             );
@@ -1788,6 +1794,35 @@ mod tests {
             &Commands::Rebuild { no_embed: false },
             tmp.path()
         ));
+    }
+
+    #[test]
+    fn no_watcher_is_started_for_a_worktree_whose_graph_is_shared() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let git = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        std::fs::create_dir_all(root.join(".infigraph")).unwrap();
+        let index = Commands::Index {
+            full: false,
+            no_embed: false,
+        };
+        std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
+        assert!(should_auto_watch(&index, &root), "its own graph: watched");
+
+        // A daemon serves the checkout's own graph, which is not the one a
+        // process that shares reads.
+        std::fs::write(
+            root.join(".infigraph/config.toml"),
+            "[graph]\nshared_worktrees = true\n",
+        )
+        .unwrap();
+        assert!(!should_auto_watch(&index, &root));
     }
 
     #[test]

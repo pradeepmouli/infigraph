@@ -92,10 +92,7 @@ pub fn plan_registry_gc(registry: &Registry, stale_days: Option<u64>, now: Syste
             // A registered path with no graph file can't be dated -- skip it
             // rather than guess (conservative: a false eviction here is the
             // failure mode, not a false keep).
-            let graph_path = entry
-                .path
-                .join(".infigraph")
-                .join(crate::graph::names::STEM);
+            let graph_path = crate::place::graph_of(&entry.path);
             let Ok(meta) = std::fs::metadata(&graph_path) else {
                 continue;
             };

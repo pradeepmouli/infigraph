@@ -105,6 +105,32 @@ impl KuzuBackend {
         Ok(Self { store, scope })
     }
 
+    /// A writer on a graph worktrees share, in the view of `root`, which is registered
+    /// on its first use.
+    pub fn open_for_root(path: &Path, root: &Path) -> Result<Self> {
+        let store = super::shared::open_writer(path)?;
+        let scope = store.view_for(root)?;
+        Ok(Self { store, scope })
+    }
+
+    /// A reader of a graph worktrees share, in the view of `root`. A root with no view
+    /// is an error ([`super::views::NoView`]): reading registers nothing.
+    pub fn open_read_only_for_root(path: &Path, root: &Path) -> Result<Self> {
+        let store = GraphStore::open_read_only(path)?;
+        let scope = store.view_of(root)?;
+        Ok(Self::from_store(store).in_view(scope))
+    }
+
+    /// [`KuzuBackend::open_read_only_or_degrade`] in the view of `root`.
+    pub fn open_read_only_or_degrade_for_root(
+        path: &Path,
+        root: &Path,
+    ) -> Result<(Self, Option<super::store::DegradeReason>)> {
+        let (store, reason) = GraphStore::open_read_only_or_degrade(path)?;
+        let scope = store.view_of(root)?;
+        Ok((Self::from_store(store).in_view(scope), reason))
+    }
+
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let store = GraphStore::open_read_only(path)?;
         let scope = store.only_view()?;

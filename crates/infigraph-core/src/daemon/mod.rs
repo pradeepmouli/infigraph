@@ -733,7 +733,7 @@ fn looks_like_a_project(dir: &Path) -> bool {
     // so a root that failed this check once would pass it forever after.
     // That is not hypothetical -- it let a test index 33,683 files across 57
     // sibling repositories, the exact outcome the check exists to prevent.
-    has_project_marker(dir) || crate::graph::names::store_present(&dir.join(".infigraph"))
+    has_project_marker(dir) || crate::place::code_store_present(dir)
 }
 
 /// The durable markers only: a VCS root in any form, or a build manifest.
@@ -987,6 +987,20 @@ where
     // through this function, and guarding call sites individually is how a
     // guard ends up covering three of four of them.
     ensure_watchable_root(root)?;
+    // A coordinator is the one writer of a graph it has to itself. A daemon
+    // says so for its whole process (`place::this_process_serves_one_root`)
+    // and gets the checkout's own graph; a watcher started inside a process
+    // that opens a shared graph would be a second writer of other worktrees'
+    // graph, each believing it is alone.
+    if crate::place::StorePlace::of(root).is_shared() {
+        anyhow::bail!(
+            "{} keeps its graph with the other worktrees of its repository \
+             ([graph] shared_worktrees). Watching such a worktree needs a daemon that \
+             serves several worktrees, which this build does not have; run \
+             `infigraph index` in the worktree to bring it up to date",
+            root.display()
+        );
+    }
 
     // Bound here, before the language-registry build below, which costs
     // seconds in a debug build. The CLI takes `watch.lock` -- every
@@ -1156,7 +1170,7 @@ where
     let mut last_fold_skip: Option<String> = None;
     // What the graph weighed at the last growth sample, and whether a fold
     // was attempted since -- see `growth_note` (#166).
-    let live_graph = root.join(".infigraph").join(crate::graph::names::STEM);
+    let live_graph = crate::place::graph_of(root);
     let mut growth_sample = (
         std::time::Instant::now(),
         crate::graph::store_util::graph_family_bytes(&live_graph),
@@ -2788,7 +2802,7 @@ fn reopen_watch_db(
 
 /// The live graph file the daemon's prism opens.
 fn graph_path(root: &Path) -> PathBuf {
-    root.join(".infigraph").join(crate::graph::names::STEM)
+    crate::place::graph_of(root)
 }
 
 /// The live, identified process holding the graph's writer lock, if there is

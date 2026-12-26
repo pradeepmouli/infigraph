@@ -53,7 +53,7 @@ pub fn live(infigraph_dir: &Path) -> PathBuf {
 
 /// The live code graph of the project rooted at `root`.
 pub fn live_of(root: &Path) -> PathBuf {
-    live(&root.join(".infigraph"))
+    crate::place::graph_of(root)
 }
 
 /// What the live graph was called before the stem moved, and the derived

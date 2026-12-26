@@ -329,6 +329,11 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
     // watch_project -> open_transient) would select DaemonKuzu on
     // itself and deadlock waiting on a request nothing serves.
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
+    // A daemon serves the one root it was started for, from that root's own
+    // `.infigraph`. Said before anything is opened, so every place this
+    // process asks for is the checkout's own, whatever `[graph]
+    // shared_worktrees` says.
+    infigraph_core::place::this_process_serves_one_root();
 
     // Lead our own process group, so the hard-exit path below can kill
     // every descendant as a unit with no chance of reaching anything else.

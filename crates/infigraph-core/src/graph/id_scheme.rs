@@ -96,7 +96,7 @@ pub fn outdated_in(store: &GraphStore) -> Option<bool> {
 /// or by a read-only open, never starting a daemon. `false` when there is no
 /// graph or it cannot be read.
 pub fn outdated_at(root: &Path) -> bool {
-    let graph = root.join(".infigraph").join(crate::graph::names::STEM);
+    let graph = crate::place::graph_of(root);
     if !graph.exists() {
         return false;
     }

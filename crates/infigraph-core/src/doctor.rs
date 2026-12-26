@@ -221,7 +221,7 @@ pub fn check_registry(ctx: &DoctorContext) -> Vec<CheckResult> {
 /// a project that holds one is expected to be in the registry.
 fn holds_an_index(project_path: &Path) -> bool {
     let infigraph_dir = project_path.join(".infigraph");
-    crate::graph::names::store_present(&infigraph_dir) || infigraph_dir.join("docs.kuzu").exists()
+    crate::place::code_store_present(project_path) || infigraph_dir.join("docs.kuzu").exists()
 }
 
 fn check_project_registration(registry: &Registry, project_path: &Path) -> CheckResult {
@@ -479,9 +479,7 @@ const WAL_CATEGORY: &str = "graph-integrity";
 /// mid-write -- see `kill`'s and `gc`'s own post-kill call into this same
 /// check.
 pub fn check_one_wal_integrity(project_path: &Path) -> CheckResult {
-    let db_path = project_path
-        .join(".infigraph")
-        .join(crate::graph::names::STEM);
+    let db_path = crate::place::graph_of(project_path);
     let lock_path = crate::graph::db_lock_path(&db_path);
     let label = format!("{}: graph WAL integrity", project_path.display());
 
@@ -1128,10 +1126,7 @@ pub fn check_disk(ctx: &DoctorContext) -> Vec<CheckResult> {
         DoctorScope::Global => ctx.registry.repos.values().collect(),
     };
     for entry in projects {
-        let graph_dir = entry
-            .path
-            .join(".infigraph")
-            .join(crate::graph::names::STEM);
+        let graph_dir = crate::place::graph_of(&entry.path);
         if graph_dir.exists() {
             let size_mb = path_size(&graph_dir) / (1024 * 1024);
             results.push(CheckResult::pass(
@@ -1321,13 +1316,11 @@ pub fn check_keyless_edges(ctx: &DoctorContext) -> Vec<CheckResult> {
 fn check_one_project_keyless_edges(project_path: &Path) -> Vec<CheckResult> {
     use crate::degraded::DegradedMode;
     use crate::graph::edge_census::{
-        census, present_keyless_tables, table_count_query, TableCount, CENSUS_BUDGET,
+        census, present_keyless_tables, table_count_query_in, TableCount, CENSUS_BUDGET,
     };
     use crate::graph::observe::ObservedGraph;
 
-    let graph_path = project_path
-        .join(".infigraph")
-        .join(crate::graph::names::STEM);
+    let graph_path = crate::place::graph_of(project_path);
     if !graph_path.exists() {
         return Vec::new();
     }
@@ -1344,8 +1337,9 @@ fn check_one_project_keyless_edges(project_path: &Path) -> Vec<CheckResult> {
                 CENSUS_BUDGET,
                 &present,
                 |table: &str, src: &str, dst: &str| {
-                    let rows = observed
-                        .with_query(|q| q.raw_query(&table_count_query(table, src, dst)))??;
+                    let rows = observed.with_query(|q| {
+                        q.raw_query(&table_count_query_in(table, src, dst, q.scope()))
+                    })??;
                     match rows.first() {
                         Some(cells) => TableCount::from_cells(cells)
                             .ok_or_else(|| anyhow::anyhow!("unreadable count row for {table}")),
@@ -1503,9 +1497,7 @@ const SCIP_STALENESS_CATEGORY: &str = "scip-staleness";
 /// read the graph's generation counters. Bounded by `projects_in_scope`, same as
 /// every other per-project check.
 fn check_one_project_scip_staleness(project_path: &Path) -> Option<CheckResult> {
-    let graph_path = project_path
-        .join(".infigraph")
-        .join(crate::graph::names::STEM);
+    let graph_path = crate::place::graph_of(project_path);
     if !graph_path.exists() {
         return None;
     }
@@ -1849,9 +1841,7 @@ fn check_one_project_recovery(project_path: &Path) -> Vec<CheckResult> {
 /// unopenable -- both of which other checks already report, so this one
 /// stays silent rather than double-reporting them.
 fn graph_symbol_count(project_path: &Path) -> anyhow::Result<usize> {
-    let graph_path = project_path
-        .join(".infigraph")
-        .join(crate::graph::names::STEM);
+    let graph_path = crate::place::graph_of(project_path);
     if !graph_path.exists() {
         anyhow::bail!("no graph");
     }

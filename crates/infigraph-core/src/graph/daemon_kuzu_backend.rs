@@ -82,7 +82,7 @@ impl AskedScope {
 
 impl DaemonKuzuBackend {
     pub fn open(root: &Path) -> Result<Self> {
-        let db_path = root.join(".infigraph").join(crate::graph::names::STEM);
+        let db_path = crate::place::graph_of(root);
         // No validation probe here any more.
         //
         // This used to `drop(KuzuBackend::open_read_only(&db_path)?)` so a

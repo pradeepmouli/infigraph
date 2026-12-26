@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lang::LanguageRegistry;
 use crate::lockfile;
-use crate::ops::{begin_index_op, full_reindex_wipe, IndexOpGuard, IndexOpOutcome};
+use crate::ops::{begin_index_op, IndexOpGuard, IndexOpOutcome};
 use crate::CodeIndex;
 
 #[cfg(feature = "neo4j")]
@@ -881,13 +881,11 @@ pub fn index_group(
         };
 
         if full {
-            let tg_dir = entry.path.join(".infigraph");
-            if tg_dir.exists() {
-                // `op_guard` above holds a flock on this member's
-                // index.lock, satisfying full_reindex_wipe's locking
-                // contract (snapshot + sessions-preserve + wipe).
-                full_reindex_wipe(&tg_dir)?;
-            }
+            // `op_guard` above holds a flock on this member's index.lock,
+            // satisfying the wipe's locking contract (snapshot +
+            // sessions-preserve + wipe). A member whose graph is shared with
+            // other worktrees is emptied after its open, below.
+            crate::ops::wipe_before_full_reindex(&entry.path)?;
         }
 
         // Shared across all members — bundled_registry() compiles ~62 tree-sitter
@@ -895,6 +893,9 @@ pub fn index_group(
         // `shared_registry` above) avoids doing that per repo on `--full`/large-group runs.
         let mut prism = CodeIndex::open_shared(&entry.path, shared_registry.clone())?;
         prism.init()?;
+        if full {
+            prism.start_over_in_shared_graph()?;
+        }
         // Only namespace in remote/shared-graph mode. In local mode each repo has its
         // own embedded DB, so prefixing file keys with the repo name just changes them
         // between a standalone `index` and a `group index` run — the stale-file prune

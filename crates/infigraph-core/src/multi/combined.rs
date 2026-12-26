@@ -97,10 +97,18 @@ pub fn build_combined_graph(registry: &Registry, group_name: &str) -> Result<Com
             .get(repo_name)
             .context(format!("repo '{}' not in registry", repo_name))?;
 
-        let repo_db_path = entry
-            .path
-            .join(".infigraph")
-            .join(crate::graph::names::STEM);
+        let repo_place = crate::place::StorePlace::of(&entry.path);
+        if repo_place.is_shared() {
+            // The tables are copied whole, and a graph worktrees share holds
+            // every worktree's rows in them.
+            eprintln!(
+                "  [skip] {} — its graph is shared between worktrees (`[graph] \
+                 shared_worktrees`), which a group build does not read yet",
+                repo_name
+            );
+            continue;
+        }
+        let repo_db_path = repo_place.graph();
         if !repo_db_path.exists() {
             eprintln!("  [skip] {} — not indexed", repo_name);
             continue;

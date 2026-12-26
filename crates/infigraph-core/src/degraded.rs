@@ -648,15 +648,22 @@ pub fn merge_with_daemon(local: Vec<Notice>, from_daemon: Option<FromDaemon>) ->
 /// every refusal on an undecided probe goes through, so the three sites name
 /// the same mode.
 pub fn report_open_undecided(infigraph_dir: &std::path::Path) {
-    if let Some(root) = infigraph_dir.parent() {
+    if let Some(root) = root_of_store_dir(infigraph_dir) {
         live::set(root, DegradedMode::OpenUndecided);
     }
+}
+
+/// The root a notice about the store in `infigraph_dir` is filed under: the
+/// checkout, or the main worktree for a graph worktrees share (the one root
+/// the store's directory names).
+fn root_of_store_dir(infigraph_dir: &std::path::Path) -> Option<&std::path::Path> {
+    crate::place::config_root_of_store(infigraph_dir).or_else(|| infigraph_dir.parent())
 }
 
 /// Clears [`report_open_undecided`]: the graph under `infigraph_dir` was
 /// decided on by the open that just ran.
 pub fn clear_open_undecided(infigraph_dir: &std::path::Path) {
-    if let Some(root) = infigraph_dir.parent() {
+    if let Some(root) = root_of_store_dir(infigraph_dir) {
         live::clear(root, OPEN_UNDECIDED);
     }
 }
@@ -854,7 +861,12 @@ pub fn stale_build(own: &str, installed: Option<&str>) -> Option<DegradedMode> {
 /// no daemon, creates nothing.
 pub fn watcher_missing(root: &Path) -> Option<DegradedMode> {
     let ig = root.join(".infigraph");
-    if crate::daemon::lifecycle::is_remote_backend() || !crate::graph::names::store_present(&ig) {
+    if crate::daemon::lifecycle::is_remote_backend() || !crate::place::code_store_present(root) {
+        return None;
+    }
+    // A graph worktrees share has no watcher in this build, and starting one
+    // is refused: not a thing to report as missing, with a remedy that fails.
+    if crate::place::StorePlace::of(root).is_shared() {
         return None;
     }
     if crate::lockfile::is_held(&ig.join("watch.lock")) {
@@ -883,7 +895,7 @@ pub fn derived_from_disk(root: &Path) -> Vec<DegradedMode> {
         });
     }
     let ig = root.join(".infigraph");
-    if crate::project::is_linked_worktree_root(root) && !crate::graph::names::store_present(&ig) {
+    if crate::project::is_linked_worktree_root(root) && !crate::place::code_store_present(root) {
         modes.push(DegradedMode::WorktreeHasNoIndex);
         return modes;
     }
@@ -897,8 +909,7 @@ pub fn derived_from_disk(root: &Path) -> Vec<DegradedMode> {
     if unembedded > 0 {
         modes.push(DegradedMode::DocEmbeddingsPartial { chunks: unembedded });
     }
-    if crate::daemon::lifecycle::is_remote_backend() || !ig.join(crate::graph::names::STEM).exists()
-    {
+    if crate::daemon::lifecycle::is_remote_backend() || !crate::place::graph_of(root).exists() {
         return modes;
     }
 

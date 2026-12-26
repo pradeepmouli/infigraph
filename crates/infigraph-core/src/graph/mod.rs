@@ -116,6 +116,14 @@ pub use views::is_several_views;
 //   rebuild is forced regardless of idleness -- being refused blocks all
 //   indexing, so an interruption is the lesser harm. A percentage, not an
 //   absolute, so raising the cap keeps the same relative distance.
+// - shared_worktrees: the worktrees of one git repository keep one graph, in
+//   the repository's own directory, each as a view of it (`place`). Read
+//   from the main worktree's config, so a repository has one answer. Off by
+//   default. Until a daemon serves several worktrees it takes effect only
+//   in a process that opens graphs itself (`INFIGRAPH_BACKEND=kuzu`): a
+//   process routed through a daemon, and the daemon, keep the checkout's
+//   own graph, so one worktree can have both and they are not the same
+//   graph.
 crate::settings! {
     graph {
         growth_max_ratio: u64 = 10,
@@ -130,6 +138,7 @@ crate::settings! {
         compaction: crate::settings::Toggle = crate::settings::Toggle(false),
         compaction_drift_ratio: u64 = 3,
         compaction_escalate_pct: u64 = 50,
+        shared_worktrees: crate::settings::Toggle = crate::settings::Toggle(false),
     }
 }
 
