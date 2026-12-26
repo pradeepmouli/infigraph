@@ -181,6 +181,14 @@ pub fn process_hosts_roots() -> bool {
     HOSTS_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Where the worktrees of `root`'s repository keep one graph when they share,
+/// whatever `[graph] shared_worktrees` says now. `None` for a root that is not
+/// the root of a git worktree. For finding a daemon that hosts the place: it
+/// keeps the place it started with, and the setting may have changed since.
+pub fn shared_place_of(root: &Path) -> Option<PathBuf> {
+    GitLayout::of(&canonicalize_lenient(root)).map(|layout| layout.common_dir.join(SHARED_DIR))
+}
+
 /// Whether `root` is a worktree of a repository whose worktrees are set to
 /// share one graph, whatever this process is and whichever backend it reads
 /// with. For a reader behind a daemon, which has to know that the graph it is

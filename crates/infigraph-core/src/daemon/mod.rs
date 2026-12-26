@@ -1065,9 +1065,9 @@ where
     if shared && !crate::place::process_hosts_roots() {
         anyhow::bail!(
             "{} keeps its graph with the other worktrees of its repository \
-             ([graph] shared_worktrees). Watching such a worktree needs a daemon that \
-             serves several worktrees, which this build does not have; run \
-             `infigraph index` in the worktree to bring it up to date",
+             ([graph] shared_worktrees), and only the repository's daemon watches such a \
+             worktree: a watcher in this process would be a second writer of the others' \
+             graph. Run `infigraph index` in the worktree to bring it up to date",
             root.display()
         );
     }
@@ -2775,11 +2775,30 @@ where
     if let Some(PendingDocsWrite { task, reply, what }) = docs_write_in_flight.take() {
         // Built inside the runtime: `tokio::time::timeout` registers its timer
         // when it is created, and outside a runtime context that panics.
-        match drain_rt
-            .block_on(async { tokio::time::timeout(DOCS_WRITE_STOP_GRACE, task.join()).await })
-        {
-            Ok(joined) => finish_docs_write(reply, what, joined),
-            Err(_) => {
+        // A coordinator on a shared graph does not give up: its process goes
+        // on serving other worktrees, so the write would not end with the
+        // process, and whoever waits for this worktree to be let go is
+        // waiting for exactly this write to stop.
+        let joined = drain_rt.block_on(async {
+            let join = task.join();
+            tokio::pin!(join);
+            match tokio::time::timeout(DOCS_WRITE_STOP_GRACE, &mut join).await {
+                Ok(joined) => Some(joined),
+                Err(_) if shared => {
+                    eprintln!(
+                        "[daemon] {} {what} is still running {}s after a stop was asked; \
+                         waiting for it, because this process goes on serving other worktrees",
+                        crate::watch::log_stamp(),
+                        DOCS_WRITE_STOP_GRACE.as_secs()
+                    );
+                    Some(join.await)
+                }
+                Err(_) => None,
+            }
+        });
+        match joined {
+            Some(joined) => finish_docs_write(reply, what, joined),
+            None => {
                 eprintln!(
                     "[daemon] {} {what} is still running {}s after a stop was asked; not \
                      waiting for it any longer",

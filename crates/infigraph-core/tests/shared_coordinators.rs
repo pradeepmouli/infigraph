@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use common::daemon::{start, stop};
+use common::daemon::{start, start_with_docs, stop};
 use infigraph_core::daemon::control::send_control;
 use infigraph_core::daemon::read_protocol::{WatchAction, WatchRole};
 use infigraph_core::daemon::writes::{submit, WriteOpts};
@@ -486,4 +486,90 @@ fn a_recovery_marker_on_a_shared_graph_replaces_no_file() {
     }
     stop(main);
     stop(linked);
+}
+
+/// A documents index that takes `delay`, whatever it is asked.
+struct SlowDocs {
+    delay: Duration,
+}
+
+impl infigraph_core::daemon::DocsHandle for SlowDocs {
+    fn control(&self, _action: WatchAction) -> Result<(), String> {
+        Ok(())
+    }
+    fn is_running(&self) -> bool {
+        false
+    }
+    fn is_busy(&self) -> bool {
+        false
+    }
+    fn index_docs(
+        &self,
+        _full: bool,
+    ) -> Result<infigraph_core::daemon_protocol::DocIndexStats, String> {
+        std::thread::sleep(self.delay);
+        Ok(infigraph_core::daemon_protocol::DocIndexStats {
+            files_indexed: 7,
+            ..Default::default()
+        })
+    }
+    fn index_doc_paths(
+        &self,
+        upserts: &[String],
+        _removals: &[String],
+        _whole: bool,
+    ) -> Result<usize, String> {
+        Ok(upserts.len())
+    }
+    fn ack_docs(
+        &self,
+        acks: &[infigraph_core::daemon_protocol::DocAck],
+        drop: &[String],
+    ) -> Result<(usize, usize), String> {
+        Ok((acks.len(), drop.len()))
+    }
+}
+
+/// A daemon of one worktree gives a documents write 20 s after a stop and
+/// then leaves it to end with the process. The process of a coordinator on a
+/// shared graph goes on, serving the other worktrees, so the write would go
+/// on too, in a worktree that reads as let go: such a coordinator returns
+/// only once the write has.
+#[test]
+fn a_stopped_coordinator_on_a_shared_graph_waits_for_its_documents_write() {
+    let repo = repo();
+    // Well past the 20 s a stop gives a documents write, counted from the
+    // stop: the write has run for a second by then.
+    let delay = Duration::from_secs(28);
+    let main = start_with_docs(&repo.main, Some(std::sync::Arc::new(SlowDocs { delay })));
+
+    let asked = std::time::Instant::now();
+    let client = {
+        let root = repo.main.clone();
+        std::thread::spawn(move || {
+            submit(
+                &root,
+                &WriteRequest::IndexDocs { full: true },
+                WriteOpts {
+                    timeout: Duration::from_secs(120),
+                    cancel: None,
+                    on_slot_wait: None,
+                },
+            )
+        })
+    };
+    // Let the write start before the stop.
+    std::thread::sleep(Duration::from_secs(1));
+    stop(main);
+    let stopped_after = asked.elapsed();
+
+    let reply = client.join().unwrap();
+    assert!(
+        matches!(&reply, Ok(WriteResult::DocsIndexed(stats)) if stats.files_indexed == 7),
+        "the write was given up on: {reply:?}"
+    );
+    assert!(
+        stopped_after >= delay,
+        "the coordinator returned after {stopped_after:?}, under a write of {delay:?}"
+    );
 }
