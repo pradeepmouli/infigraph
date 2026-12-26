@@ -368,6 +368,27 @@ fn a_watcher_inside_this_process_refuses_a_graph_worktrees_share() {
 }
 
 #[test]
+fn a_worktree_never_used_has_no_store_where_worktrees_share() {
+    let repo = repo();
+    share(&repo.main, true);
+    std::env::set_var("INFIGRAPH_BACKEND", "kuzu");
+    let place = StorePlace::of(&repo.linked);
+    assert!(place.is_shared());
+    std::fs::create_dir_all(place.dir()).unwrap();
+    std::fs::write(place.graph(), b"").unwrap();
+
+    // The graph is the repository's. A worktree is in use once it has an
+    // `.infigraph` of its own, which the main one has for its config.
+    assert!(infigraph_core::place::code_store_present(&repo.main));
+    assert!(
+        !infigraph_core::place::code_store_present(&repo.linked),
+        "a worktree no command has indexed counts as having the repository's graph"
+    );
+    std::fs::create_dir_all(repo.linked.join(".infigraph")).unwrap();
+    assert!(infigraph_core::place::code_store_present(&repo.linked));
+}
+
+#[test]
 fn a_directory_git_does_not_list_as_a_worktree_shares_nothing() {
     let repo = repo();
     share(&repo.main, true);

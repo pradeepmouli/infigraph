@@ -12,9 +12,10 @@
 //! [`StorePlace::of`] is the one answer to "where is this root's graph".
 //! Nothing else joins `.infigraph` to a root to find the graph.
 //!
-//! Until a daemon can serve several roots (the step after this one), a place
-//! is shared only for a process that opens the graph itself: one that routes
-//! through a daemon keeps its root's own graph, and so does the daemon.
+//! A place is shared for a process that opens the graph itself, for one that
+//! routes through a daemon, and for the daemon that hosts the repository's
+//! worktrees on the one graph ([`this_process_hosts`]). A process that serves
+//! one root to others, an in-process watcher, keeps that root's own graph.
 
 use std::path::{Path, PathBuf};
 
@@ -50,13 +51,14 @@ impl StorePlace {
         let Some(layout) = GitLayout::of(&canonicalize_lenient(root)) else {
             return StorePlace::private(root);
         };
-        if !sharing_is_on(&layout) {
+        let dir = layout.common_dir.join(SHARED_DIR);
+        // A host keeps the place it started with: its coordinators hold that
+        // graph open, and a setting turned off under them must not send their
+        // next lock or reopen somewhere else.
+        if hosted_place().as_deref() != Some(dir.as_path()) && !sharing_is_on(&layout) {
             return StorePlace::private(root);
         }
-        StorePlace {
-            dir: layout.common_dir.join(SHARED_DIR),
-            shared: true,
-        }
+        StorePlace { dir, shared: true }
     }
 
     /// `<root>/.infigraph`: the place of a root that shares nothing.
@@ -95,11 +97,15 @@ pub fn store_dir(root: &Path) -> PathBuf {
 
 /// Whether `root` has a code graph at its place: the live one, or an older
 /// one the migration has yet to rename ([`crate::graph::names::store_present`]).
-/// In a shared place this says the repository has a graph, not that `root`
-/// has a view in it: a worktree that never indexed reads as having no index
-/// when it is opened.
+/// In a shared place the graph is the repository's, so there `root` also has
+/// to be in use: it has an `.infigraph` of its own, which the first command
+/// that indexes it makes. That still does not say `root` has a view in the
+/// graph: a worktree with only a config file reads as having no index when it
+/// is opened.
 pub fn code_store_present(root: &Path) -> bool {
-    crate::graph::names::store_present(&store_dir(root))
+    let place = StorePlace::of(root);
+    crate::graph::names::store_present(place.dir())
+        && (!place.is_shared() || root.join(".infigraph").exists())
 }
 
 /// The project whose config speaks for a store in `store_dir`: the checkout
@@ -117,10 +123,16 @@ pub fn config_root_of_store(store_dir: &Path) -> Option<&Path> {
     None
 }
 
-/// A process that routes through a daemon, and the daemon it routes to, keep
-/// each root's own graph until a daemon serves several roots.
+/// Whether this process may find a root's graph at a shared place: one that
+/// opens graphs itself, and one that routes through a daemon, whose daemon
+/// hosts every worktree of the repository on the one graph
+/// ([`this_process_hosts_roots`]). Not a process that serves one root to
+/// others (an in-process watcher), and not a backend with no file of its own.
 fn opens_graphs_itself() -> bool {
-    crate::selected_backend() == crate::BackendChoice::Kuzu && !serves_one_root()
+    matches!(
+        crate::selected_backend(),
+        crate::BackendChoice::Kuzu | crate::BackendChoice::Daemon
+    ) && !serves_one_root()
 }
 
 static SERVES_ONE_ROOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -146,6 +158,24 @@ pub fn this_process_hosts_roots() {
     HOSTS_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+static HOSTED_PLACE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// [`this_process_hosts_roots`] for the daemon that hosts the graph in
+/// `store_dir`: from here on the worktrees of that repository are in that
+/// place for this process, whatever `[graph] shared_worktrees` comes to say.
+/// The setting is read when a daemon starts; a running one keeps its answer.
+pub fn this_process_hosts(store_dir: &Path) {
+    *HOSTED_PLACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(store_dir.to_path_buf());
+    this_process_hosts_roots();
+}
+
+fn hosted_place() -> Option<PathBuf> {
+    HOSTED_PLACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Whether [`this_process_hosts_roots`] was said.
 pub fn process_hosts_roots() -> bool {
     HOSTS_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
@@ -153,9 +183,9 @@ pub fn process_hosts_roots() -> bool {
 
 /// Whether `root` is a worktree of a repository whose worktrees are set to
 /// share one graph, whatever this process is and whichever backend it reads
-/// with. For a reader behind a daemon, which keeps the checkout's own place
-/// ([`StorePlace::of`]) and still has to know that the graph it is answered
-/// from may hold other worktrees' rows.
+/// with. For a reader behind a daemon, which has to know that the graph it is
+/// answered from may hold other worktrees' rows even where its own place
+/// could not be asked.
 pub fn sharing_may_apply(root: &Path) -> bool {
     GitLayout::of(&canonicalize_lenient(root)).is_some_and(|layout| sharing_is_on(&layout))
 }

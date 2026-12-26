@@ -321,8 +321,8 @@ const VIEW_SIDECARS: &[&str] = &["bm25_cache.bin", "scip-imports.json", "scip-tm
 /// Removes from `tg_dir` what was built from the checkout's view of a graph
 /// worktrees share: vectors, the vector index, clone bodies, the search cache,
 /// SCIP's ledger, last-run records. A graph file found here is not that graph:
-/// it is the one a process routed through this root's daemon keeps, and it
-/// stays, with its locks, logs and notes.
+/// it is one the checkout kept before its repository's worktrees shared, and
+/// it stays, with its locks, logs and notes.
 pub(crate) fn wipe_view_sidecars(tg_dir: &Path) -> std::io::Result<()> {
     let Ok(entries) = std::fs::read_dir(tg_dir) else {
         return Ok(());

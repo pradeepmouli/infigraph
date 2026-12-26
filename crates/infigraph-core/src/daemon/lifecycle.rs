@@ -168,8 +168,19 @@ pub fn ensure_daemon_for_routed_access(root: &Path) -> anyhow::Result<()> {
 /// an explicit local backend: since #159 an *unset* `INFIGRAPH_BACKEND` is
 /// the daemon backend, so "unset it to work locally" is wrong advice.
 pub fn no_daemon_came_up(root: &Path, consequence: &str) -> anyhow::Error {
-    let unindexed_worktree = crate::project::is_linked_worktree_root(root)
-        && !crate::graph::names::store_present(&root.join(".infigraph"));
+    // Where worktrees share one graph, a worktree is in it once a command
+    // that indexes has run there, which is also what makes its `.infigraph`.
+    let shared = crate::place::StorePlace::of(root).is_shared();
+    if shared && !root.join(".infigraph").exists() {
+        return anyhow::anyhow!(
+            "{} has not been indexed into the graph its repository's worktrees share, so \
+             {consequence}. Run `infigraph index` there.",
+            root.display()
+        );
+    }
+    let unindexed_worktree = !shared
+        && crate::project::is_linked_worktree_root(root)
+        && !crate::place::code_store_present(root);
     if unindexed_worktree {
         return anyhow::anyhow!(
             "{} is a linked worktree with no index of its own, so {consequence}. Run \
@@ -383,10 +394,23 @@ fn start_or_find_daemon(root: &Path, watch_binary: &Path) -> DaemonStartOutcome 
     // clean`, never made) is not indexed, however much else its `.infigraph/`
     // holds: a read must not start a daemon there that would make an empty
     // graph. `infigraph worktree init` / `index` makes the store.
-    if !tg_dir.exists()
-        || (crate::project::is_linked_worktree_root(&canonical)
-            && !crate::graph::names::store_present(&tg_dir))
-    {
+    //
+    // Where worktrees share one graph the store is the repository's: a
+    // worktree is in use once it has an `.infigraph` of its own, which the
+    // first command run in it makes, and the repository has a graph.
+    //
+    // The place's directory, not the graph file, is what a shared worktree
+    // waits for: a graph that was set aside or removed is rebuilt by a full
+    // index, which is served by the very daemon this starts.
+    let place = crate::place::StorePlace::of(&canonical);
+    let indexed = tg_dir.exists()
+        && if place.is_shared() {
+            place.dir().exists()
+        } else {
+            !crate::project::is_linked_worktree_root(&canonical)
+                || crate::graph::names::store_present(&tg_dir)
+        };
+    if !indexed {
         // Not yet indexed (e.g. the very first `infigraph index` on a fresh
         // project, called before `.infigraph` is created). This is an
         // expected precondition-not-met state, not a failure — treat it the

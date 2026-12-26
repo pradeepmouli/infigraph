@@ -329,11 +329,31 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
     // watch_project -> open_transient) would select DaemonKuzu on
     // itself and deadlock waiting on a request nothing serves.
     std::env::set_var(infigraph_core::BACKEND_ENV, infigraph_core::LOCAL_BACKEND);
-    // A daemon serves the one root it was started for, from that root's own
-    // `.infigraph`. Said before anything is opened, so every place this
-    // process asks for is the checkout's own, whatever `[graph]
-    // shared_worktrees` says.
-    infigraph_core::place::this_process_serves_one_root();
+    // What this process is, said before anything is opened: every place it
+    // asks for afterwards follows from it. Where the worktrees of the
+    // repository keep one graph (`[graph] shared_worktrees`), one process
+    // writes it for all of them, so this one is the repository's host or
+    // hands its root to the host there is. Anywhere else a daemon serves the
+    // one root it was started for, from that root's own `.infigraph`.
+    let hosted = {
+        let place = infigraph_core::place::StorePlace::of(root);
+        place.is_shared().then(|| place.dir().to_path_buf())
+    };
+    // A host is asked for roots by path and leaves the directory it was
+    // started in, so its own root is spelled in full from here on. A daemon
+    // of one root keeps the path it was given, as it always did.
+    let canonical;
+    let root = match &hosted {
+        Some(_) => {
+            canonical = infigraph_core::project::canonicalize_lenient(root);
+            canonical.as_path()
+        }
+        None => root,
+    };
+    match &hosted {
+        Some(store_dir) => infigraph_core::place::this_process_hosts(store_dir),
+        None => infigraph_core::place::this_process_serves_one_root(),
+    }
 
     // Lead our own process group, so the hard-exit path below can kill
     // every descendant as a unit with no chance of reaching anything else.
@@ -375,9 +395,296 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
     // started, which in `$HOME` gave the doc watcher time to attach to the
     // whole home directory (#207).
     infigraph_core::daemon::ensure_watchable_root(root)?;
+
+    let host_lock = match &hosted {
+        Some(store_dir) => match host_or_hand_over(store_dir, root)? {
+            Some(lock) => Some(lock),
+            // The host serves this root now; nothing is left for this
+            // process to do.
+            None => return Ok(()),
+        },
+        None => None,
+    };
+    let served = std::sync::Arc::new(Served::new(hosted.clone()));
+    if let Some(store_dir) = &hosted {
+        // The log and the working directory of a host are the repository's,
+        // not those of the worktree it happened to be started in: that
+        // worktree can be removed while others are served.
+        infigraph_core::daemon::host::log_beside(store_dir);
+        let _ = std::env::set_current_dir(store_dir);
+    }
+    // Its own root first, and before a host listens: the root it was started
+    // for is in the list before any other can be asked for, or leave it.
+    let own = start_root(root, &served, debounce)?;
+    install_shutdown_handler(std::sync::Arc::clone(&served));
+    let listener = match &hosted {
+        Some(store_dir) => {
+            let host = std::sync::Arc::clone(&served);
+            let dir = store_dir.clone();
+            Some(
+                infigraph_core::daemon::host::Listener::start(store_dir, move |more| {
+                    host.serve_more(&dir, more, debounce)
+                })
+                .with_context(|| {
+                    format!(
+                        "could not listen for the other worktrees of {}",
+                        store_dir.display()
+                    )
+                })?,
+            )
+        }
+        None => None,
+    };
+
+    let own = run_root(own, debounce);
+    if let (Some(_), Err(e)) = (&hosted, &own) {
+        // Said when it happens: a host may serve other worktrees for hours
+        // before it returns this.
+        eprintln!("[daemon] {} is no longer served: {e:#}", root.display());
+    }
+    // A host lives for as long as it serves any worktree.
+    served.wait_until_none_is_served();
+    drop(listener);
+    drop(host_lock);
+    own
+}
+
+/// Become the host of the graph in `store_dir`, or have the host there is
+/// serve `root`: `None` once it does.
+fn host_or_hand_over(
+    store_dir: &Path,
+    root: &Path,
+) -> Result<Option<infigraph_core::lockfile::LockFile>> {
+    use infigraph_core::daemon::control::ControlError;
+    use infigraph_core::daemon::host;
+    /// How long a host that is starting or exiting is given to settle.
+    const SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    std::fs::create_dir_all(store_dir)
+        .with_context(|| format!("could not create {}", store_dir.display()))?;
+    let lock_path = host::lock_path(store_dir);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(lock) = infigraph_core::lockfile::try_acquire(&lock_path, "daemon-host")? {
+            return Ok(Some(lock));
+        }
+        match host::ask_to_serve(store_dir, root) {
+            Ok(()) => {
+                eprintln!(
+                    "[daemon-start] pid={} handed {} to the daemon that hosts this repository{}; \
+                     its log is {}",
+                    std::process::id(),
+                    root.display(),
+                    infigraph_core::lockfile::read_holder(&lock_path)
+                        .map(|h| format!(" (PID {})", h.pid))
+                        .unwrap_or_default(),
+                    store_dir.join("daemon.log").display(),
+                );
+                return Ok(None);
+            }
+            // No listener yet, or none any more, or one that closed on the
+            // request as its process ended: the host is starting or exiting,
+            // and its lock says which shortly.
+            Err(ControlError::NoDaemon | ControlError::Incompatible | ControlError::Lost) => {}
+            Err(ControlError::Refused(why)) if why == host::EXITING => {}
+            Err(e) => anyhow::bail!(
+                "the daemon that hosts this repository would not serve {}: {e}",
+                root.display()
+            ),
+        }
+        if started.elapsed() >= SETTLE {
+            anyhow::bail!(
+                "{} is held, but its holder never answered a request to serve {}",
+                lock_path.display(),
+                root.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The roots this process serves: one, or every worktree a host has been
+/// asked for. What a signal stops, and what tells a host it may exit.
+struct Served {
+    /// The directory of the graph this process hosts, when it is a host.
+    host: Option<std::path::PathBuf>,
+    /// The process-lifetime token; each root's own is its child.
+    token: tokio_util::sync::CancellationToken,
+    state: std::sync::Mutex<ServedState>,
+    changed: std::sync::Condvar,
+    /// Held while a root asked for is looked up and started, so two requests
+    /// for one root do not both try for its `watch.lock`.
+    starting: std::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct ServedState {
+    roots: std::collections::HashMap<std::path::PathBuf, ServedRoot>,
+    /// Set once, when the last root has gone or a signal came: no root is
+    /// taken on after it.
+    closed: bool,
+}
+
+struct ServedRoot {
+    stop: std::sync::mpsc::Sender<()>,
+    lock_path: std::path::PathBuf,
+}
+
+impl Served {
+    fn new(host: Option<std::path::PathBuf>) -> Self {
+        Self {
+            host,
+            token: tokio_util::sync::CancellationToken::new(),
+            state: std::sync::Mutex::default(),
+            changed: std::sync::Condvar::new(),
+            starting: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ServedState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(
+        &self,
+        root: &Path,
+        stop: std::sync::mpsc::Sender<()>,
+        lock_path: std::path::PathBuf,
+    ) -> Result<()> {
+        let mut state = self.state();
+        if state.closed {
+            anyhow::bail!(infigraph_core::daemon::host::EXITING);
+        }
+        state
+            .roots
+            .insert(root.to_path_buf(), ServedRoot { stop, lock_path });
+        Ok(())
+    }
+
+    /// `root` is served no longer; the last one to go closes the list.
+    fn remove(&self, root: &Path) {
+        let mut state = self.state();
+        if state.roots.remove(root).is_some() && state.roots.is_empty() {
+            state.closed = true;
+        }
+        self.changed.notify_all();
+    }
+
+    fn serves(&self, root: &Path) -> bool {
+        self.state().roots.contains_key(root)
+    }
+
+    /// Ask every root to stop, and take on no more. Returns the roots that
+    /// were asked, each with its `watch.lock`.
+    fn stop_all(&self) -> Vec<(std::path::PathBuf, std::path::PathBuf)> {
+        let mut state = self.state();
+        state.closed = true;
+        let mut asked = Vec::with_capacity(state.roots.len());
+        for (root, served) in &state.roots {
+            let _ = served.stop.send(());
+            asked.push((root.clone(), served.lock_path.clone()));
+        }
+        asked.sort();
+        self.token.cancel();
+        asked
+    }
+
+    fn wait_until_none_is_served(&self) {
+        let mut state = self.state();
+        while !state.roots.is_empty() {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.closed = true;
+    }
+
+    /// A host's answer to [`infigraph_core::daemon::host::ask_to_serve`]:
+    /// start serving `root` on a thread of its own, and return once its
+    /// `watch.lock` is held.
+    fn serve_more(
+        self: &std::sync::Arc<Self>,
+        store_dir: &Path,
+        root: &Path,
+        debounce: u64,
+    ) -> std::result::Result<(), String> {
+        /// A root's start is a lock, a banner and two small sweeps.
+        const START: std::time::Duration = std::time::Duration::from_secs(20);
+
+        let root = infigraph_core::project::canonicalize_lenient(root);
+        let place = infigraph_core::place::StorePlace::of(&root);
+        if !place.is_shared() || place.dir() != store_dir {
+            return Err(format!(
+                "{} does not keep its graph in {}",
+                root.display(),
+                store_dir.display()
+            ));
+        }
+        let _one_at_a_time = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.serves(&root) {
+            return Ok(());
+        }
+        infigraph_core::daemon::ensure_watchable_root(&root).map_err(|e| format!("{e:#}"))?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let served = std::sync::Arc::clone(self);
+        let named = root.clone();
+        std::thread::Builder::new()
+            .name("daemon-root".into())
+            // The stack every command runs on (`main`): the first root's
+            // coordinator has it, and so have the others.
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || match start_root(&root, &served, debounce) {
+                Ok(started) => {
+                    let _ = ready_tx.send(Ok(()));
+                    if let Err(e) = run_root(started, debounce) {
+                        eprintln!("[daemon] {} is no longer served: {e:#}", root.display());
+                    }
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("{e:#}")));
+                }
+            })
+            .map_err(|e| format!("could not start a thread for {}: {e}", named.display()))?;
+        ready_rx
+            .recv_timeout(START)
+            .unwrap_or_else(|_| Err(format!("{} did not start in time", named.display())))
+    }
+}
+
+/// One root this process has taken on: its `watch.lock`, its place in
+/// [`Served`], and what stops its coordinator. Dropping it gives all three
+/// back.
+struct StartedRoot {
+    root: std::path::PathBuf,
+    served: std::sync::Arc<Served>,
+    stop_rx: Option<std::sync::mpsc::Receiver<()>>,
+    /// The token every cancellable task of this root hangs
+    /// off: the code-watch producer (spawned inside run_write_coordinator),
+    /// full-reindex builds, and SCIP enrichment. Cancelling it tears all of
+    /// them down; the coordinator's own loop exits on `stop_rx` instead, which
+    /// the handler below sends alongside the cancel.
+    token: tokio_util::sync::CancellationToken,
+    lock: Option<infigraph_core::lockfile::LockFile>,
+}
+
+impl Drop for StartedRoot {
+    fn drop(&mut self) {
+        self.token.cancel();
+        // The lock before the list: leaving the list is what lets a host
+        // exit, and an exit that overtook the lock's own drop would leave its
+        // payload naming a dead process (#188).
+        drop(self.lock.take());
+        self.served.remove(&self.root);
+        infigraph_core::daemon::lease::unmark_self_daemon(&self.root);
+    }
+}
+
+/// Take `root` on: hold its `watch.lock` and enter it in `served`.
+fn start_root(root: &Path, served: &std::sync::Arc<Served>, debounce: u64) -> Result<StartedRoot> {
     // Hold exclusive lock for lifetime — signals liveness to ensure_watcher_running.
     let lock_path = root.join(".infigraph").join("watch.lock");
-    let _lock = acquire_watch_lock(&lock_path)?;
+    let lock = match &served.host {
+        Some(_) => acquire_watch_lock_past_probes(&lock_path)?,
+        None => acquire_watch_lock(&lock_path)?,
+    };
     // #38: a daemon never leases itself -- one that did would never idle
     // out. Nothing in this process reaches a lifecycle entry point today
     // (the backend is pinned local above); this makes that structural.
@@ -392,13 +699,18 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
     // start time, and build gives every generation a clear, greppable
     // boundary.
     eprintln!(
-        "[daemon-start] pid={} started_at={} build_hash={}",
+        "[daemon-start] pid={} started_at={} build_hash={}{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0),
         infigraph_core::build_hash(),
+        // A host's log is every worktree's: say whose start this is.
+        match &served.host {
+            Some(_) => format!(" root={}", root.display()),
+            None => String::new(),
+        },
     );
 
     // #180 ask 2: a SIGKILL, or an lbug SIGABRT (#132), runs no code at all, so
@@ -430,19 +742,25 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
     );
 
     let (stop_tx, stop_rx) = std::sync::mpsc::channel();
-    // The daemon-lifetime token every cancellable task in this process hangs
-    // off: the code-watch producer (spawned inside run_write_coordinator),
-    // full-reindex builds, and SCIP enrichment. Cancelling it tears all of
-    // them down; the coordinator's own loop exits on `stop_rx` instead, which
-    // the handler below sends alongside the cancel.
-    let daemon_token = tokio_util::sync::CancellationToken::new();
+    // Built before it is entered, so a refusal below still gives the lock
+    // and the mark back.
+    let started = StartedRoot {
+        root: root.to_path_buf(),
+        served: std::sync::Arc::clone(served),
+        stop_rx: Some(stop_rx),
+        token: served.token.child_token(),
+        lock: Some(lock),
+    };
+    served.add(root, stop_tx, lock_path)?;
+    Ok(started)
+}
 
-    let watchdog_root = root.to_path_buf();
-    let watchdog_lock = lock_path.clone();
-    let watchdog_token = daemon_token.clone();
+/// Stop every served root on a signal, and bound how long that may take.
+fn install_shutdown_handler(served: std::sync::Arc<Served>) {
     ctrlc::set_handler(move || {
-        let _ = stop_tx.send(());
-        watchdog_token.cancel();
+        // The roots as they stand now: one that finishes cleanly leaves the
+        // list, and the hard exit below still has to speak for it.
+        let at_signal = served.stop_all();
         // R5.4 (#79): bound the graceful path. The watch loop's shutdown
         // waits out in-flight drains; if one is wedged (stuck on a lock or
         // a hung query), that wait never ends and the daemon becomes an
@@ -463,8 +781,7 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
         // defer the hard exit for as long as real write work is confirmed
         // still in progress, up to a much longer ceiling that remains as a
         // backstop against a genuinely stuck write.
-        let watchdog_root = watchdog_root.clone();
-        let watchdog_lock = watchdog_lock.clone();
+        let host = served.host.clone();
         std::thread::spawn(move || {
             const POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -473,7 +790,9 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
                 start.elapsed(),
                 SHUTDOWN_WATCHDOG_GRACE,
                 SHUTDOWN_WATCHDOG_IN_PROGRESS_CEILING,
-                infigraph_core::ops::index_op_held_by_self(&watchdog_root),
+                at_signal
+                    .iter()
+                    .any(|(root, _)| infigraph_core::ops::index_op_held_by_self(root)),
             ) {
                 std::thread::sleep(POLL);
             }
@@ -483,21 +802,39 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
             // dead-holder guard refuses. Record that this was *our own*
             // deliberate exit, and what was in flight, so the next opener can
             // say what happened instead of implying the graph is corrupt.
-            infigraph_core::recovery::record_unclean_exit(
-                &watchdog_root.join(".infigraph"),
-                "daemon graceful shutdown exceeded its budget",
-            );
+            let mut stores: Vec<std::path::PathBuf> = at_signal
+                .iter()
+                .map(|(root, _)| infigraph_core::place::store_dir(root))
+                .collect();
+            stores.dedup();
+            for store in &stores {
+                infigraph_core::recovery::record_unclean_exit(
+                    store,
+                    "daemon graceful shutdown exceeded its budget",
+                );
+            }
             // Release the read endpoint by hand: exiting here skips every
             // `Drop`, including the listener's, and the socket it leaves
             // behind is what locks the *next* daemon out of this project
             // with `Address already in use`. `bind`'s `try_overwrite` is
             // the other half of this pair; this half spares every reader in
             // between a refused connection.
-            infigraph_core::daemon::read_endpoint::ReadEndpoint::for_root(&watchdog_root).unlink();
+            for (root, _) in &at_signal {
+                infigraph_core::daemon::read_endpoint::ReadEndpoint::for_root(root).unlink();
+            }
             // Likewise the lock's payload: `LockFile`'s `Drop` clears it, and
             // this exit skips that too, leaving `watch.lock` naming a dead pid
             // that reads as a live daemon to whoever is diagnosing one (#188).
-            infigraph_core::lockfile::clear_payload(&watchdog_lock);
+            for (_, lock) in &at_signal {
+                infigraph_core::lockfile::clear_payload(lock);
+            }
+            // A host's own name and lock, for the same two reasons.
+            if let Some(store_dir) = &host {
+                infigraph_core::daemon::host::Listener::unlink(store_dir);
+                infigraph_core::lockfile::clear_payload(&infigraph_core::daemon::host::lock_path(
+                    store_dir,
+                ));
+            }
             // Reap descendants the same way, and for the same reason (#163).
             // SCIP indexers run under `tokio::process` with
             // `kill_on_drop(true)`, which fires from `Drop` -- and
@@ -514,7 +851,10 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
             // Names the files rather than counting them: each carries its
             // indexer and run id, which is what makes the leftovers in
             // `.infigraph/scip-tmp` interpretable afterwards.
-            let abandoned = crate::index::own_pending_scip_scratch(&watchdog_root);
+            let abandoned: Vec<std::path::PathBuf> = at_signal
+                .iter()
+                .flat_map(|(root, _)| crate::index::own_pending_scip_scratch(root))
+                .collect();
             if !abandoned.is_empty() {
                 let names: Vec<String> = abandoned
                     .iter()
@@ -538,7 +878,14 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
         });
     })
     .ok();
+}
 
+/// Serve `started`'s root until it is stopped: its document watcher, its
+/// read service and its write coordinator.
+fn run_root(mut started: StartedRoot, debounce: u64) -> Result<()> {
+    let root = started.root.clone();
+    let root = root.as_path();
+    let stop_rx = started.stop_rx.take().expect("a root is run once");
     // Existing document indexes stay on (docs opt-in, decision 2): record
     // `[docs] enabled = true` for a project that has a `docs.kuzu` and no
     // recorded choice, before the doc thread first reads the switch. Never
@@ -765,7 +1112,7 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
         None::<fn(&infigraph_core::IndexResult)>,
         true,
         Some(on_full_reindex),
-        &daemon_token,
+        &started.token,
         Some(docs_control),
         docs_reads,
     );
@@ -773,7 +1120,7 @@ pub(crate) fn cmd_daemon(root: &Path, debounce: u64) -> Result<()> {
     // Unconditional, so the paths that leave the loop without going through
     // the token (stop_rx, the watch.stop sentinel, a vanished root) still
     // tear down everything hanging off it.
-    daemon_token.cancel();
+    started.token.cancel();
     doc_watch.lock().unwrap().stop();
     coordinator?;
 
@@ -1247,6 +1594,27 @@ pub(crate) fn acquire_watch_lock(lock_path: &Path) -> Result<infigraph_core::loc
             None => anyhow::anyhow!("another watcher is already running"),
         }
     })
+}
+
+/// [`acquire_watch_lock`] for a root a host takes on. Whoever asked for the
+/// root is already polling its lock, and a liveness probe holds the lock for
+/// the instant it looks, so one attempt can lose to the very client it is
+/// made for. A probe is gone at once; a daemon is not, and still refuses.
+fn acquire_watch_lock_past_probes(lock_path: &Path) -> Result<infigraph_core::lockfile::LockFile> {
+    const TRIES: u32 = 40;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
+    for _ in 0..TRIES {
+        if let Some(lock) = infigraph_core::lockfile::try_acquire(lock_path, "cli-watch")? {
+            return Ok(lock);
+        }
+        let held_by_a_probe = infigraph_core::lockfile::read_holder(lock_path)
+            .is_none_or(|holder| holder.role.ends_with("probe"));
+        if !held_by_a_probe {
+            break;
+        }
+        std::thread::sleep(PAUSE);
+    }
+    acquire_watch_lock(lock_path)
 }
 
 pub(crate) fn cmd_scip_import(root: &Path, index_path: &Path) -> Result<()> {

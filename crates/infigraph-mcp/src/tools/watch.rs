@@ -273,14 +273,17 @@ pub fn tool_watch_project(args: &Value) -> Result<String> {
         ));
     }
 
-    // Before either way of watching: a daemon would serve the checkout's own
-    // graph, not the shared one this process reads, and a watcher in this
-    // process is refused by the coordinator after this tool has answered.
-    if infigraph_core::place::StorePlace::of(&root).is_shared() {
+    // Before watching inside this process: a graph worktrees share is
+    // watched by the repository's one daemon, and a watcher here is refused
+    // by the coordinator after this tool has answered.
+    if infigraph_core::place::StorePlace::of(&root).is_shared()
+        && !infigraph_core::daemon::lifecycle::watch_daemon_mode_enabled()
+    {
         return Ok(format!(
             "Not starting a watcher for {root_str}: its graph is shared with the \
-             repository's other worktrees ([graph] shared_worktrees), and this build has no \
-             watcher for a shared graph. Run `infigraph index` there to bring it up to date."
+             repository's other worktrees ([graph] shared_worktrees), which only the \
+             repository's daemon watches, and this process opens the graph itself. Run \
+             `infigraph index` there to bring it up to date."
         ));
     }
 
