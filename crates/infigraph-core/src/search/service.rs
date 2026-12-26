@@ -90,19 +90,21 @@ pub struct CacheKey {
 impl CacheKey {
     pub fn local(root: &Path, source: usize, generation: i64) -> Self {
         let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // The graph's files are at its place; the vectors are the checkout's.
         let dir = root.join(".infigraph");
+        let graph_dir = crate::place::store_dir(&root);
         let stem = crate::graph::names::STEM;
         let revision = [
-            stem.to_owned(),
-            format!("{stem}.wal"),
-            "embeddings.bin".to_owned(),
+            graph_dir.join(stem),
+            graph_dir.join(format!("{stem}.wal")),
+            dir.join("embeddings.bin"),
             // A small embeddings update writes here and leaves
             // `embeddings.bin` alone (`embed::delta`).
-            "embeddings.bin.delta".to_owned(),
+            dir.join("embeddings.bin.delta"),
         ]
         .iter()
-        .map(|name| {
-            std::fs::metadata(dir.join(name))
+        .map(|path| {
+            std::fs::metadata(path)
                 .ok()
                 .map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
         })
@@ -162,7 +164,7 @@ pub fn maintain_caches(timeout: Duration, no_clients_or_reads: bool) -> usize {
     }
 }
 fn cached(key: &CacheKey) -> Option<(CachedSearchData, u64)> {
-    if !key.remote && graph_needs_recovery(&key.root.join(".infigraph")) {
+    if !key.remote && graph_needs_recovery(&crate::place::store_dir(&key.root)) {
         return None;
     }
     cache()

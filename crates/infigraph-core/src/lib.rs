@@ -48,6 +48,7 @@ pub mod patterns;
 pub mod pending_paths;
 pub mod phase_clock;
 pub mod pipelines_trust;
+pub mod place;
 pub mod pools;
 pub mod probe;
 pub mod proclog;
@@ -192,6 +193,9 @@ pub fn open_kuzu_with_retry<T>(
 pub struct CodeIndex {
     root: PathBuf,
     db_path: PathBuf,
+    /// Where `db_path` is, and whether other worktrees keep their graph there
+    /// too ([`place::StorePlace`]).
+    place: place::StorePlace,
     registry: std::sync::Arc<LanguageRegistry>,
     backend_kind: BackendKind,
     /// When set, all file paths and symbol IDs are prefixed with `{namespace}/`.
@@ -368,11 +372,13 @@ impl CodeIndex {
     /// registry (~62 tree-sitter packs) once per repo.
     pub fn open_shared(root: &Path, registry: std::sync::Arc<LanguageRegistry>) -> Result<Self> {
         let root = root.canonicalize().context("invalid project root")?;
-        let db_path = root.join(".infigraph").join(crate::graph::names::STEM);
+        let place = place::StorePlace::of(&root);
+        let db_path = place.graph();
         scip::use_language_registry(registry.clone());
         Ok(Self {
             root,
             db_path,
+            place,
             registry,
             backend_kind: BackendKind::Uninit,
             namespace: None,
@@ -397,9 +403,12 @@ impl CodeIndex {
         let kb = graph::KuzuBackend::open(&db_path)?;
         let registry = std::sync::Arc::new(registry);
         scip::use_language_registry(registry.clone());
+        // A graph at a path the caller chose is nobody's shared place.
+        let place = place::StorePlace::private(&root);
         Ok(Self {
             root,
             db_path,
+            place,
             registry,
             backend_kind: BackendKind::Kuzu(kb),
             namespace: None,
@@ -426,6 +435,33 @@ impl CodeIndex {
     /// already waited out a spawn it had no way to know was needed.
     ///
     /// A no-op once the graph exists, which is every call after the first.
+    /// A writer on this project's graph: in this root's view where worktrees
+    /// share the graph, in the graph's one view otherwise.
+    fn open_writer(&self) -> Result<graph::KuzuBackend> {
+        if self.place.is_shared() {
+            graph::KuzuBackend::open_for_root(&self.db_path, &self.root)
+        } else {
+            graph::KuzuBackend::open(&self.db_path)
+        }
+    }
+
+    /// A reader of this project's graph, as [`CodeIndex::open_writer`].
+    fn open_reader(&self) -> Result<graph::KuzuBackend> {
+        if self.place.is_shared() {
+            graph::KuzuBackend::open_read_only_for_root(&self.db_path, &self.root)
+        } else {
+            graph::KuzuBackend::open_read_only(&self.db_path)
+        }
+    }
+
+    fn open_reader_or_degrade(&self) -> Result<(graph::KuzuBackend, Option<graph::DegradeReason>)> {
+        if self.place.is_shared() {
+            graph::KuzuBackend::open_read_only_or_degrade_for_root(&self.db_path, &self.root)
+        } else {
+            graph::KuzuBackend::open_read_only_or_degrade(&self.db_path)
+        }
+    }
+
     fn bootstrap_graph_for_routing(&self) -> Result<()> {
         if self.db_path.exists() {
             return Ok(());
@@ -441,7 +477,7 @@ impl CodeIndex {
         // Opening creates the database and its schema; dropping it
         // checkpoints and releases the write lock, so the daemon that starts
         // next inherits a complete, foldable graph rather than a live WAL.
-        drop(graph::KuzuBackend::open(&self.db_path).with_context(|| {
+        drop(self.open_writer().with_context(|| {
             format!(
                 "could not create the graph at {} to bootstrap routed access",
                 self.db_path.display()
@@ -471,6 +507,21 @@ impl CodeIndex {
     /// - `kuzu`: open the embedded Kùzu graph DB in this process
     /// - `neo4j`: remote Neo4j sidecar via Bolt (requires `neo4j` feature)
     pub fn init(&mut self) -> Result<()> {
+        self.init_backend()?;
+        // The graph of a worktree that shares one is in the repository's
+        // directory, and opening it makes nothing in the checkout. What an
+        // index writes beside the graph is still the checkout's: vectors,
+        // the search cache, last-run records. Their directory has to exist.
+        if self.place.is_shared() {
+            let own = self.root.join(".infigraph");
+            std::fs::create_dir_all(&own)
+                .with_context(|| format!("failed to create {}", own.display()))?;
+        }
+        Ok(())
+    }
+
+    /// [`CodeIndex::init`]'s choice and open of the backend.
+    fn init_backend(&mut self) -> Result<()> {
         // Refuse a folder of repositories HERE, not in `index()`: `init` is
         // what creates `.infigraph/graph`, and the check must run before that
         // file exists. Guarding only `index()` was useless -- `init` had
@@ -505,7 +556,7 @@ impl CodeIndex {
                 anyhow::bail!("neo4j backend requested but binary compiled without `neo4j` feature")
             }
             BackendChoice::Kuzu => match open_kuzu_with_retry(
-                || graph::KuzuBackend::open(&self.db_path),
+                || self.open_writer(),
                 || graph::lock_probe::probe_graph_lock(&self.db_path, ProbeFor::Write),
                 std::time::Duration::from_secs(3),
             ) {
@@ -563,7 +614,7 @@ impl CodeIndex {
                     let mut recovered = None;
                     for delay_ms in Self::OPEN_RETRY_BACKOFF_MS {
                         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                        match graph::KuzuBackend::open(&self.db_path) {
+                        match self.open_writer() {
                             Ok(kb) => {
                                 recovered = Some(kb);
                                 break;
@@ -643,7 +694,7 @@ impl CodeIndex {
                                 ) {
                                     WalRecovery::Recovered => {
                                         crate::degraded::clear_open_undecided(parent);
-                                        let kb = crate::graph::KuzuBackend::open(&self.db_path)?;
+                                        let kb = self.open_writer()?;
                                         self.backend_kind = BackendKind::Kuzu(kb);
                                         return Ok(());
                                     }
@@ -721,7 +772,7 @@ impl CodeIndex {
                             0,
                             &self.db_path,
                         );
-                        let kb = graph::KuzuBackend::open(&self.db_path).with_context(|| {
+                        let kb = self.open_writer().with_context(|| {
                             format!("graph still unreadable after wipe (was: {last_err})")
                         })?;
                         self.backend_kind = BackendKind::Kuzu(kb);
@@ -796,7 +847,7 @@ impl CodeIndex {
                 // watcher's per-reindex write window should wait it out, not
                 // hard-fail (AIF3X-331 #36).
                 let kb = open_kuzu_with_retry(
-                    || graph::KuzuBackend::open_read_only(&self.db_path),
+                    || self.open_reader(),
                     || graph::lock_probe::probe_graph_lock(&self.db_path, ProbeFor::Read),
                     std::time::Duration::from_secs(3),
                 )?;
@@ -841,7 +892,7 @@ impl CodeIndex {
             }
             BackendChoice::Kuzu => {
                 let (kb, reason) = open_kuzu_with_retry(
-                    || graph::KuzuBackend::open_read_only_or_degrade(&self.db_path),
+                    || self.open_reader_or_degrade(),
                     || graph::lock_probe::probe_graph_lock(&self.db_path, ProbeFor::Read),
                     std::time::Duration::from_secs(3),
                 )?;
@@ -1209,6 +1260,48 @@ impl CodeIndex {
             BackendKind::Kuzu(kb) => Some(kb.store()),
             _ => None,
         }
+    }
+
+    /// For a full reindex of a worktree whose graph is shared with others:
+    /// empties this worktree's view, and removes from the checkout what was
+    /// built from it. The graph file stays, and so does every other
+    /// worktree's view. Called on an open index, so a graph a dead writer
+    /// left is recovered by the open, as for any index.
+    ///
+    /// `false`, with nothing touched, for a root that shares nothing:
+    /// [`ops::wipe_before_full_reindex`] cleared that one before the open.
+    ///
+    /// Refuses, with the view as it was, when the graph is past a size
+    /// guard. Emptying a view frees nothing in a file other views weigh on,
+    /// so the writes that fill it again would all be refused.
+    pub fn start_over_in_shared_graph(&mut self) -> Result<bool> {
+        if !self.place.is_shared() {
+            return Ok(false);
+        }
+        let store = self
+            .graph_store()
+            .context("the graph worktrees share is not open in this process")?;
+        if let Err(guard) =
+            graph::store_util::check_graph_growth_ratio(self.place.dir(), store.db_path())
+        {
+            anyhow::bail!(
+                "{}the graph this worktree shares with its repository's other worktrees is \
+                 past a size guard, and a full reindex of one worktree does not shrink it, so \
+                 this worktree's view is left as it is. The guard said: {guard}. For a shared \
+                 graph, raise the limit it names or run `infigraph restamp-baseline`; \
+                 `infigraph rebuild` in one worktree is not the remedy here",
+                graph::growth_gate::WRITE_REFUSED_PREFIX
+            );
+        }
+        {
+            let lock = store.write_lock()?;
+            let conn = store.connection()?;
+            let view = store.view_of(&self.root)?;
+            store.clear_view(&conn, &lock, view)?;
+        }
+        ops::wipe_view_sidecars(&self.root.join(".infigraph"))
+            .context("removing what was built from this worktree's view")?;
+        Ok(true)
     }
 
     /// Access the language registry.

@@ -28,7 +28,6 @@ use infigraph_core::git_blame::SyncState;
 use infigraph_core::graph::observe::ObservedGraph;
 use infigraph_core::graph::query_exec::{LocalExec, QueryExec};
 use infigraph_core::graph::remote_exec::RemoteExec;
-use infigraph_core::graph::scope::sole_scope_behind;
 use infigraph_core::graph::Scope;
 
 use crate::code_links::{self, CodeLinkRow, LinkKind, CODE_LINKS_VERSION};
@@ -101,7 +100,7 @@ impl Live {
 }
 
 /// The query that reads the members of the groups `keys` name: every symbol
-/// whose id is `key#<something>`. Shared by [`resolve`] and by `linked`, which
+/// whose id is `key#<something>`. Shared by [`resolve_in`] and by `linked`, which
 /// reads the same members through a backend rather than an executor.
 pub(crate) fn group_query(keys: &[&str], scope: Scope) -> String {
     let filter = keys
@@ -116,11 +115,12 @@ pub(crate) fn group_query(keys: &[&str], scope: Scope) -> String {
     )
 }
 
-/// The view a read of the code graph through `exec` is for. These reads get a bare
-/// executor from `ObservedGraph`, which may be a daemon of an older build, so the graph
-/// is asked (see [`sole_scope_behind`]).
+/// The view of a test's graph, which holds one. Outside tests the view comes with the
+/// executor (`ObservedGraph::with_scoped_exec`): the graph may be one that worktrees
+/// share, and then only the observed root says which view is read.
+#[cfg(test)]
 fn scope_of(exec: &dyn QueryExec) -> Scope {
-    sole_scope_behind(exec).unwrap_or(Scope::SOLE_BY_ID)
+    infigraph_core::graph::scope::sole_scope_behind(exec).unwrap_or(Scope::SOLE_BY_ID)
 }
 
 /// The groups among `keys` from the rows [`group_query`] returned: a key whose
@@ -216,10 +216,6 @@ fn rows_of(exec: &dyn QueryExec, cypher: &str) -> Vec<Vec<String>> {
 /// Which of `keys` are live symbols (id -> where), and which `<file>::module`
 /// keys name a file the graph has. A key with no symbol of its own resolves to
 /// the group of same-named symbols it names, if there is one ([`groups_in`]).
-fn resolve(exec: &dyn QueryExec, keys: &[&str]) -> (HashMap<String, Live>, Vec<String>) {
-    resolve_in(exec, keys, scope_of(exec))
-}
-
 fn resolve_in(
     exec: &dyn QueryExec,
     keys: &[&str],
@@ -578,11 +574,9 @@ fn sync_result(
 /// The live symbols among `keys` (key -> where), read as an observer reads the
 /// graph.
 pub(crate) fn live_symbols(root: &Path, keys: &[&str]) -> Result<HashMap<String, Live>> {
-    let graph_path = root
-        .join(".infigraph")
-        .join(infigraph_core::graph::names::STEM);
+    let graph_path = infigraph_core::place::graph_of(root);
     let observed = ObservedGraph::open(root, &graph_path)?;
-    observed.with_exec(|exec| resolve(exec, keys).0)
+    observed.with_scoped_exec(|exec, scope| resolve_in(exec, keys, scope).0)
 }
 
 /// A symbol of a file, as `missing_docs` reads it.
@@ -605,8 +599,8 @@ pub(crate) fn symbols_in_files(
 ) -> Result<HashMap<String, Vec<FileSymbol>>> {
     let graph_path = infigraph_core::graph::names::live_of(root);
     let observed = ObservedGraph::open(root, &graph_path)?;
-    observed.with_exec(|exec| {
-        let in_view = scope_of(exec).holds("s");
+    observed.with_scoped_exec(|exec, scope| {
+        let in_view = scope.holds("s");
         let mut out: HashMap<String, Vec<FileSymbol>> = HashMap::new();
         for batch in files.chunks(BATCH) {
             let list = batch
@@ -641,12 +635,10 @@ pub(crate) fn symbols_in_files(
 /// Whether `key` resolves the way `doctor` judges it: a symbol the graph has,
 /// or a `<file>::module` key whose file the graph has.
 pub(crate) fn key_is_live(root: &Path, key: &str) -> Result<bool> {
-    let graph_path = root
-        .join(".infigraph")
-        .join(infigraph_core::graph::names::STEM);
+    let graph_path = infigraph_core::place::graph_of(root);
     let observed = ObservedGraph::open(root, &graph_path)?;
-    observed.with_exec(|exec| {
-        let (live, modules) = resolve(exec, &[key]);
+    observed.with_scoped_exec(|exec, scope| {
+        let (live, modules) = resolve_in(exec, &[key], scope);
         live.contains_key(key) || modules.iter().any(|m| m == key)
     })
 }
@@ -658,10 +650,10 @@ pub(crate) fn key_is_live(root: &Path, key: &str) -> Result<bool> {
 /// look. The summary check caps this (`HINT_CAP`); the listing does not.
 fn unresolved_keys(
     exec: &dyn QueryExec,
+    scope: Scope,
     keys: &[&str],
     hint_cap: usize,
 ) -> (HashMap<String, Live>, Vec<(String, Miss)>) {
-    let scope = scope_of(exec);
     let (live, modules) = resolve_in(exec, keys, scope);
     let mut unresolved: Vec<(String, Miss)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -701,12 +693,11 @@ pub fn missing_symbols(root: &Path) -> Result<Vec<MissingKey>> {
     if documents.is_empty() {
         return Ok(Vec::new());
     }
-    let graph_path = root
-        .join(".infigraph")
-        .join(infigraph_core::graph::names::STEM);
+    let graph_path = infigraph_core::place::graph_of(root);
     let observed = ObservedGraph::open(root, &graph_path)?;
     let keys: Vec<&str> = documents.iter().map(|r| r.target.as_str()).collect();
-    let (_, unresolved) = observed.with_exec(|exec| unresolved_keys(exec, &keys, usize::MAX))?;
+    let (_, unresolved) =
+        observed.with_scoped_exec(|exec, scope| unresolved_keys(exec, scope, &keys, usize::MAX))?;
     let misses: HashMap<&str, &Miss> = unresolved.iter().map(|(k, m)| (k.as_str(), m)).collect();
     let mut rows: Vec<MissingKey> = documents
         .iter()
@@ -829,9 +820,7 @@ pub fn check_project(root: &Path, docs_sync: bool) -> Vec<CheckResult> {
         return results;
     }
 
-    let graph_path = root
-        .join(".infigraph")
-        .join(infigraph_core::graph::names::STEM);
+    let graph_path = infigraph_core::place::graph_of(root);
     let observed = match ObservedGraph::open(root, &graph_path) {
         Ok(observed) => observed,
         Err(e) => {
@@ -848,7 +837,8 @@ pub fn check_project(root: &Path, docs_sync: bool) -> Vec<CheckResult> {
         }
     };
     let keys: Vec<&str> = documents.iter().map(|r| r.target.as_str()).collect();
-    let outcome = observed.with_exec(|exec| unresolved_keys(exec, &keys, HINT_CAP));
+    let outcome =
+        observed.with_scoped_exec(|exec, scope| unresolved_keys(exec, scope, &keys, HINT_CAP));
     let (live, unresolved) = match outcome {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -1233,7 +1223,8 @@ mod tests {
 
     fn resolved(store: &infigraph_core::graph::GraphStore, keys: &[&str]) -> HashMap<String, Live> {
         let conn = store.connection().unwrap();
-        resolve(&LocalExec::new(&conn), keys).0
+        let exec = LocalExec::new(&conn);
+        resolve_in(&exec, keys, scope_of(&exec)).0
     }
 
     #[test]
@@ -1243,8 +1234,10 @@ mod tests {
             ("a.ts::Obj::k#2", "a.ts", 5, 6),
         ]);
         let conn = store.connection().unwrap();
+        let exec = LocalExec::new(&conn);
         let (_, unresolved) = unresolved_keys(
-            &LocalExec::new(&conn),
+            &exec,
+            scope_of(&exec),
             &["a.ts::Obj::k", "a.ts::Obj::gone"],
             usize::MAX,
         );

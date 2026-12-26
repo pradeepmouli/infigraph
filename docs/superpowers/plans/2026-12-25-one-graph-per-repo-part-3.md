@@ -254,6 +254,53 @@ Left open, on purpose:
 
 ---
 
+# Steps C and D, replanned against the code (2026-12-26)
+
+The two sections below this one are kept as first written. A map of the daemon and of the paths under `.infigraph` (2026-12-26) changes their order and one of their designs. What follows is the order that is built; each step is its own draft PR on top of the one before.
+
+**What the map found**
+
+- Two roots cannot be on one graph file before the place exists. `CodeIndex::open_shared` derives the graph's path from the root, and every lock, sentinel and snapshot beside the graph is found the same way. So "the place" (first written as Step D's second bullet) comes before the daemon.
+- No frame of the daemon's protocol carries a root: the root is the socket's name (`ReadEndpoint::for_root`). More than thirty call sites find a root's daemon by `<root>/.infigraph/watch.lock`. `run_write_coordinator` is 1,674 lines with about forty locals that belong to its one root.
+- A process already shares one `Database` between every handle on one graph file (`graph/shared.rs`).
+- A full reindex, compaction, an id-scheme rebuild, recovery and a snapshot restore all replace the graph file, and with it every view's rows.
+- The drain has no batch cap: it takes the whole queue.
+- Several process-wide values assume one root: `SELF_DAEMON`, the one-entry caches of search, vectors, HNSW and the vector delta, the last-run registry, the docs `DB_LOCK` and `REINDEXING`.
+- `view_map::views_named` sees key markers only. A read with no key marker carries its view as a number in `(x.views & N) <> 0`.
+
+**Step C0: the setting and the place, without a daemon.** `[graph] shared_worktrees` (off), read from the main worktree's config. `StorePlace::of(root)` answers where the graph and everything beside it live: `<root>/.infigraph` when sharing is off or the root is not in a git repository, `<git common dir>/infigraph` when it is on. Every path that belongs to the graph goes through it; every path that belongs to the checkout (config, dirty set, vectors, BM25, the docs store, `watch.lock`, logs) stays under `<root>/.infigraph`. A handle on a shared place opens in its root's view and registers the root on first use. Code that inferred the root from the graph's path is given the root. While sharing is on, a root is served in the process that asks (no daemon), until C1. A whole-file replacement on a shared store drops the other views' rows; each of them indexes from nothing on its next index. Step D makes that restore instead.
+
+**Step C0 as built (2026-12-26).** Branch `feat/shared-place`.
+
+- `place.rs`: `StorePlace::of`, `graph_of`, `store_dir`, `code_store_present`, `config_root_of_store`, `this_process_serves_one_root`. A place is shared only for a process that opens graphs itself: the backend is `kuzu` and the process has not said it serves one root. The default backend routes through a daemon, so with the default nothing is shared yet; that is Step C1.
+- A root that shares nothing keeps `<root>/.infigraph` spelled as the caller gave it. A linked worktree shares only when git's own entry for it points back at it.
+- `CodeIndex` opens a shared place in its root's view: a writer registers the view on first use, a reader of a root with no view gets `NoView` and makes nothing. `NoView` and a refused registration (`ViewRefused`) are refusals, not faults of the file: nothing retries, recovers or sets the graph aside over them.
+- `index.lock` is the place's. `infigraph index` in one worktree waits up to ten minutes for another worktree's index or enrichment, then fails; for a root that shares nothing it skips as before.
+- A full reindex is two calls everywhere (`index --full`, `rebuild`, `group index --full`, `group build`): `ops::wipe_before_full_reindex(root)` before the open, which does nothing for a shared place, and `CodeIndex::start_over_in_shared_graph()` after it, which checks the size guard, empties the view and removes the checkout's vectors, search cache and SCIP ledger. A graph file in the checkout's own `.infigraph` is left alone: it is the one a routed process uses. The size baseline is not restamped after it.
+- A coordinator refuses a root whose place is shared; the daemon says `this_process_serves_one_root` first and so never sees one. No watcher is auto-started for such a root, the MCP watch tool says so up front, and `watcher-missing` is not reported for it.
+- `ObservedGraph::with_scoped_exec` hands an observer its root's view; the docs link checks use it. Doctor's count of duplicate edges is taken over the observed view (`edge_census::table_count_query_in`): counted across views, every pair two worktrees store read as a duplicate.
+- A writer on a shared place creates the checkout's own `.infigraph`, which opening the graph no longer does: vectors and the search cache are written there.
+
+Rulings, each with what it costs if wrong:
+
+- **Both graphs for one root.** A routed process and a `kuzu` process of one root with sharing on use different graphs until C1. Cost: a user who mixes the two sees two answers. Said in the docs of the setting.
+- **Ingested rows.** `clear_view` takes this view's bit from structured edges; node rows are not scoped. The carry file is not written for a shared full reindex. Cost: edges from `infigraph ingest` are gone from that worktree after `index --full` until ingested again. Left for Step D.
+- **Whatever replaces the graph file** (corruption quarantine in `init`, a reader's quarantine of a dead writer's log it cannot recover, the crash-loop budget) still acts on the whole shared file. Other worktrees then index from nothing and readers get `NoView`. One of them is worse than that: a reader that sets the file aside answers "being rebuilt automatically", and nothing rebuilds a shared graph. Step D.
+- **Old symbol ids on a shared graph** cannot happen with graphs this build creates. If they do, `index` refuses and says to remove the shared directory.
+- **`--separate-git-dir`:** the main worktree stays private and its linked worktrees share under the user layer's setting only, since the common directory names no main worktree. Cost: such a repository cannot be switched on from its own config.
+- **A linked worktree reads the main worktree's config** to learn the setting, so a broken config there is warned about in every worktree.
+- **`clear_view` order.** It strips edges, then nodes, in separate statements. A checkpoint between them on a large view could leave files that read as indexed without their edges. Not seen; the fix is to strip `File` first. Step D, with the test hook Step B2 added.
+- **What two worktrees cost (measured, the fork's own `crates/`, 638 files, the second worktree differing in 12).** One shared graph is 49 MB where two graphs are 73 MB. It is not the 37 MB of one graph because edges derived per view are stored per view: both views hold 12,441 of about 12,900 symbols and 14,018 `CALLS` rows as one row each, but every `TESTED_BY` row (7,619) and 2,252 `CALLS` rows are stored once for each view. Making a derived edge between rows both views hold take the second view's bit belongs to the shared writer (Step B). The second worktree's first index takes 50 s where a first index of its own graph takes 14 s, because a shared store has no bulk load and every file is taken one at a time; `worktree init` copying a view (Step D) is the answer to that.
+- **Cost of `StorePlace::of`:** a stat or read of `.git` and the config per call, two per search. Not cached.
+
+**Step C1: one process serves several roots.** One coordinator per root, as today, several of them in one process: each root keeps its own endpoint, its own `watch.lock` and its own leases under its own `.infigraph`, and each coordinator holds a handle in its root's view on the one `Database`. The process holds the place's `daemon.lock`. So the protocol gains no `root` field and the call sites that look for a root's daemon stay as they are. What is new: a control request on a running process, "serve this root too"; the client asks its endpoint which view it is served in; the read service answers in its handle's view and refuses text that names another (by key marker and by the number in a `views &` test); `index.lock` is the place's, taken in turn between roots; a drain writes at most 100 files before it gives the turn up; one coordinator does what belongs to the store (fold, growth, compaction, sweeps); letting go of the store's handle is agreed between the coordinators; the one-entry caches are keyed by root; `SELF_DAEMON` is a set. A root's coordinator ends when its last lease goes or its root is gone; the process ends with its last coordinator.
+
+Why not one coordinator holding a map of roots, as first written: it rewrites the whole of `run_write_coordinator` and every client's way of finding a daemon, to arrive at the same process. One coordinator per root changes what is shared and leaves the rest.
+
+**Step D:** `worktree init` copies a view; `worktree clean` clears one; `index --full` in place; whatever replaces the graph file restores every view; growth per store; `doctor`, `ps`, `gc`, `verify`.
+
+---
+
 # Step C: one daemon serves several roots
 
 Planned to the decision.

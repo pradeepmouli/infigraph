@@ -58,11 +58,29 @@ const SCIP_INDEXER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// contract this must stay inside: only after a verified-healthy checkpoint,
 /// never after an ordinary incremental write.
 pub(crate) fn restamp_growth_baseline(root: &Path) {
-    let dir = root.join(".infigraph");
+    let dir = infigraph_core::place::store_dir(root);
     infigraph_core::graph::stamp_healthy_graph_size(
         &dir,
         &dir.join(infigraph_core::graph::names::STEM),
     );
+}
+
+/// How long `infigraph index` waits for another worktree's index of the
+/// graph they share. An index of this same checkout is skipped as it always
+/// was; another worktree's is somebody else's work, and skipping would leave
+/// this worktree as it was with nothing said but a note.
+const SHARED_INDEX_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What `cmd_index` says once a full reindex has cleared a checkout.
+const CLEANED: &str = "Cleaned .infigraph/ for full reindex (snapshot saved, sessions preserved)";
+
+/// Empties this worktree's view of a graph worktrees share, at the start of a
+/// full reindex, and says so. Nothing for a root that shares nothing.
+fn start_over_in_shared_graph(prism: &mut CodeIndex) -> Result<()> {
+    if prism.start_over_in_shared_graph()? {
+        println!("Emptied this worktree's view of the shared graph; other worktrees keep theirs");
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
@@ -103,6 +121,31 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
         )?;
         match op {
             infigraph_core::ops::IndexOpOutcome::Acquired(g) => Some(g),
+            // The lock of a graph worktrees share is every worktree's: the
+            // holder is, as a rule, another worktree's index or enrichment.
+            infigraph_core::ops::IndexOpOutcome::AlreadyRunning(holder)
+                if infigraph_core::place::StorePlace::of(root).is_shared() =>
+            {
+                let who = holder
+                    .map(|h| format!("{} (PID {})", h.role, h.pid))
+                    .unwrap_or_else(|| "another process".to_string());
+                println!(
+                    "Waiting for {who}, which is indexing the graph this repository's \
+                     worktrees share..."
+                );
+                match infigraph_core::ops::begin_index_op(
+                    root,
+                    "infigraph index",
+                    SHARED_INDEX_WAIT,
+                )
+                .context("the graph this repository's worktrees share stayed busy")?
+                {
+                    infigraph_core::ops::IndexOpOutcome::Acquired(g) => Some(g),
+                    o @ infigraph_core::ops::IndexOpOutcome::AlreadyRunning(_) => {
+                        anyhow::bail!("{}", o.skip_note().unwrap())
+                    }
+                }
+            }
             o @ infigraph_core::ops::IndexOpOutcome::AlreadyRunning(_) => {
                 println!("{}", o.skip_note().unwrap());
                 return Ok(());
@@ -123,15 +166,15 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
     // mode" error (#100 second-incident comment). Not a behavior change in
     // outcome -- a full rebuild is what a human would run anyway -- only
     // removes a confusing dead end.
-    let tg_dir_for_promotion_check = root.join(".infigraph");
+    // The graph is judged where it lives: beside the checkout, or, for
+    // worktrees that share one, in the repository's own directory. A
+    // worktree's `.infigraph` holding no graph is the normal state there.
+    let place = infigraph_core::place::StorePlace::of(root);
+    let tg_dir_for_promotion_check = place.dir().to_path_buf();
     // A graph stored under its old name is a graph: rename it before judging
     // whether one exists, or the promotion below forks the store.
     infigraph_core::graph::migrate::ensure_migrated(&tg_dir_for_promotion_check)?;
-    let full = full
-        || (tg_dir_for_promotion_check.exists()
-            && !tg_dir_for_promotion_check
-                .join(infigraph_core::graph::names::STEM)
-                .exists());
+    let full = full || (tg_dir_for_promotion_check.exists() && !place.graph().exists());
 
     if full {
         // A person asked for this rebuild: the crash-loop breaker stops
@@ -279,14 +322,11 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
             }
             return Ok(());
         } else {
-            let tg_dir = root.join(".infigraph");
-            if tg_dir.exists() {
-                // `op_guard` above already holds .infigraph/index.lock,
-                // satisfying full_reindex_wipe's locking contract.
-                infigraph_core::ops::full_reindex_wipe(&tg_dir)?;
-                println!(
-                    "Cleaned .infigraph/ for full reindex (snapshot saved, sessions preserved)"
-                );
+            // `op_guard` above already holds index.lock, satisfying
+            // full_reindex_wipe's locking contract. A worktree whose graph is
+            // shared is emptied after its open, below.
+            if infigraph_core::ops::wipe_before_full_reindex(root)? {
+                println!("{CLEANED}");
             }
         }
     }
@@ -295,6 +335,9 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
     #[allow(unused_mut)]
     let mut prism = CodeIndex::open(root, registry)?;
     prism.init()?;
+    if full {
+        start_over_in_shared_graph(&mut prism)?;
+    }
 
     // Symbol ids an older infigraph wrote cannot be adopted a file at a time
     // (`graph::id_scheme`): an incremental run would leave the rest under the
@@ -310,10 +353,23 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
         println!(
             "The graph's symbol ids were written by an older infigraph; rebuilding it in full."
         );
+        // Old ids are the whole graph's, and one worktree can rebuild only
+        // its own view: the others would keep the old ids, the graph would
+        // still read as outdated, and every index after this one would start
+        // over again.
+        if place.is_shared() {
+            anyhow::bail!(
+                "the graph this repository's worktrees share ({}) holds symbol ids an older \
+                 infigraph wrote, and no single worktree can rebuild it. Remove that \
+                 directory, then run `infigraph index` in each worktree",
+                place.dir().display()
+            );
+        }
         drop(prism);
-        // `op_guard` above holds .infigraph/index.lock, as the wipe requires.
-        infigraph_core::ops::full_reindex_wipe(&root.join(".infigraph"))?;
-        println!("Cleaned .infigraph/ for full reindex (snapshot saved, sessions preserved)");
+        // `op_guard` above holds index.lock, as the wipe requires.
+        if infigraph_core::ops::wipe_before_full_reindex(root)? {
+            println!("{CLEANED}");
+        }
         prism = CodeIndex::open(root, crate::full_registry(Some(root))?)?;
         prism.init()?;
     }
@@ -357,7 +413,10 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
     // do not -- see `stamp_healthy_graph_size`'s doc comment. The
     // daemon-routed full-reindex branch above already does its own
     // equivalent stamp and returns before reaching this point.
-    if full && !remote {
+    // Not for a worktree whose graph is shared: one view rebuilt is not the
+    // graph rebuilt compactly, and stamping the file at whatever it weighs
+    // now would move the baseline up with every such rebuild.
+    if full && !remote && !place.is_shared() {
         restamp_growth_baseline(root);
     }
 
@@ -583,7 +642,11 @@ pub(crate) fn cmd_index(root: &Path, full: bool, no_embed: bool) -> Result<()> {
     // the child re-stamps once the enriched graph is the real one.
     // Not on an incremental index of an enriched graph: see `index_enriches`.
     if enriches {
-        spawn_scip_child_process(root, &detected_languages, full && !remote);
+        spawn_scip_child_process(
+            root,
+            &detected_languages,
+            full && !remote && !place.is_shared(),
+        );
     }
 
     crate::agent::refresh_project_instructions(root);

@@ -153,19 +153,18 @@ pub(crate) fn cmd_group(root: &Path, action: GroupAction) -> Result<()> {
                     }
                 };
 
-                if full {
-                    let tg_dir = entry.path.join(".infigraph");
-                    if tg_dir.exists() {
-                        // `_op_guard` above holds a flock on this member's
-                        // index.lock, satisfying full_reindex_wipe's locking
-                        // contract (snapshot + sessions-preserve + wipe).
-                        infigraph_core::ops::full_reindex_wipe(&tg_dir)?;
-                        println!("  Cleaned .infigraph/ for full reindex (snapshot saved, sessions preserved)");
-                    }
+                // `_op_guard` above holds a flock on this member's
+                // index.lock, satisfying the wipe's locking contract
+                // (snapshot + sessions-preserve + wipe).
+                if full && infigraph_core::ops::wipe_before_full_reindex(&entry.path)? {
+                    println!("  Cleaned .infigraph/ for full reindex (snapshot saved, sessions preserved)");
                 }
                 let reg = bundled_registry()?;
                 let mut prism = CodeIndex::open(&entry.path, reg)?;
                 prism.init()?;
+                if full && prism.start_over_in_shared_graph()? {
+                    println!("  Emptied this worktree's view of the shared graph; other worktrees keep theirs");
+                }
                 let result = prism.index()?;
                 if let Some(store) = prism.graph_store() {
                     infigraph_core::structured::carry::restore(

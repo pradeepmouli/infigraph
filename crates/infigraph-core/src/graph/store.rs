@@ -760,10 +760,13 @@ pub fn open_failure_is_not_corruption(err: &anyhow::Error) -> bool {
 
 /// An open this build turns away by rule, with the file whole and readable: a graph a
 /// newer build wrote ([`refuse_newer_schema`]), or a store of several views met by a
-/// caller that names none (`views::SeveralViews`). Never retried, since the answer
-/// cannot change, and never recovered from, since nothing is wrong with the file.
+/// caller that names none (`views::SeveralViews`), or a root that has no view in a
+/// graph worktrees share and gets none from this open (`views::is_view_refusal`).
+/// Never retried, since the answer cannot change, and never recovered from, since
+/// nothing is wrong with the file.
 pub fn is_refused_open(err: &anyhow::Error) -> bool {
     super::views::is_several_views(err)
+        || super::views::is_view_refusal(err)
         || err
             .chain()
             .any(|e| e.to_string().contains(NEWER_SCHEMA_REFUSAL))
@@ -2059,11 +2062,30 @@ impl GraphStore {
             .file_name()
             .is_some_and(|n| n == crate::graph::names::STEM)
         {
-            if let Some(root) = self.db_path.parent().and_then(Path::parent) {
-                crate::degraded::live::embeddings_generation_moved(root);
+            if let Some(root) = self.root_written_as(conn, scope) {
+                crate::degraded::live::embeddings_generation_moved(&root);
             }
         }
         Ok(generation)
+    }
+
+    /// The checkout a write as `scope` is a write of: the directory that holds
+    /// `.infigraph` for a graph of its own, the root registered for the view in
+    /// a graph worktrees share. `None` for a graph that is neither.
+    fn root_written_as(&self, conn: &GatedConnection<'_>, scope: Scope) -> Option<PathBuf> {
+        let dir = self.db_path.parent()?;
+        if dir.file_name() == Some(std::ffi::OsStr::new(".infigraph")) {
+            return dir.parent().map(Path::to_path_buf);
+        }
+        if dir.file_name() != Some(std::ffi::OsStr::new(crate::place::SHARED_DIR)) {
+            return None;
+        }
+        super::views::ViewRegistry::load(conn)
+            .ok()?
+            .roots()
+            .into_iter()
+            .find(|(number, root)| *number == scope.view_number() && !root.as_os_str().is_empty())
+            .map(|(_, root)| root)
     }
 
     /// Stamp the graph's SCIP-enrichment generation

@@ -23,7 +23,9 @@ pub enum ObservedGraph {
     Daemon(RemoteExec),
     /// No daemon: opened here, read-only. Boxed: a store is many times a remote handle's
     /// size.
-    Direct(Box<GraphStore>),
+    /// With the root it is read for when the graph is one that worktrees share: the
+    /// root says which view.
+    Direct(Box<GraphStore>, Option<std::path::PathBuf>),
 }
 
 impl ObservedGraph {
@@ -43,9 +45,15 @@ impl ObservedGraph {
     pub fn open(root: &Path, graph_path: &Path) -> Result<Self> {
         match Self::via_live_daemon(root) {
             Some(routed) => Ok(routed),
-            None => Ok(Self::Direct(Box::new(GraphStore::open_read_only(
-                graph_path,
-            )?))),
+            None => {
+                let place = crate::place::StorePlace::of(root);
+                let shared_for =
+                    (place.is_shared() && place.graph() == graph_path).then(|| root.to_path_buf());
+                Ok(Self::Direct(
+                    Box::new(GraphStore::open_read_only(graph_path)?),
+                    shared_for,
+                ))
+            }
         }
     }
 
@@ -63,13 +71,44 @@ impl ObservedGraph {
                     super::scope::sole_scope_behind(exec).unwrap_or(super::Scope::SOLE_BY_ID);
                 Ok(f(&GraphQuery::new_with(exec, scope)))
             }
-            Self::Direct(store) => {
+            Self::Direct(store, shared_for) => {
                 let conn = store.connection()?;
                 let local = LocalExec::new(&conn);
                 let exec: &dyn QueryExec = &local;
-                // The store's one view, whatever its number; a store of several is
-                // refused here until a caller can say which worktree it observes for.
-                Ok(f(&GraphQuery::new_with(exec, store.only_view()?)))
+                // The root's view of a graph worktrees share; else the store's one
+                // view, whatever its number (a store of several is refused there).
+                let scope = match shared_for {
+                    Some(root) => store.view_of(root)?,
+                    None => store.only_view()?,
+                };
+                Ok(f(&GraphQuery::new_with(exec, scope)))
+            }
+        }
+    }
+
+    /// Run `f` over the raw executor together with the view its reads are for:
+    /// the observed root's view of a graph worktrees share, else the graph's
+    /// one view. For a reader that writes its own statements; a statement that
+    /// names no view reads every worktree's rows.
+    pub fn with_scoped_exec<T>(
+        &self,
+        f: impl FnOnce(&dyn QueryExec, super::Scope) -> T,
+    ) -> Result<T> {
+        match self {
+            Self::Daemon(remote) => {
+                let exec: &dyn QueryExec = remote;
+                // The daemon may be of the build before `views`: ask its graph.
+                let scope =
+                    super::scope::sole_scope_behind(exec).unwrap_or(super::Scope::SOLE_BY_ID);
+                Ok(f(exec, scope))
+            }
+            Self::Direct(store, shared_for) => {
+                let conn = store.connection()?;
+                let scope = match shared_for {
+                    Some(root) => store.view_of(root)?,
+                    None => store.only_view()?,
+                };
+                Ok(f(&LocalExec::new(&conn), scope))
             }
         }
     }
@@ -79,7 +118,7 @@ impl ObservedGraph {
     pub fn with_exec<T>(&self, f: impl FnOnce(&dyn QueryExec) -> T) -> Result<T> {
         match self {
             Self::Daemon(remote) => Ok(f(remote)),
-            Self::Direct(store) => {
+            Self::Direct(store, _) => {
                 let conn = store.connection()?;
                 Ok(f(&LocalExec::new(&conn)))
             }

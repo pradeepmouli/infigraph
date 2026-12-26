@@ -183,7 +183,7 @@ pub fn refuse_nested_checkout(root: &Path, start: &Path) -> Result<()> {
     let start = infigraph_core::project::canonicalize_lenient(start);
     let root = infigraph_core::project::canonicalize_lenient(root);
     if infigraph_core::project::is_linked_worktree_root(&root)
-        && !infigraph_core::graph::names::store_present(&root.join(".infigraph"))
+        && !infigraph_core::place::code_store_present(&root)
     {
         bail!(
             "{} is a linked worktree with no index of its own: run `infigraph worktree init` \

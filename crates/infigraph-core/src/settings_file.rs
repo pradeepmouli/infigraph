@@ -104,8 +104,7 @@ impl<'a> ConfigScope<'a> {
     /// `.infigraph/config.toml` happens to sit beside it.
     pub fn of_infigraph_dir(infigraph_dir: Option<&'a Path>) -> Self {
         infigraph_dir
-            .filter(|dir| dir.file_name() == Some(std::ffi::OsStr::new(".infigraph")))
-            .and_then(Path::parent)
+            .and_then(crate::place::config_root_of_store)
             .map_or(ConfigScope::User, ConfigScope::Project)
     }
 }

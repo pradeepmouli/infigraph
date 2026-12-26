@@ -68,10 +68,23 @@ fn unquote(cell: &str) -> &str {
     cell.trim().trim_matches('"')
 }
 
-/// The query that counts one table. The only place its text is written.
+/// The query that counts one table, over every row it holds. The only place its
+/// text is written, with [`table_count_query_in`].
 pub fn table_count_query(table: &str, src: &str, dst: &str) -> String {
     format!(
         "MATCH (a:{src})-[r:{table}]->(b:{dst}) \
+         RETURN '{table}' AS t, count(r) AS rows, count(DISTINCT a.id + '|' + b.id) AS pairs"
+    )
+}
+
+/// [`table_count_query`] over the edges one view holds. In a graph worktrees share, a
+/// pair two views hold can be stored once for each, and both name it by the same ids:
+/// counted across views, every such pair would read as a duplicate that a rebuild
+/// removes, and it is neither.
+pub fn table_count_query_in(table: &str, src: &str, dst: &str, scope: super::Scope) -> String {
+    let in_view = scope.holds("r");
+    format!(
+        "MATCH (a:{src})-[r:{table}]->(b:{dst}) WHERE {in_view} \
          RETURN '{table}' AS t, count(r) AS rows, count(DISTINCT a.id + '|' + b.id) AS pairs"
     )
 }

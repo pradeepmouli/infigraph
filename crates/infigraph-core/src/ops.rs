@@ -51,8 +51,10 @@ impl IndexOpOutcome {
     }
 }
 
+/// The lock on whole-index operations. It is the graph's: the worktrees of a
+/// repository that share one graph take turns on one lock.
 pub(crate) fn index_lock_path(root: &Path) -> std::path::PathBuf {
-    root.join(".infigraph").join("index.lock")
+    crate::place::store_dir(root).join("index.lock")
 }
 
 /// Whether `index.lock` is currently held by this same process. Used by
@@ -288,6 +290,61 @@ pub fn full_reindex_wipe(tg_dir: &Path) -> Result<()> {
     }
 
     wipe_result
+}
+
+/// What a full reindex of `root` clears before the graph is opened: the
+/// checkout's `.infigraph`, graph included, with a snapshot taken first
+/// ([`full_reindex_wipe`]). `false` when nothing was there to clear, and for a
+/// worktree whose graph is shared with others, whose graph file is not its
+/// own to remove: [`crate::CodeIndex::start_over_in_shared_graph`] empties its
+/// view once the graph is open. Every caller that rebuilds a root in full
+/// goes through this pair, so none of them wipes a checkout and then rebuilds
+/// nothing. The caller holds `index.lock`.
+pub fn wipe_before_full_reindex(root: &Path) -> Result<bool> {
+    if crate::place::StorePlace::of(root).is_shared() {
+        return Ok(false);
+    }
+    let tg_dir = root.join(".infigraph");
+    if !tg_dir.exists() {
+        return Ok(false);
+    }
+    full_reindex_wipe(&tg_dir)?;
+    Ok(true)
+}
+
+/// Names in a checkout's `.infigraph` that are built from its view of the
+/// graph and read back by later runs: the search cache and SCIP's scratch and
+/// import ledger. With [`DERIVED_PREFIXES`], what a full reindex of a worktree
+/// whose graph is shared removes from the checkout.
+const VIEW_SIDECARS: &[&str] = &["bm25_cache.bin", "scip-imports.json", "scip-tmp"];
+
+/// Removes from `tg_dir` what was built from the checkout's view of a graph
+/// worktrees share: vectors, the vector index, clone bodies, the search cache,
+/// SCIP's ledger, last-run records. A graph file found here is not that graph:
+/// it is the one a process routed through this root's daemon keeps, and it
+/// stays, with its locks, logs and notes.
+pub(crate) fn wipe_view_sidecars(tg_dir: &Path) -> std::io::Result<()> {
+    let Ok(entries) = std::fs::read_dir(tg_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let built_from_the_view = VIEW_SIDECARS.contains(&name.as_ref())
+            || DERIVED_PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        if !built_from_the_view {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
