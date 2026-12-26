@@ -254,6 +254,30 @@ Left open, on purpose:
 
 ---
 
+# Steps C and D, replanned against the code (2026-12-26)
+
+The two sections below this one are kept as first written. A map of the daemon and of the paths under `.infigraph` (2026-12-26) changes their order and one of their designs. What follows is the order that is built; each step is its own draft PR on top of the one before.
+
+**What the map found**
+
+- Two roots cannot be on one graph file before the place exists. `CodeIndex::open_shared` derives the graph's path from the root, and every lock, sentinel and snapshot beside the graph is found the same way. So "the place" (first written as Step D's second bullet) comes before the daemon.
+- No frame of the daemon's protocol carries a root: the root is the socket's name (`ReadEndpoint::for_root`). More than thirty call sites find a root's daemon by `<root>/.infigraph/watch.lock`. `run_write_coordinator` is 1,674 lines with about forty locals that belong to its one root.
+- A process already shares one `Database` between every handle on one graph file (`graph/shared.rs`).
+- A full reindex, compaction, an id-scheme rebuild, recovery and a snapshot restore all replace the graph file, and with it every view's rows.
+- The drain has no batch cap: it takes the whole queue.
+- Several process-wide values assume one root: `SELF_DAEMON`, the one-entry caches of search, vectors, HNSW and the vector delta, the last-run registry, the docs `DB_LOCK` and `REINDEXING`.
+- `view_map::views_named` sees key markers only. A read with no key marker carries its view as a number in `(x.views & N) <> 0`.
+
+**Step C0: the setting and the place, without a daemon.** `[graph] shared_worktrees` (off), read from the main worktree's config. `StorePlace::of(root)` answers where the graph and everything beside it live: `<root>/.infigraph` when sharing is off or the root is not in a git repository, `<git common dir>/infigraph` when it is on. Every path that belongs to the graph goes through it; every path that belongs to the checkout (config, dirty set, vectors, BM25, the docs store, `watch.lock`, logs) stays under `<root>/.infigraph`. A handle on a shared place opens in its root's view and registers the root on first use. Code that inferred the root from the graph's path is given the root. While sharing is on, a root is served in the process that asks (no daemon), until C1. A whole-file replacement on a shared store drops the other views' rows; each of them indexes from nothing on its next index. Step D makes that restore instead.
+
+**Step C1: one process serves several roots.** One coordinator per root, as today, several of them in one process: each root keeps its own endpoint, its own `watch.lock` and its own leases under its own `.infigraph`, and each coordinator holds a handle in its root's view on the one `Database`. The process holds the place's `daemon.lock`. So the protocol gains no `root` field and the call sites that look for a root's daemon stay as they are. What is new: a control request on a running process, "serve this root too"; the client asks its endpoint which view it is served in; the read service answers in its handle's view and refuses text that names another (by key marker and by the number in a `views &` test); `index.lock` is the place's, taken in turn between roots; a drain writes at most 100 files before it gives the turn up; one coordinator does what belongs to the store (fold, growth, compaction, sweeps); letting go of the store's handle is agreed between the coordinators; the one-entry caches are keyed by root; `SELF_DAEMON` is a set. A root's coordinator ends when its last lease goes or its root is gone; the process ends with its last coordinator.
+
+Why not one coordinator holding a map of roots, as first written: it rewrites the whole of `run_write_coordinator` and every client's way of finding a daemon, to arrive at the same process. One coordinator per root changes what is shared and leaves the rest.
+
+**Step D:** `worktree init` copies a view; `worktree clean` clears one; `index --full` in place; whatever replaces the graph file restores every view; growth per store; `doctor`, `ps`, `gc`, `verify`.
+
+---
+
 # Step C: one daemon serves several roots
 
 Planned to the decision.
