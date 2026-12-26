@@ -571,16 +571,47 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     /// `file -> content_hash` for every indexed module.
+    ///
+    /// A version that was not written to its end (`graph::complete`) is listed with no
+    /// content: the graph holds rows for the file, so the file is known and is removed
+    /// when it leaves the disk, and no content on disk matches it, so it is written again.
     pub fn get_file_hashes(&self) -> Result<std::collections::HashMap<String, String>> {
         let in_view = self.scope.holds("m");
-        let rows = self.raw_query(&format!(
-            "MATCH (m:Module) WHERE {in_view} RETURN m.file, m.content_hash"
-        ))?;
+        let rows = match self.raw_query(&format!(
+            "MATCH (m:Module) WHERE {in_view} RETURN m.file, m.content_hash, m.complete"
+        )) {
+            Ok(rows) => rows,
+            // A graph no writer of this build has opened yet has no such column, and
+            // every version it holds counts as whole. Only for that: any other failure
+            // is the read's failure, and never "everything is whole".
+            Err(e) if format!("{e:#}").contains("complete") && self.predates_complete() => self
+                .raw_query(&format!(
+                    "MATCH (m:Module) WHERE {in_view} RETURN m.file, m.content_hash, true"
+                ))?,
+            Err(e) => return Err(e),
+        };
         Ok(rows
             .into_iter()
-            .filter(|r| r.len() >= 2)
-            .map(|r| (r[0].clone(), r[1].clone()))
+            .filter_map(|r| <[String; 3]>::try_from(r).ok())
+            .map(|[file, hash, complete]| {
+                let whole = complete.eq_ignore_ascii_case("true");
+                (file, if whole { hash } else { String::new() })
+            })
             .collect())
+    }
+
+    /// Whether the graph's stamp is from a schema whose `Module` rows did not say
+    /// whether they are whole, or the graph has no stamp. A stamp that cannot be read
+    /// answers no.
+    fn predates_complete(&self) -> bool {
+        self.raw_query("MATCH (g:GraphMeta {id: 'singleton'}) RETURN g.schema_version")
+            .ok()
+            .is_some_and(|rows| {
+                let stamp = rows
+                    .first()
+                    .and_then(|row| row.first()?.parse::<i64>().ok());
+                stamp.is_none_or(|stamp| stamp < super::schema::COMPLETE_SINCE_SCHEMA)
+            })
     }
 
     /// Every file as the SCIP indexers' inputs see it (`scip::freshness`): its

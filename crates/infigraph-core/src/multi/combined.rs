@@ -167,6 +167,10 @@ pub fn build_combined_graph(registry: &Registry, group_name: &str) -> Result<Com
             ))
             .map_err(|e| anyhow::anyhow!("COPY Module FROM failed: {e}"))?;
         let _ = std::fs::remove_file(&mod_out);
+        // The combined graph is built whole or thrown away, so what it holds is whole.
+        combined_conn
+            .query("MATCH (m:Module) SET m.complete = true")
+            .map_err(|e| anyhow::anyhow!("marking the combined modules whole failed: {e}"))?;
 
         // Export File table
         let file_export = tmp.join(format!("{}_files.parquet", repo_name));

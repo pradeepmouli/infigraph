@@ -263,8 +263,10 @@ fn cozo_relation_name(ddl: &str) -> Option<String> {
 
 /// Columns only the embedded engine's schema has. `views` is the worktree scope
 /// (`graph::scope`): the embedded engine can hold several views of a repository in one
-/// graph, the Cozo backend holds one and needs no column to say so.
-const ENGINE_ONLY_COLUMNS: &[&str] = &["views"];
+/// graph, the Cozo backend holds one and needs no column to say so. `complete` marks a
+/// file version written to its end (`graph::complete`): the embedded engine's bulk load
+/// commits table by table, which is what can leave a version half written.
+const ENGINE_ONLY_COLUMNS: &[&str] = &["views", "complete"];
 
 /// Mapping from Kuzu node table names to their CozoDB equivalents.
 fn kuzu_to_cozo_table_name(kuzu: &str) -> &str {

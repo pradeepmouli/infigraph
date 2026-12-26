@@ -179,6 +179,11 @@ pub const MIGRATIONS: &[&str] = &[
     "ALTER TABLE CONTAINS_FOLDER ADD views INT64 DEFAULT 1",
     "ALTER TABLE DEFINES ADD views INT64 DEFAULT 1",
     "ALTER TABLE CALLS_SERVICE ADD views INT64 DEFAULT 1",
+    // Whether the file version was written to its end (`graph::complete`). False until
+    // the write's last statement says otherwise, so a row from a writer that never says
+    // it is written again and never trusted. The rows a graph held before the column
+    // are counted as whole on the first open by a writer.
+    "ALTER TABLE Module ADD complete BOOLEAN DEFAULT false",
 ];
 
 /// The schema version THIS binary writes (R8.1, #85). Bump it whenever
@@ -199,7 +204,16 @@ pub const MIGRATIONS: &[&str] = &[
 /// 4: the graph has a `View` table, and each view's generation counters are on its row
 /// there. A binary from before it counts on `GraphMeta`, so a write of its would move a
 /// counter nothing reads any more, and it must not write this graph.
-pub const SCHEMA_VERSION: i64 = 4;
+///
+/// 5: `Module.complete` says a file version was written to its end, and an index trusts
+/// only a version that says so. A binary from before it trusts every `Module` row, a
+/// half-written one included, so it must not read which files this graph holds.
+pub const SCHEMA_VERSION: i64 = 5;
+
+/// The first [`SCHEMA_VERSION`] whose `Module` rows say whether they are whole. A graph
+/// stamped below it has no such column until a writer opens it, and every version it
+/// holds counts as whole.
+pub const COMPLETE_SINCE_SCHEMA: i64 = 5;
 
 /// The first [`SCHEMA_VERSION`] whose graphs count their generations on `View` rows. A
 /// graph stamped below it counts on `GraphMeta` until a writer opens it.
@@ -321,6 +335,7 @@ pub const CREATE_SCHEMA: &[&str] = &[
         content_hash STRING,
         summary STRING,
         views INT64 DEFAULT 1,
+        complete BOOLEAN DEFAULT false,
         PRIMARY KEY(id)
     )",
     "CREATE NODE TABLE IF NOT EXISTS Cluster(
