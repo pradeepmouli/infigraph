@@ -17,6 +17,7 @@ use super::queries::GraphQuery;
 use super::scip_carry::ScipCarry;
 use super::scope::Scope;
 use super::store::GraphStore;
+use super::store_parquet::ImportsFrom;
 use super::store_util::IncomingEdges;
 use super::{
     ApiSymbol, ArchitectureStats, BranchInfo, ComplexityRow, DeadCodeRow, FileDeps, GraphStats,
@@ -414,16 +415,30 @@ impl GraphBackend for KuzuBackend {
             }
             let _phase = crate::write_phase::enter(&"bulk-index: COPY FROM parquet", batch);
             let conn = self.store.connection()?;
+            // Over a graph that held rows already, the file an import names is usually
+            // outside the batch: the loader leaves the imports to the pass below.
+            let imports = if existing_hashes_empty {
+                ImportsFrom::TheBatch
+            } else {
+                ImportsFrom::TheGraph
+            };
             self.store
-                .upsert_all_parquet_conn(&conn, extractions, &write_lock, self.scope)?;
+                .load_parquet_conn(&conn, extractions, &write_lock, self.scope, imports)?;
             drop(conn);
             let _phase = crate::write_phase::enter(&"bulk-index: restore incoming edges", batch);
             self.store
                 .transaction(|conn| {
                     scip.restore(conn)?;
-                    incoming.restore(conn)
+                    incoming.restore(conn)?;
+                    // After what was carried, so that a failure here costs import
+                    // edges and not the carried data.
+                    if imports == ImportsFrom::TheGraph {
+                        super::store_util::write_resolved_imports(conn, extractions, self.scope)
+                            .context("writing the imports of the batch")?;
+                    }
+                    Ok(())
                 })
-                .context("restoring the SCIP data of the replaced symbols")?;
+                .context("restoring what the batch carried and writing its imports")?;
         } else {
             // Per-file UNWIND path for small incremental updates. The gate
             // re-runs the growth check every few files (#132 gap 1): the
@@ -443,7 +458,8 @@ impl GraphBackend for KuzuBackend {
                         )?;
                     }
                     scip.restore(conn)?;
-                    incoming.restore(conn)
+                    incoming.restore(conn)?;
+                    super::store_util::write_resolved_imports(conn, extractions, self.scope)
                 })
                 .context("index transaction for the incremental batch")?;
         }
