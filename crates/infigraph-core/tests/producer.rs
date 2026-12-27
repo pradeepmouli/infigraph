@@ -8,12 +8,57 @@ use infigraph_core::daemon::queue::IndexWorkQueue;
 use infigraph_core::watch::producer::ProducerConfig;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio_util::sync::CancellationToken;
 
 /// The test stall hook's file name (`INFIGRAPH_TEST_WATCH_REGISTER_STALL_FILE`).
 /// Root-relative, so a producer in another test never stalls, and one value
 /// for every test here because the variable is process-wide.
 const STALL: &str = "register-stall";
+
+/// The canary's variables and the true-up counter belong to the process, and
+/// every producer here reads the one and adds to the other. A test that sets a
+/// variable or counts true-ups runs alone ([`Alone::with_canary`],
+/// [`Alone::now`]); the rest run beside each other ([`beside_others`]).
+static PROCESS: RwLock<()> = RwLock::const_new(());
+
+async fn beside_others() -> RwLockReadGuard<'static, ()> {
+    PROCESS.read().await
+}
+
+struct Alone {
+    _process: RwLockWriteGuard<'static, ()>,
+}
+
+const CANARY_MS: &str = "INFIGRAPH_TEST_WATCH_CANARY_MS";
+const CANARY_DEAF: &str = "INFIGRAPH_TEST_WATCH_CANARY_DEAF";
+
+impl Alone {
+    async fn now() -> Self {
+        Self {
+            _process: PROCESS.write().await,
+        }
+    }
+
+    /// `ms` is the canary's `<period>,<wait>`; a `deaf` producer ignores the
+    /// events of its own probes.
+    async fn with_canary(ms: &str, deaf: bool) -> Self {
+        let alone = Self::now().await;
+        std::env::set_var(CANARY_MS, ms);
+        if deaf {
+            std::env::set_var(CANARY_DEAF, "1");
+        }
+        alone
+    }
+}
+
+/// Also when the test fails, so that the next one does not inherit them.
+impl Drop for Alone {
+    fn drop(&mut self) {
+        std::env::remove_var(CANARY_MS);
+        std::env::remove_var(CANARY_DEAF);
+    }
+}
 
 fn config(root: PathBuf) -> ProducerConfig {
     ProducerConfig {
@@ -44,8 +89,10 @@ async fn wait_until_watching(root: &Path, queue: &Arc<Mutex<IndexWorkQueue>>) {
     infigraph_core::dirty::clear_dirty(&root.join(".infigraph"), &[PROBE.to_string()]).unwrap();
 }
 
-/// Write `rel` once a second until the producer queues it, for at most
-/// `tries` polls of 100ms.
+/// Write `rel` every five seconds until the producer queues it, for at most
+/// `tries` polls of 100ms. Not every second: the producer hands a change on
+/// after one second without another, so a write a second can keep it waiting
+/// for good.
 ///
 /// Used after writing a file that must be ignored: events arrive in order,
 /// so once `rel` is queued the earlier write has been judged. A fixed sleep
@@ -57,7 +104,7 @@ async fn write_until_queued(
     tries: u32,
 ) {
     for i in 0..tries {
-        if i % 10 == 0 {
+        if i % 50 == 0 {
             std::fs::write(root.join(rel), format!("def written(): return {i}")).unwrap();
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -89,6 +136,7 @@ fn assert_ignored(root: &Path, queue: &Arc<Mutex<IndexWorkQueue>>, unwanted: &st
 /// needed `store_util::is_lockfile` beside it at the same call site.
 #[tokio::test]
 async fn producer_ignores_dependency_lockfiles_a_language_pack_does_claim() {
+    let _process = beside_others().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -113,7 +161,7 @@ async fn producer_ignores_dependency_lockfiles_a_language_pack_does_claim() {
     )
     .unwrap();
 
-    write_until_queued(&root, &queue, "after.py", 100).await;
+    write_until_queued(&root, &queue, "after.py", 300).await;
     assert_ignored(
         &root,
         &queue,
@@ -131,6 +179,7 @@ async fn producer_ignores_dependency_lockfiles_a_language_pack_does_claim() {
 /// all. Queued after registration, so nothing can fall between the two.
 #[tokio::test]
 async fn producer_queues_a_true_up_once_it_is_watching() {
+    let _process = beside_others().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -163,6 +212,7 @@ async fn producer_queues_a_true_up_once_it_is_watching() {
 
 #[tokio::test]
 async fn producer_feeds_the_queue_on_a_real_file_change() {
+    let _process = beside_others().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -180,7 +230,7 @@ async fn producer_feeds_the_queue_on_a_real_file_change() {
     });
 
     wait_until_watching(&root, &queue).await;
-    write_until_queued(&root, &queue, "main.py", 100).await;
+    write_until_queued(&root, &queue, "main.py", 300).await;
 
     token.cancel();
     handle.await.unwrap();
@@ -194,6 +244,7 @@ async fn producer_feeds_the_queue_on_a_real_file_change() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_producer_never_runs_in_the_background_qos_class() {
+    let _process = beside_others().await;
     // <sys/qos.h>. Declared here with a plain integer: the `libc` crate models
     // the class as an enum, and a value outside it would be undefined behaviour.
     const QOS_CLASS_UTILITY: u32 = 0x11;
@@ -280,6 +331,7 @@ async fn the_producer_never_runs_in_the_background_qos_class() {
 /// touched under the root accumulates in a dirty set that never drains.
 #[tokio::test]
 async fn producer_ignores_files_no_language_pack_claims() {
+    let _process = beside_others().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -298,7 +350,7 @@ async fn producer_ignores_files_no_language_pack_claims() {
     wait_until_watching(&root, &queue).await;
     std::fs::write(root.join("notes.unclaimedext"), "not source of any kind").unwrap();
 
-    write_until_queued(&root, &queue, "after.py", 100).await;
+    write_until_queued(&root, &queue, "after.py", 300).await;
     assert_ignored(
         &root,
         &queue,
@@ -313,6 +365,7 @@ async fn producer_ignores_files_no_language_pack_claims() {
 
 #[tokio::test]
 async fn producer_exits_promptly_on_cancellation() {
+    let _process = beside_others().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -345,6 +398,7 @@ async fn producer_exits_promptly_on_cancellation() {
 /// on the root failed with "another watcher is already running".
 #[tokio::test]
 async fn producer_exits_promptly_on_cancellation_while_registration_is_stalled() {
+    let _process = beside_others().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -385,6 +439,7 @@ async fn producer_exits_promptly_on_cancellation_while_registration_is_stalled()
 #[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn producer_exits_promptly_on_cancellation_while_a_new_directory_registration_is_stalled() {
+    let _process = beside_others().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -459,11 +514,10 @@ impl infigraph_core::watch::sink::WatchSink for Recorder {
 /// were lost.
 #[tokio::test(flavor = "current_thread")]
 async fn a_deaf_subscription_tells_every_attached_sink_to_rescan() {
+    let _process = Alone::with_canary("300,600", true).await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
-    std::env::set_var("INFIGRAPH_TEST_WATCH_CANARY_MS", "300,600");
-    std::env::set_var("INFIGRAPH_TEST_WATCH_CANARY_DEAF", "1");
     let seen = Arc::new(Mutex::new(Vec::new()));
     infigraph_core::watch::sink::request_attach(&root, Box::new(Recorder(Arc::clone(&seen))));
 
@@ -486,8 +540,6 @@ async fn a_deaf_subscription_tells_every_attached_sink_to_rescan() {
     }
     token.cancel();
     handle.await.unwrap();
-    std::env::remove_var("INFIGRAPH_TEST_WATCH_CANARY_MS");
-    std::env::remove_var("INFIGRAPH_TEST_WATCH_CANARY_DEAF");
     assert!(
         rescans >= 2,
         "the attach and the canary miss each tell the sink to rescan, saw {rescans}"
@@ -500,11 +552,10 @@ async fn a_deaf_subscription_tells_every_attached_sink_to_rescan() {
 /// a stream that delivers nothing looks like from inside.
 #[tokio::test]
 async fn a_watcher_that_never_sees_its_probe_degrades_the_project() {
+    let _process = Alone::with_canary("300,600", true).await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
-    std::env::set_var("INFIGRAPH_TEST_WATCH_CANARY_MS", "300,600");
-    std::env::set_var("INFIGRAPH_TEST_WATCH_CANARY_DEAF", "1");
 
     let queue = Arc::new(Mutex::new(IndexWorkQueue::new()));
     let token = CancellationToken::new();
@@ -526,8 +577,6 @@ async fn a_watcher_that_never_sees_its_probe_degrades_the_project() {
     }
     token.cancel();
     handle.await.unwrap();
-    std::env::remove_var("INFIGRAPH_TEST_WATCH_CANARY_MS");
-    std::env::remove_var("INFIGRAPH_TEST_WATCH_CANARY_DEAF");
     assert!(
         degraded,
         "a watcher blind to its own probe must be reported as degraded"
@@ -538,10 +587,10 @@ async fn a_watcher_that_never_sees_its_probe_degrades_the_project() {
 /// cost no extra true-up (the startup one is the only whole-project pass).
 #[tokio::test]
 async fn a_healthy_watcher_sees_its_probes_and_queues_no_true_up_for_them() {
+    let _process = Alone::with_canary("300,3000", false).await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
-    std::env::set_var("INFIGRAPH_TEST_WATCH_CANARY_MS", "300,3000");
 
     let queue = Arc::new(Mutex::new(IndexWorkQueue::new()));
     let token = CancellationToken::new();
@@ -557,7 +606,6 @@ async fn a_healthy_watcher_sees_its_probes_and_queues_no_true_up_for_them() {
     let after = infigraph_core::watch::producer::true_ups_queued();
     token.cancel();
     handle.await.unwrap();
-    std::env::remove_var("INFIGRAPH_TEST_WATCH_CANARY_MS");
     assert!(
         degraded.is_empty(),
         "a healthy watcher is not degraded: {degraded:?}"
@@ -571,6 +619,7 @@ async fn a_healthy_watcher_sees_its_probes_and_queues_no_true_up_for_them() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_new_excluded_directory_rebuilds_the_subscription_once_and_an_unchanged_tree_never() {
+    let _process = Alone::now().await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::create_dir_all(root.join(".infigraph")).unwrap();
@@ -630,6 +679,7 @@ struct Storm {
 /// else can fill it). Returns how long that took (`None`: 90s) and how many
 /// whole-project passes the producer queued meanwhile.
 async fn storm_then_edit(storm: Storm) -> (Option<std::time::Duration>, u64, u64) {
+    let _process = Alone::now().await;
     const CHURN: std::time::Duration = std::time::Duration::from_secs(30);
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();

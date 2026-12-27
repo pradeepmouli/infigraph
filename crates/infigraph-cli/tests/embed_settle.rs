@@ -59,13 +59,18 @@ fn has_vector(root: &Path, id: &str) -> bool {
 
 /// Saves new functions into `file` until the daemon's file watch, which is
 /// registered a moment after `watch.lock` is taken, has seen one.
+///
+/// Each save gets several times the settle period: from the write to the
+/// vector is the watcher's 1s window, the 2s settle and the update itself,
+/// 3.7 to 4.0s on an idle Linux machine, and a save that has not made it by
+/// then is replaced by the next one and never does.
 fn wait_until_watched(root: &Path, home: &Path) {
     let mut n = 0;
     assert!(
-        eventually(Duration::from_secs(60), || {
+        eventually(Duration::from_secs(120), || {
             n += 1;
             std::fs::write(root.join("warm.py"), format!("def warm_{n}():\n    pass\n")).unwrap();
-            eventually(Duration::from_secs(4), || {
+            eventually(Duration::from_secs(20), || {
                 has_vector(root, &format!("warm.py::warm_{n}"))
             })
         }),

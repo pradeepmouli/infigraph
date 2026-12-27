@@ -604,7 +604,9 @@ mod tests {
     /// times while another spins on `try_write_lock` and checks its mark after each
     /// win. Probabilistic: it cannot raise a false alarm, but a clean run is evidence,
     /// not proof; `WriteLock`'s explicit `Drop` is what makes the order independent of
-    /// field order.
+    /// field order. Both sides try rather than wait: a waiting writer sleeps up to half
+    /// a second between tries, so against a spinner that has the lock nearly all the
+    /// time it needed most of two hours for its handovers on a Linux runner.
     #[test]
     fn a_new_write_lock_holder_is_never_unmarked_by_the_previous_one_dropping() {
         let (_dir, store) = store();
@@ -622,12 +624,15 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| {
                 let _done = SetOnDrop(&done);
-                for _ in 0..4000 {
-                    drop(
-                        store
-                            .write_lock_with_timeout(Duration::from_secs(60))
-                            .unwrap(),
-                    );
+                let mut handovers = 0;
+                while handovers < 20_000 {
+                    match store.try_write_lock().unwrap() {
+                        Some(lock) => {
+                            drop(lock);
+                            handovers += 1;
+                        }
+                        None => std::thread::yield_now(),
+                    }
                 }
             });
             s.spawn(|| {

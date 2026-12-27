@@ -35,8 +35,10 @@ use serde_json::{json, Value};
 pub mod stdio;
 
 /// `Transport` and `channel`: a pipe or a unix socket as a server's stderr.
+#[cfg(unix)]
 #[path = "../../../infigraph-core/tests/common/stderr_channel.rs"]
 pub mod stderr_channel;
+#[cfg(unix)]
 pub use stderr_channel::Transport;
 
 /// A tiny project with a graph, a document index and a git history.
@@ -524,6 +526,7 @@ pub fn start_supervisor_with(
 
 /// [`start_supervisor`] with the server's stderr a pipe or unix socket whose other end the test holds
 /// (`Server::stderr`).
+#[cfg(unix)]
 pub fn start_supervisor_stderr(transport: Transport, extra_env: &[(&str, &str)]) -> Server {
     let (client_end, server_end) = stderr_channel::channel(transport);
     let mut server = spawn_supervisor(None, &["--mcp"], extra_env, Stdio::from(server_end));

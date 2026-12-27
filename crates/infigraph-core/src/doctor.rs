@@ -1194,7 +1194,8 @@ fn check_one_sidecar(project_path: &Path, sidecar_name: &str) -> Option<CheckRes
 }
 
 /// How much older than the store it is derived from a sidecar is: `None`
-/// when either file is missing or the sidecar is the newer one. The one
+/// when either file is missing or the sidecar is not the older one (two files
+/// written within one tick of the filesystem's clock carry the same time). The one
 /// derivation of sidecar staleness, shared with `degraded::gather`.
 ///
 /// An embeddings sidecar (`embeddings.bin`, `docs_embeddings.bin`) is
@@ -1215,7 +1216,10 @@ pub(crate) fn sidecar_lag(project_path: &Path, sidecar_name: &str) -> Option<std
     if let Some(marker) = mtime(&crate::embed::generation_marker_path(&sidecar_path)) {
         confirmed = confirmed.max(marker);
     }
-    anchor_mtime.duration_since(confirmed).ok()
+    anchor_mtime
+        .duration_since(confirmed)
+        .ok()
+        .filter(|lag| !lag.is_zero())
 }
 
 const DEGRADED_CATEGORY: &str = "degraded modes";

@@ -10,7 +10,7 @@
 //! are printed to stderr instead of swallowed silently.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn audit_log_path() -> Option<PathBuf> {
     std::env::var_os("HOME")
@@ -27,6 +27,10 @@ pub fn audit_log(role: &str, action: &str, why: &str, affected: &str) {
         eprintln!("[audit] no home directory -- cannot record: {role} {action} {affected}");
         return;
     };
+    append_line(&path, role, action, why, affected);
+}
+
+fn append_line(path: &Path, role: &str, action: &str, why: &str, affected: &str) {
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -40,13 +44,13 @@ pub fn audit_log(role: &str, action: &str, why: &str, affected: &str) {
     // R7.3 (#83): the audit trail is append-only by design but not
     // unbounded -- rotate at 5MB (one .1 generation retained; audit lines
     // are ~150 bytes, so ~2x 30k destructive acts of history survive).
-    crate::logrotate::rotate_if_over(&path, 5 * 1024 * 1024);
+    crate::logrotate::rotate_if_over(path, 5 * 1024 * 1024);
     let result = std::fs::create_dir_all(path.parent().expect("audit path has a parent"))
         .and_then(|()| {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&path)
+                .open(path)
         })
         .and_then(|mut f| f.write_all(line.as_bytes()));
     if let Err(e) = result {
@@ -58,30 +62,24 @@ pub fn audit_log(role: &str, action: &str, why: &str, affected: &str) {
 mod tests {
     use super::*;
 
-    /// HOME-dependent, so the test sets HOME to a tempdir for its own
-    /// process. Serial-safe: this is the only test in the module touching
-    /// HOME, and cargo runs same-binary tests in one process only when
-    /// --test-threads=1 or by module isolation; the repo's suites run with
-    /// --test-threads=1 per the disk-constrained convention.
+    /// Writes to a file of its own rather than through `HOME`: that is one
+    /// variable for the whole test process, other tests swap it while this
+    /// one runs, and any of them that audits would add a line here.
     #[test]
     fn audit_lines_append_with_all_identity_fields() {
         let tmp = tempfile::tempdir().unwrap();
-        let old_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", tmp.path());
+        let path = tmp.path().join(".infigraph/logs/audit.log");
 
-        audit_log(
+        append_line(
+            &path,
             "gc",
             "evict-registry-entry",
             "path no longer exists",
             "/gone/repo",
         );
-        audit_log("gc", "evict-registry-entry", "stale", "/old/repo");
+        append_line(&path, "gc", "evict-registry-entry", "stale", "/old/repo");
 
-        let content =
-            std::fs::read_to_string(tmp.path().join(".infigraph/logs/audit.log")).unwrap();
-        if let Some(h) = old_home {
-            std::env::set_var("HOME", h);
-        }
+        let content = std::fs::read_to_string(&path).unwrap();
 
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2, "each call must append exactly one line");
