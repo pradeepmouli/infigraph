@@ -233,9 +233,11 @@ mod tests {
     }
 
     /// The shape of `rust-analyzer --help`: one text for all of its commands.
+    #[cfg(unix)]
     const HELP_WITH: &str = "rust-analyzer\n\nSUBCOMMANDS:\n\n\
         rust-analyzer prime-caches\n\n  OPTIONS:\n    --num-threads <num_threads>\n\n\n\
         rust-analyzer scip\n\n  OPTIONS:\n    --output <path>\n\n    --num-threads <num_threads>\n";
+    #[cfg(unix)]
     const HELP_WITHOUT: &str = "rust-analyzer\n\nSUBCOMMANDS:\n\n\
         rust-analyzer prime-caches\n\n  OPTIONS:\n    --num-threads <num_threads>\n\n\n\
         rust-analyzer scip\n\n  OPTIONS:\n    --output <path>\n\n\n\
