@@ -97,21 +97,22 @@ pub fn ingest_data(
                 } else {
                     format!("{{{}}}", edge_props.trim_start_matches(", "))
                 };
+                // An end may be a `Symbol`, which a graph with keys finds by its key.
                 let cypher = format!(
-                    "MATCH (a:{} {{id: '{}'}}), (b:{} {{id: '{}'}}) CREATE (a)-[:{}{}]->(b)",
+                    "MATCH (a:{} {{{}}}), (b:{} {{{}}}) CREATE (a)-[:{}{}]->(b)",
                     schema.node_table,
-                    escape(&id),
+                    scope.id_prop_for(&schema.node_table, &id),
                     edge.to_table,
-                    escape(&target_id),
+                    scope.id_prop_for(&edge.to_table, &target_id),
                     edge.name,
                     edge_prop_str,
                 );
                 let check_query = format!(
-                    "MATCH (a:{} {{id: '{}'}}), (b:{} {{id: '{}'}}) RETURN count(*)",
+                    "MATCH (a:{} {{{}}}), (b:{} {{{}}}) RETURN count(*)",
                     schema.node_table,
-                    escape(&id),
+                    scope.id_prop_for(&schema.node_table, &id),
                     edge.to_table,
-                    escape(&target_id),
+                    scope.id_prop_for(&edge.to_table, &target_id),
                 );
                 let target_exists = conn
                     .query(&check_query)
@@ -139,8 +140,9 @@ fn resolve_symbol(conn: &GatedConnection<'_>, reference: &str, scope: Scope) -> 
     let esc = reference.replace('\'', "\\'");
     let in_view = scope.holds("s");
     let query = format!(
-        "MATCH (s:Symbol) WHERE (s.id = '{}' OR s.name = '{}') AND {in_view} RETURN s.id LIMIT 1",
-        esc, esc
+        "MATCH (s:Symbol) WHERE ({} OR s.name = '{}') AND {in_view} RETURN s.id LIMIT 1",
+        scope.id_is_for("Symbol", "s", reference),
+        esc
     );
     conn.query(&query)
         .ok()

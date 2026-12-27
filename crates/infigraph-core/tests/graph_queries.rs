@@ -118,7 +118,7 @@ fn get_file_deps_keeps_a_quote_that_is_part_of_the_file_name() {
 
     for f in [plain, quoted] {
         conn.query(&format!(
-            "CREATE (:Module {{id: '{f}', name: 'm', file: '{f}', \
+            "CREATE (:Module {{vkey: 'v0:{f}', id: '{f}', name: 'm', file: '{f}', \
              language: 'typescript', content_hash: 'h'}})"
         ))
         .expect("create module");
@@ -1669,7 +1669,7 @@ fn test_schema_creation_idempotent() {
     // Open twice — schema CREATE IF NOT EXISTS should be idempotent
     let store1 = GraphStore::open(&path).unwrap();
     let conn1 = store1.connection().unwrap();
-    conn1.query("CREATE (s:Symbol {id: 'test::sym', name: 'sym', kind: 'Function', file: 'test.py', start_line: 1, end_line: 5, signature_hash: 'h', language: 'python', visibility: '', parent: '', docstring: '', complexity: 1, parameters: '', return_type: ''})").unwrap();
+    conn1.query("CREATE (s:Symbol {vkey: 'v0:test::sym', id: 'test::sym', name: 'sym', kind: 'Function', file: 'test.py', start_line: 1, end_line: 5, signature_hash: 'h', language: 'python', visibility: '', parent: '', docstring: '', complexity: 1, parameters: '', return_type: ''})").unwrap();
     drop(conn1);
     drop(store1);
 

@@ -23,9 +23,9 @@ pub fn promote_bridges_to_calls(backend: &dyn GraphBackend) -> Result<usize> {
         let target_id = &row[1];
 
         let check = format!(
-            "MATCH (a:Symbol {{id: '{}'}})-[r:CALLS]->(b:Symbol {{id: '{}'}}) WHERE {in_view_call} RETURN a.id",
-            source_id.replace('\'', "\\'"),
-            target_id.replace('\'', "\\'"),
+            "MATCH (a:Symbol)-[r:CALLS]->(b:Symbol) WHERE {} AND {} AND {in_view_call} RETURN a.id",
+            scope.id_is_for("Symbol", "a", source_id),
+            scope.id_is_for("Symbol", "b", target_id),
         );
         let existing = backend.raw_query(&check).unwrap_or_default();
         if !existing.is_empty() {
@@ -33,9 +33,9 @@ pub fn promote_bridges_to_calls(backend: &dyn GraphBackend) -> Result<usize> {
         }
 
         let insert = format!(
-            "MATCH (a:Symbol {{id: '{}'}}), (b:Symbol {{id: '{}'}}) WHERE {in_view_ends} CREATE (a)-[:CALLS {{views: {views}}}]->(b)",
-            source_id.replace('\'', "\\'"),
-            target_id.replace('\'', "\\'"),
+            "MATCH (a:Symbol), (b:Symbol) WHERE {} AND {} AND {in_view_ends} CREATE (a)-[:CALLS {{views: {views}}}]->(b)",
+            scope.id_is_for("Symbol", "a", source_id),
+            scope.id_is_for("Symbol", "b", target_id),
         );
         if backend.raw_query(&insert).is_ok() {
             promoted += 1;

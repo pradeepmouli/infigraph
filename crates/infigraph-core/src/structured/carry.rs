@@ -231,6 +231,8 @@ pub fn restore(infigraph_dir: &Path, store: &GraphStore) -> Option<CarryOutcome>
 fn import(store: &GraphStore, carried: &Carried) -> Result<CarryOutcome> {
     let _lock = store.write_lock()?;
     let conn = store.connection()?;
+    // A graph just built from source holds one view.
+    let scope = store.sole_scope();
     let mut done = CarryOutcome::default();
     // Every node before any edge: an edge may point at another schema's table,
     // and a relationship table cannot be made before both its ends.
@@ -257,7 +259,7 @@ fn import(store: &GraphStore, carried: &Carried) -> Result<CarryOutcome> {
         }
         for edges in &table.edges {
             for row in &edges.rows {
-                match put_edge(&conn, edges, row)? {
+                match put_edge(&conn, edges, row, scope)? {
                     true => done.edges += 1,
                     false => done.edges_dropped += 1,
                 }
@@ -267,7 +269,12 @@ fn import(store: &GraphStore, carried: &Carried) -> Result<CarryOutcome> {
     Ok(done)
 }
 
-fn put_edge(conn: &GatedConnection<'_>, edges: &Edges, row: &EdgeRow) -> Result<bool> {
+fn put_edge(
+    conn: &GatedConnection<'_>,
+    edges: &Edges,
+    row: &EdgeRow,
+    scope: crate::graph::Scope,
+) -> Result<bool> {
     let count = |cypher: &str| -> Result<Vec<String>> {
         Ok(conn
             .query(cypher)?
@@ -277,8 +284,8 @@ fn put_edge(conn: &GatedConnection<'_>, edges: &Edges, row: &EdgeRow) -> Result<
     let mut to = row.to.clone();
     let there = |table: &str, id: &str| {
         count(&format!(
-            "MATCH (x:{table} {{id: '{}'}}) RETURN x.id",
-            escape(id)
+            "MATCH (x:{table} {{{}}}) RETURN x.id",
+            scope.id_prop_for(table, id)
         ))
     };
     if there(&edges.from_table, &row.from)?.is_empty() {
@@ -289,8 +296,7 @@ fn put_edge(conn: &GatedConnection<'_>, edges: &Edges, row: &EdgeRow) -> Result<
         let Some((name, file)) = &row.symbol else {
             return Ok(false);
         };
-        // A graph just built from source holds one view.
-        let in_view = crate::graph::Scope::SOLE.holds("s");
+        let in_view = scope.holds("s");
         let found = count(&format!(
             "MATCH (s:Symbol) WHERE s.name = '{}' AND s.file = '{}' AND {in_view} RETURN s.id",
             escape(name),
@@ -303,11 +309,11 @@ fn put_edge(conn: &GatedConnection<'_>, edges: &Edges, row: &EdgeRow) -> Result<
     }
     let values = assignments("e", &edges.properties, &row.properties);
     conn.query(&format!(
-        "MATCH (a:{} {{id: '{}'}}), (b:{} {{id: '{}'}}) MERGE (a)-[e:{}]->(b){}",
+        "MATCH (a:{} {{{}}}), (b:{} {{{}}}) MERGE (a)-[e:{}]->(b){}",
         edges.from_table,
-        escape(&row.from),
+        scope.id_prop_for(&edges.from_table, &row.from),
         edges.to_table,
-        escape(&to),
+        scope.id_prop_for(&edges.to_table, &to),
         edges.name,
         values.map(|v| format!(" SET {v}")).unwrap_or_default()
     ))
@@ -406,7 +412,7 @@ col_type = "STRING"
             .connection()
             .unwrap()
             .query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: '{name}', kind: 'function', file: 'a.ts', \
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: '{name}', kind: 'function', file: 'a.ts', \
                  start_line: 1, end_line: 1, signature_hash: '', language: 'typescript', \
                  visibility: '', parent: '', docstring: '', complexity: 0, parameters: '', \
                  return_type: ''}})"

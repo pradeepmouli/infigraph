@@ -27,7 +27,7 @@ fn group_html_contains_repo_nodes_and_target_service_edge() {
     backend_a
         .raw_query(
             "MATCH (a:Symbol {id: 'a.py::foo'}) \
-             CREATE (ext:Symbol {id: 'EXTERNAL::b.py::bar'}) \
+             CREATE (ext:Symbol {vkey: 'v0:EXTERNAL::b.py::bar', id: 'EXTERNAL::b.py::bar'}) \
              CREATE (a)-[:CALLS_SERVICE {method: 'GRPC', path: '/x', target_service: 'repo-b'}]->(ext)",
         )
         .unwrap();
@@ -60,7 +60,7 @@ fn group_html_resolves_xlib_proxy_target_repo() {
     backend_a
         .raw_query(
             "MATCH (a:Symbol {id: 'a.cpp::foo'}) \
-             CREATE (ext:Symbol {id: 'xlib::repo-b::b.cpp::bar'}) \
+             CREATE (ext:Symbol {vkey: 'v0:xlib::repo-b::b.cpp::bar', id: 'xlib::repo-b::b.cpp::bar'}) \
              CREATE (a)-[:CALLS_SERVICE {protocol: 'static_lib', qualifier: 'bar'}]->(ext)",
         )
         .unwrap();

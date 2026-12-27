@@ -91,8 +91,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     pub fn callers_of(&self, symbol_id: &str) -> Result<Vec<String>> {
         let in_view = self.scope.holds_all(&["target", "r"]);
         let query = format!(
-            "MATCH (caller:Symbol)-[r:CALLS|INJECTS_DEPENDENCY|REGISTERS_MIDDLEWARE]->(target:Symbol) WHERE target.id = '{}' AND {in_view} RETURN caller.id",
-            symbol_id.replace('\'', "\\'")
+            "MATCH (caller:Symbol)-[r:CALLS|INJECTS_DEPENDENCY|REGISTERS_MIDDLEWARE]->(target:Symbol) WHERE {} AND {in_view} RETURN caller.id",
+            self.scope.id_is_for("Symbol", "target", symbol_id)
         );
         self.collect_strings(&query)
     }
@@ -101,8 +101,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     pub fn callees_of(&self, symbol_id: &str) -> Result<Vec<String>> {
         let in_view = self.scope.holds_all(&["source", "r"]);
         let query = format!(
-            "MATCH (source:Symbol)-[r:CALLS]->(callee:Symbol) WHERE source.id = '{}' AND {in_view} RETURN callee.id",
-            symbol_id.replace('\'', "\\'")
+            "MATCH (source:Symbol)-[r:CALLS]->(callee:Symbol) WHERE {} AND {in_view} RETURN callee.id",
+            self.scope.id_is_for("Symbol", "source", symbol_id)
         );
         self.collect_strings(&query)
     }
@@ -110,9 +110,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     pub fn branches_of(&self, symbol_id: &str) -> Result<Vec<BranchInfo>> {
         let in_view = self.scope.holds("s");
         let query = format!(
-            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE s.id = '{}' AND {in_view} \
+            "MATCH (s:Symbol)-[:HAS_STATEMENT]->(st:Statement) WHERE {} AND {in_view} \
              RETURN st.kind, st.condition, st.start_line, st.depth ORDER BY st.start_line",
-            symbol_id.replace('\'', "\\'")
+            self.scope.id_is_for("Symbol", "s", symbol_id)
         );
         let result = self
             .exec
@@ -140,10 +140,10 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let in_view = self.scope.holds("changed");
         let each_hop = self.scope.each_hop();
         let query = format!(
-            "MATCH (changed:Symbol)<-[e:{}* 1..{} {each_hop}]-(affected:Symbol) WHERE changed.id = '{}' AND {in_view} RETURN DISTINCT affected.id, affected.name, affected.file, affected.kind",
+            "MATCH (changed:Symbol)<-[e:{}* 1..{} {each_hop}]-(affected:Symbol) WHERE {} AND {in_view} RETURN DISTINCT affected.id, affected.name, affected.file, affected.kind",
             rel,
             max_depth,
-            symbol_id.replace('\'', "\\'")
+            self.scope.id_is_for("Symbol", "changed", symbol_id)
         );
         let result = self
             .exec
@@ -198,8 +198,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     pub fn find_symbol_by_id(&self, symbol_id: &str) -> Result<Option<SymbolDetail>> {
         let in_view = self.scope.holds("s");
         let query = format!(
-            "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line",
-            symbol_id.replace('\'', "\\'")
+            "MATCH (s:Symbol) WHERE {} AND {in_view} RETURN s.id, s.name, s.kind, s.file, s.start_line, s.end_line",
+            self.scope.id_is_for("Symbol", "s", symbol_id)
         );
         let result = self
             .exec
@@ -228,10 +228,10 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let in_view = self.scope.holds_all(&["target", "r"]);
         let q = format!(
             "MATCH (caller:Symbol)-[r:{}]->(target:Symbol) \
-             WHERE target.id = '{}' AND {in_view} \
+             WHERE {} AND {in_view} \
              RETURN DISTINCT caller.id, caller.name, caller.file, caller.start_line, target.id",
             rel,
-            symbol_id.replace('\'', "\\'")
+            self.scope.id_is_for("Symbol", "target", symbol_id)
         );
         let result = self
             .exec
@@ -349,7 +349,7 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
 
     /// Get full type hierarchy for a class/interface: ancestors (up) and descendants (down).
     pub fn get_type_hierarchy(&self, symbol_id: &str, max_depth: u32) -> Result<TypeHierarchy> {
-        let esc = symbol_id.replace('\'', "\\'");
+        let root_is = self.scope.id_is_for("Symbol", "root", symbol_id);
         let rel = crate::graph::schema::present_edge_tables(&["INHERITS", "IMPLEMENTS"], |q| {
             self.exec.query_rows(q)
         })?;
@@ -359,9 +359,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let each_hop = self.scope.each_hop();
         let q_up = format!(
             "MATCH (root:Symbol)-[e:{}* 1..{} {each_hop}]->(ancestor:Symbol) \
-             WHERE root.id = '{}' AND {in_view} \
+             WHERE {} AND {in_view} \
              RETURN ancestor.id, ancestor.name, ancestor.kind, ancestor.file",
-            rel, max_depth, esc
+            rel, max_depth, root_is
         );
         let r = self
             .exec
@@ -382,9 +382,9 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         // Descendants: walk INHERITS edges downward
         let q_down = format!(
             "MATCH (descendant:Symbol)-[e:{}* 1..{} {each_hop}]->(root:Symbol) \
-             WHERE root.id = '{}' AND {in_view} \
+             WHERE {} AND {in_view} \
              RETURN descendant.id, descendant.name, descendant.kind, descendant.file",
-            rel, max_depth, esc
+            rel, max_depth, root_is
         );
         let r2 = self
             .exec
@@ -485,11 +485,11 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     }
 
     pub fn cross_cutting_for(&self, symbol_id: &str) -> Result<Vec<(String, String)>> {
-        let esc = crate::escape_str(symbol_id);
+        let symbol_is = self.scope.id_is_for("Symbol", "s", symbol_id);
         let in_view = self.scope.holds_all(&["s", "e", "c"]);
         let result = self.exec.query_rows(&format!(
-            "MATCH (s:Symbol)-[e:HAS_CONCERN]->(c:Concern) WHERE s.id = '{}' AND {in_view} RETURN c.kind, c.detail",
-            esc
+            "MATCH (s:Symbol)-[e:HAS_CONCERN]->(c:Concern) WHERE {} AND {in_view} RETURN c.kind, c.detail",
+            symbol_is
         )).map_err(|e| anyhow::anyhow!("cross_cutting query failed: {e}"))?;
 
         let mut out = Vec::new();
@@ -610,6 +610,12 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             .map(|f| format!("'{}'", crate::escape_str(f)))
             .collect();
         let list = list.join(", ");
+        let file_key = self.scope.key_col_for("File");
+        let file_keys = files
+            .iter()
+            .map(|f| self.scope.key_lit_for("File", f))
+            .collect::<Vec<_>>()
+            .join(", ");
         let (in_view_s, in_view_f) = (self.scope.holds("s"), self.scope.holds("f"));
         let per_file = |query: String| -> Result<std::collections::HashMap<String, i64>> {
             Ok(self
@@ -629,7 +635,7 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
             "MATCH (s:Symbol) WHERE s.file IN [{list}] AND {in_view_s} RETURN s.file, count(s)"
         ))?;
         let written = per_file(format!(
-            "MATCH (f:File) WHERE f.id IN [{list}] AND {in_view_f} RETURN f.id, f.symbol_count"
+            "MATCH (f:File) WHERE f.{file_key} IN [{file_keys}] AND {in_view_f} RETURN f.id, f.symbol_count"
         ))?;
         Ok(enriched
             .into_keys()
@@ -680,11 +686,11 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
     // delegates to them like its other read methods already do.
 
     pub fn symbol_metadata(&self, id: &str) -> Result<Option<SymbolMeta>> {
-        let eid = crate::escape_str(id);
+        let symbol_is = self.scope.id_is_for("Symbol", "s", id);
         let in_view = self.scope.holds("s");
         let meta_rows = self.raw_query(&format!(
-            "MATCH (s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN s.docstring, s.complexity",
-            eid
+            "MATCH (s:Symbol) WHERE {} AND {in_view} RETURN s.docstring, s.complexity",
+            symbol_is
         ))?;
         if meta_rows.is_empty() {
             return Ok(None);
@@ -694,8 +700,8 @@ impl<E: crate::graph::query_exec::QueryExec> GraphQuery<E> {
         let complexity: u32 = row.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
 
         let parent_rows = self.raw_query(&format!(
-            "MATCH (parent)-[:CONTAINS]->(s:Symbol) WHERE s.id = '{}' AND {in_view} RETURN parent.id, parent.name",
-            eid
+            "MATCH (parent)-[:CONTAINS]->(s:Symbol) WHERE {} AND {in_view} RETURN parent.id, parent.name",
+            symbol_is
         ))?;
         let (parent_id, parent_name) = if let Some(pr) = parent_rows.first() {
             (pr.first().cloned(), pr.get(1).cloned())

@@ -1817,7 +1817,7 @@ mod tests {
             let store = GraphStore::open(&db_path).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'marker::survived', name: 'survived', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:marker::survived', id: 'marker::survived', name: 'survived', kind: 'function', \
                  file: 'marker.rs', start_line: 0, end_line: 0, signature_hash: '', \
                  language: 'rust', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",
@@ -1872,7 +1872,7 @@ mod tests {
             let store = GraphStore::open(&db_path).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'marker::slow-heal', name: 'slow_heal', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:marker::slow-heal', id: 'marker::slow-heal', name: 'slow_heal', kind: 'function', \
                  file: 'marker.rs', start_line: 0, end_line: 0, signature_hash: '', \
                  language: 'rust', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",
@@ -1923,7 +1923,7 @@ mod tests {
             let store = GraphStore::open(&db_path).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'marker::wiped', name: 'wiped', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:marker::wiped', id: 'marker::wiped', name: 'wiped', kind: 'function', \
                  file: 'marker.rs', start_line: 0, end_line: 0, signature_hash: '', \
                  language: 'rust', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",
@@ -1993,7 +1993,7 @@ mod tests {
             let store = GraphStore::open(&db_path).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'marker::quarantined', name: 'quarantined', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:marker::quarantined', id: 'marker::quarantined', name: 'quarantined', kind: 'function', \
                  file: 'marker.rs', start_line: 0, end_line: 0, signature_hash: '', \
                  language: 'rust', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",
@@ -2053,7 +2053,7 @@ mod tests {
             let store = GraphStore::open(&db_path).unwrap();
             let conn = store.connection().unwrap();
             conn.query(
-                "CREATE (:Symbol {id: 'marker::foreign-version', name: 'foreign', kind: 'function', \
+                "CREATE (:Symbol {vkey: 'v0:marker::foreign-version', id: 'marker::foreign-version', name: 'foreign', kind: 'function', \
                  file: 'marker.rs', start_line: 0, end_line: 0, signature_hash: '', \
                  language: 'rust', visibility: 'public', parent: '', docstring: '', \
                  complexity: 0, parameters: '', return_type: ''})",

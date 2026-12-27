@@ -69,7 +69,9 @@ fn read_only_connection_rejects_write_statements() {
 
     let svc = start_read_service(project_dir.path());
     let dk = DaemonKuzuBackend::open(project_dir.path()).unwrap();
-    let result = dk.raw_query("CREATE (n:Symbol {id: 'should-not-be-written'})");
+    let result = dk.raw_query(
+        "CREATE (n:Symbol {vkey: 'v0:should-not-be-written', id: 'should-not-be-written'})",
+    );
 
     assert!(
         result.is_err(),

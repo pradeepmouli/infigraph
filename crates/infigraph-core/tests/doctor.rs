@@ -1349,7 +1349,7 @@ fn check_scip_staleness_does_not_warn_when_every_language_is_disabled() {
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:Module {id: 'a.py', name: 'a', file: 'a.py', language: 'python', content_hash: 'x'})",
+            "CREATE (:Module {vkey: 'v0:a.py', id: 'a.py', name: 'a', file: 'a.py', language: 'python', content_hash: 'x'})",
         )
         .unwrap();
         store.bump_ast_generation_conn(&conn, &lock).unwrap();
@@ -1381,7 +1381,7 @@ fn scip_check_with_a_ledger_for(recorded_hash: &str) -> infigraph_core::doctor::
         let lock = store.write_lock().unwrap();
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:Module {id: 'a.rs', name: 'a', file: 'a.rs', language: 'rust', content_hash: 'x'})",
+            "CREATE (:Module {vkey: 'v0:a.rs', id: 'a.rs', name: 'a', file: 'a.rs', language: 'rust', content_hash: 'x'})",
         )
         .unwrap();
         store.bump_ast_generation_conn(&conn, &lock).unwrap();
@@ -2268,7 +2268,7 @@ fn graph_with_inherits_rows(rows: usize) -> tempfile::TempDir {
         let conn = store.connection().unwrap();
         for id in ["a", "b"] {
             conn.query(&format!(
-                "CREATE (:Symbol {{id: '{id}', name: '{id}', kind: 'Class', file: 'a.py'}})"
+                "CREATE (:Symbol {{vkey: 'v0:{id}', id: '{id}', name: '{id}', kind: 'Class', file: 'a.py'}})"
             ))
             .unwrap();
         }

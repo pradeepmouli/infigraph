@@ -15,7 +15,6 @@ use arrow::datatypes::DataType;
 use crate::graph::parquet_loader;
 use crate::graph::store::GraphStore;
 use crate::graph::GraphQuery;
-use crate::graph::Scope;
 use crate::ops::{begin_index_op, IndexOpOutcome};
 
 use super::Registry;
@@ -78,7 +77,7 @@ pub fn build_combined_graph(registry: &Registry, group_name: &str) -> Result<Com
     let combined_path = combined_graph_path(group_name)?;
     clear_db_files(&combined_path);
 
-    let combined_store = GraphStore::open(&combined_path)?;
+    let combined_store = GraphStore::open_keyed_by_id(&combined_path)?;
     let _lock = combined_store.write_lock()?;
     let combined_conn = combined_store.connection()?;
     let tmp_dir =
@@ -461,7 +460,7 @@ pub fn prefix_edge_parquet(
 /// Run cross-repo call and inheritance resolution on the combined graph.
 fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Result<usize> {
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn, Scope::SOLE);
+    let gq = GraphQuery::new(&conn, store.sole_scope());
 
     // Build symbol map: qualified_key → [(id, file, kind)]
     // Key by module_stem::name to avoid false matches on bare names like "Settings"
@@ -542,7 +541,7 @@ fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Resu
             "Symbol",
             "Symbol",
             pairs,
-            Scope::SOLE,
+            store.sole_scope(),
         )?;
         new_heritage += pairs.len();
         if !pairs.is_empty() {
@@ -553,7 +552,7 @@ fn resolve_cross_repo(store: &GraphStore, contracts: &[super::Contract]) -> Resu
                 "Symbol",
                 "Symbol",
                 &crate::graph::store_util::staging_parquet("infigraph_combined_heritage"),
-                Scope::SOLE,
+                store.sole_scope(),
             )?;
         }
     }
@@ -1018,7 +1017,7 @@ fn wipe_combined_graph(group_name: &str) {
 pub fn combined_query(group_name: &str, cypher: &str) -> Result<Vec<Vec<String>>> {
     let store = open_combined_graph(group_name)?;
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn, Scope::SOLE);
+    let gq = GraphQuery::new(&conn, store.sole_scope());
     gq.raw_query(cypher)
 }
 
@@ -1113,7 +1112,7 @@ pub fn combined_search(
 
     let store = open_combined_graph(group_name)?;
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn, Scope::SOLE);
+    let gq = GraphQuery::new(&conn, store.sole_scope());
 
     let rows = gq.raw_query(
         "MATCH (s:Symbol) RETURN s.id, s.name, s.kind, s.file, s.docstring, s.category",
@@ -1506,7 +1505,7 @@ pub fn combined_search_deep(
 
     let store = open_combined_graph(group_name)?;
     let conn = store.connection()?;
-    let gq = GraphQuery::new(&conn, Scope::SOLE);
+    let gq = GraphQuery::new(&conn, store.sole_scope());
 
     let mut out = format!(
         "Deep search for '{}' in group '{}' ({} hits):\n\n",

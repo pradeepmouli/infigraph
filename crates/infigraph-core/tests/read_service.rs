@@ -20,7 +20,7 @@ fn a_client_reads_rows_over_the_socket() {
         let store = GraphStore::open(&graph).unwrap();
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+            "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
              language: 'rust', symbol_count: 0})",
         )
         .unwrap();
@@ -50,7 +50,7 @@ fn a_write_sent_to_the_read_service_is_refused() {
 
     let err = client_query(
         root,
-        "CREATE (:File {id: 'x', name: 'x', path: 'x', language: 'rust', symbol_count: 0})",
+        "CREATE (:File {vkey: 'v0:x', id: 'x', name: 'x', path: 'x', language: 'rust', symbol_count: 0})",
     )
     .expect_err("a write must be refused");
     assert!(err.to_string().contains("not a read"), "unexpected: {err}");
@@ -109,7 +109,7 @@ fn reads_are_served_concurrently_while_an_index_operation_holds_the_lock() {
         let store = GraphStore::open(&graph).unwrap();
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+            "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
              language: 'rust', symbol_count: 0})",
         )
         .unwrap();
@@ -171,7 +171,7 @@ fn a_write_is_visible_to_the_next_read_through_the_service() {
     {
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:File {id: 'fresh.rs', name: 'fresh.rs', path: 'fresh.rs', \
+            "CREATE (:File {vkey: 'v0:fresh.rs', id: 'fresh.rs', name: 'fresh.rs', path: 'fresh.rs', \
              language: 'rust', symbol_count: 0})",
         )
         .unwrap();
@@ -205,7 +205,7 @@ fn remote_exec_satisfies_query_exec_against_a_live_service() {
         let store = GraphStore::open(&graph).unwrap();
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+            "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
              language: 'rust', symbol_count: 0})",
         )
         .unwrap();
@@ -473,7 +473,7 @@ fn indexed_project_and_source() -> (tempfile::TempDir, StoreSource) {
         let store = GraphStore::open(&graph).unwrap();
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+            "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
              language: 'rust', symbol_count: 0})",
         )
         .unwrap();

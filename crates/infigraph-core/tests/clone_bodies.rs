@@ -223,7 +223,7 @@ fn add_scip_namespace(ig: &CodeIndex, file: &str) {
     ig.backend()
         .unwrap()
         .raw_query(&format!(
-            "CREATE (:Symbol {{id: '{file}::{file}', name: '{file}', kind: 'Function', \
+            "CREATE (:Symbol {{vkey: 'v0:{file}::{file}', id: '{file}::{file}', name: '{file}', kind: 'Function', \
              file: '{file}', start_line: 1, end_line: 1, signature_hash: '', language: 'scip', \
              visibility: '', parent: '', docstring: '', complexity: 0, parameters: '', \
              return_type: ''}})"

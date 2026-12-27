@@ -93,7 +93,7 @@ mod tests {
         let id = r"src\\win\\a.rs";
         let escaped = crate::escape_str(id);
         conn.query(&format!(
-            "CREATE (:File {{id: '{escaped}', name: 'a.rs', path: '{escaped}', \
+            "CREATE (:File {{vkey: 'v0:{escaped}', id: '{escaped}', name: 'a.rs', path: '{escaped}', \
              language: 'rust', symbol_count: 0}})"
         ))
         .expect("a backslash-bearing id must produce valid Cypher");
@@ -120,7 +120,7 @@ mod tests {
         let store = crate::graph::GraphStore::open(&graph).unwrap();
         let conn = store.connection().unwrap();
         conn.query(
-            "CREATE (:File {id: 'a.rs', name: 'a.rs', path: 'a.rs', \
+            "CREATE (:File {vkey: 'v0:a.rs', id: 'a.rs', name: 'a.rs', path: 'a.rs', \
              language: 'rust', symbol_count: 0})",
         )
         .unwrap();

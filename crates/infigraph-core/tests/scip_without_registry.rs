@@ -25,7 +25,7 @@ fn literal_members_met_without_a_registry_are_reported_as_degraded() {
         .connection()
         .unwrap()
         .query(&format!(
-            "CREATE (:File {{id: '{FILE}', name: '{FILE}', path: '{FILE}', \
+            "CREATE (:File {{vkey: 'v0:{FILE}', id: '{FILE}', name: '{FILE}', path: '{FILE}', \
              language: 'typescript', symbol_count: 0}})"
         ))
         .unwrap();

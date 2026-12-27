@@ -601,9 +601,9 @@ pub(crate) fn cmd_bridges_promote(root: &Path) -> Result<()> {
     let views = backend.scope().bit();
     for row in &bridge_rows {
         let _ = backend.raw_query(&format!(
-            "MATCH (a:Symbol {{id: '{}'}})-[r:BRIDGE_TO]->(b:Symbol {{id: '{}'}}) WHERE {in_view} DELETE r CREATE (a)-[:CALLS {{views: {views}}}]->(b)",
-            row[0].replace('\'', "\\'"),
-            row[1].replace('\'', "\\'"),
+            "MATCH (a:Symbol)-[r:BRIDGE_TO]->(b:Symbol) WHERE {} AND {} AND {in_view} DELETE r CREATE (a)-[:CALLS {{views: {views}}}]->(b)",
+            backend.scope().id_is_for("Symbol", "a", &row[0]),
+            backend.scope().id_is_for("Symbol", "b", &row[1]),
         ));
     }
     println!("Promoted {} BRIDGE_TO edges to CALLS edges.", count);

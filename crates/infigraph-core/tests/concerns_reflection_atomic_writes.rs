@@ -228,7 +228,7 @@ fn graph_store_transaction_commits_on_ok() {
 
     store
         .transaction(|conn| {
-            conn.query("CREATE (:Concern {id: 'x', kind: 'k', detail: 'd'})")
+            conn.query("CREATE (:Concern {vkey: 'v0:x', id: 'x', kind: 'k', detail: 'd'})")
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(())
         })
@@ -248,7 +248,7 @@ fn graph_store_transaction_rolls_back_on_err() {
     let store = GraphStore::open(&tmp.path().join(infigraph_core::graph::names::STEM)).unwrap();
 
     let result: anyhow::Result<()> = store.transaction(|conn| {
-        conn.query("CREATE (:Concern {id: 'x', kind: 'k', detail: 'd'})")
+        conn.query("CREATE (:Concern {vkey: 'v0:x', id: 'x', kind: 'k', detail: 'd'})")
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         anyhow::bail!("simulated failure after the write");
     });

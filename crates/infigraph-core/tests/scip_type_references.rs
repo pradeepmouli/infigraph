@@ -45,7 +45,7 @@ fn import_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
         .connection()
         .unwrap()
         .query(&format!(
-            "CREATE (:File {{id: '{FILE}', name: '{FILE}', path: '{FILE}', \
+            "CREATE (:File {{vkey: 'v0:{FILE}', id: '{FILE}', name: '{FILE}', path: '{FILE}', \
              language: 'rust', symbol_count: 0}})"
         ))
         .unwrap();

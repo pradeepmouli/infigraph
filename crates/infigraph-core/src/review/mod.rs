@@ -233,10 +233,10 @@ pub fn review(
     let in_view = backend.scope().holds("s");
     let each_hop = backend.scope().each_hop();
     for id in &symbol_ids {
-        let escaped = id.replace('\'', "\\'");
+        let symbol_is = backend.scope().id_is_for("Symbol", "s", id);
         let query = format!(
             "MATCH (s:Symbol)<-[e:CALLS* {each_hop}]-(a:Symbol) \
-             WHERE s.id = '{escaped}' AND {in_view} \
+             WHERE {symbol_is} AND {in_view} \
              RETURN DISTINCT a.name, a.kind, a.file, a.id \
              LIMIT {limit}",
         );

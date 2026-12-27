@@ -60,7 +60,7 @@ mod tests {
 
         let err = ensure_read_only(
             &conn,
-            "CREATE (:File {id: 'x', name: 'x', path: 'x', language: 'rust', symbol_count: 0})",
+            "CREATE (:File {vkey: 'v0:x', id: 'x', name: 'x', path: 'x', language: 'rust', symbol_count: 0})",
         )
         // `.map(|_| ())` because `PreparedStatement` is not `Debug`, which
         // `expect_err` requires of the Ok type.

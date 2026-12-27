@@ -148,8 +148,8 @@ pub trait GraphBackend: Send + Sync {
         let in_view = self.scope().holds_all(&["target", "r"]);
         let query = format!(
             "MATCH (caller:Symbol)-[r:CALLS|INJECTS_DEPENDENCY|REGISTERS_MIDDLEWARE]->(target:Symbol) \
-             WHERE target.id = '{}' AND caller.kind <> 'Test' AND {in_view} RETURN caller.id",
-            symbol_id.replace('\'', "\\'")
+             WHERE {} AND caller.kind <> 'Test' AND {in_view} RETURN caller.id",
+            self.scope().id_is_for("Symbol", "target", symbol_id)
         );
         Ok(self
             .raw_query(&query)?
@@ -167,8 +167,8 @@ pub trait GraphBackend: Send + Sync {
         let in_view = self.scope().holds_all(&["source", "r"]);
         let query = format!(
             "MATCH (source:Symbol)-[r:CALLS]->(callee:Symbol) \
-             WHERE source.id = '{}' AND callee.kind <> 'Test' AND {in_view} RETURN callee.id",
-            symbol_id.replace('\'', "\\'")
+             WHERE {} AND callee.kind <> 'Test' AND {in_view} RETURN callee.id",
+            self.scope().id_is_for("Symbol", "source", symbol_id)
         );
         Ok(self
             .raw_query(&query)?
