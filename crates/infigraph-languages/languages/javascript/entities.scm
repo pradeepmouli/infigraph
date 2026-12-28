@@ -20,10 +20,12 @@
     (method_definition
       name: (property_identifier) @method.name) @method.def))
 
-; Variable/const declarations
+; Variable/const declarations. The declarator is the definition, as for the
+; arrow function above: captured on different nodes, one binding would be two
+; symbols.
 (lexical_declaration
   (variable_declarator
-    name: (identifier) @var.name)) @var.def
+    name: (identifier) @var.name) @var.def)
 
 ; Export default function
 (export_statement

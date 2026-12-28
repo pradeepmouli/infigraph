@@ -1249,8 +1249,9 @@ fn a_locals_id_does_not_depend_on_where_the_function_is() {
 #[test]
 fn a_function_valued_local_is_one_symbol_with_the_id_it_always_had() {
     // `const helper = () => …` is captured as a function and as a variable
-    // declarator; the two are one symbol only while they share an id, and the
-    // merged symbol has always been a Variable (as at module level).
+    // declarator; the two are one symbol only while they share an id, and a
+    // local's merged symbol is a Variable. At module level it is a Function,
+    // which is what lets another file's call reach it.
     for (file, src, want) in [
         (
             "h.ts",

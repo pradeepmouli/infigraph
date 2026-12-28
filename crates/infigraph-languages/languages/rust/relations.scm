@@ -10,6 +10,29 @@
     value: (_) @call.receiver
     field: (field_identifier) @call.func)) @call.site
 
+; Calls through a path: crate::slot::f(), Widget::new()
+(call_expression
+  function: (scoped_identifier
+    path: (_) @call.path
+    name: (identifier) @call.func)) @call.site
+
+; The same three forms with a turbofish: f::<T>(), x.f::<T>(), m::f::<T>()
+(call_expression
+  function: (generic_function
+    function: (identifier) @call.func)) @call.site
+
+(call_expression
+  function: (generic_function
+    function: (field_expression
+      value: (_) @call.receiver
+      field: (field_identifier) @call.func))) @call.site
+
+(call_expression
+  function: (generic_function
+    function: (scoped_identifier
+      path: (_) @call.path
+      name: (identifier) @call.func))) @call.site
+
 ; Use declarations (imports)
 (use_declaration
   argument: (scoped_identifier) @import.module)

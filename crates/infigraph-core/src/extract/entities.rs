@@ -2,8 +2,8 @@ use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Query, QueryCursor, StreamingIterator};
 
 use super::{
-    find_parent_class, node_text, resolve_compound_node_text, ts_binds_function, ts_member_owner,
-    ts_with_namespaces,
+    find_parent_class, node_text, resolve_compound_node_text, ts_binds_function,
+    ts_is_module_level, ts_member_owner, ts_with_namespaces,
 };
 use crate::analysis::cyclomatic_complexity;
 use crate::model::{Span, Symbol, SymbolKind};
@@ -314,6 +314,19 @@ pub fn extract_entities(
                 start_col: node.start_position().column as u32,
                 end_line: node.end_position().row as u32 + 1,
                 end_col: node.end_position().column as u32,
+            };
+
+            // `export const f = () => …` is a function other files call, though
+            // the generic variable pattern captures it too. A local bound to a
+            // function stays a variable: only its own function can call it.
+            let sym_kind = if matches!(sym_kind, SymbolKind::Variable)
+                && (in_typescript || language == "javascript")
+                && ts_binds_function(node, &name, source)
+                && ts_is_module_level(node)
+            {
+                SymbolKind::Function
+            } else {
+                sym_kind
             };
 
             let signature_hash = match sym_kind {

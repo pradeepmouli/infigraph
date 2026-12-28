@@ -122,6 +122,32 @@ pub(super) fn find_parent_class(
     None
 }
 
+/// Whether `node`, a binding or its declaration, sits at the top of a module or
+/// a namespace rather than inside a function or a block.
+pub(super) fn ts_is_module_level(node: Node) -> bool {
+    let mut current = node;
+    loop {
+        match current.kind() {
+            "variable_declarator"
+            | "lexical_declaration"
+            | "variable_declaration"
+            | "export_statement"
+            | "ambient_declaration" => {}
+            "program" => return true,
+            "statement_block" => {
+                return current
+                    .parent()
+                    .is_some_and(|p| matches!(p.kind(), "internal_module" | "module"))
+            }
+            _ => return false,
+        }
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        current = parent;
+    }
+}
+
 /// Whether the binding named `name` in `node` (a `variable_declarator`, or the
 /// `lexical_declaration` holding it) is given a function. Such a binding is
 /// captured twice, as a function and as a variable, and the two are one symbol

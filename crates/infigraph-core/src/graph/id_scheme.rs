@@ -35,6 +35,10 @@
 //!    `{ .. } as const satisfies Record<..>`) is still the literal the name is
 //!    bound to, so its members are `file::Const::key`, and a literal nested as
 //!    the value of a key under such wrappers is owned by that key too.
+//! 6: a JavaScript binding is one symbol (`file::f`, not `f#1` the variable
+//!    beside `f#2` the function). The same rebuild brings an older graph the
+//!    calls it was missing: Rust calls written through a path, and calls to
+//!    a TypeScript or JavaScript arrow function of another file.
 
 use super::gated::GatedConnection;
 use std::path::Path;
@@ -44,7 +48,7 @@ use super::query_exec::{LocalExec, QueryExec};
 use super::GraphStore;
 
 /// The scheme this binary writes.
-pub const ID_SCHEME: i64 = 5;
+pub const ID_SCHEME: i64 = 6;
 
 /// The scheme a graph is stamped with: 0 for one that predates the stamp (the
 /// row missing or NULL reads as 0). `None` when the query itself failed: that is
@@ -204,6 +208,15 @@ mod tests {
         assert_eq!(outdated_in(&store), Some(true));
         set_scheme(&store, ID_SCHEME);
         assert_eq!(outdated_in(&store), Some(false), "stamped once rebuilt");
+    }
+
+    #[test]
+    fn a_graph_written_when_a_javascript_binding_was_two_symbols_is_rebuilt() {
+        // Scheme 5 named a JavaScript arrow function `f#1` and `f#2`.
+        let (_dir, store) = store();
+        add_symbol(&store);
+        set_scheme(&store, 5);
+        assert_eq!(outdated_in(&store), Some(true));
     }
 
     #[test]

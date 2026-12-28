@@ -73,7 +73,15 @@ pub fn extract_relations_with_custom_edges(
                 "call.receiver" => {
                     receiver_text = Some(text);
                 }
+                // `path::f()`: the receiver is the path with a trailing `::`,
+                // which no receiver expression can end in, so the resolver
+                // tells `slot::f()` from `slot.f()`.
+                "call.path" => {
+                    receiver_text = Some(format!("{}::", without_generics(&text)));
+                }
                 "import.module" => {
+                    // A script import also carries the names it binds.
+                    receiver_text = bound_names(node, source);
                     target_name = Some(text);
                     rel_kind = Some(RelationKind::Imports);
                     source_name = Some(file.to_string());
@@ -217,7 +225,13 @@ pub fn extract_relations_with_custom_edges(
             } else {
                 format!("{}::{}", file, src)
             };
-            let target_id = format!("{}::{}", file, tgt);
+            // A call's path stays in its target, so the bulk write cannot take
+            // `std::fs::write()` for this file's own `write`.
+            let path = receiver_text
+                .as_deref()
+                .filter(|r| kind == RelationKind::Calls && r.ends_with("::"))
+                .unwrap_or_default();
+            let target_id = format!("{file}::{path}{tgt}");
 
             relations.push(Relation {
                 source_id,
@@ -230,6 +244,64 @@ pub fn extract_relations_with_custom_edges(
     }
 
     relations
+}
+
+/// The names an ES `import` statement binds as they are exported, and a
+/// namespace as `*ns`, comma-separated. `module` is its source string; `None`
+/// for any other kind of import.
+fn bound_names(module: Node, source: &[u8]) -> Option<String> {
+    let statement = module.parent().filter(|p| p.kind() == "import_statement")?;
+    let mut cursor = statement.walk();
+    let clause = statement
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "import_clause")?;
+    let mut names = Vec::new();
+    let mut cursor = clause.walk();
+    for part in clause.named_children(&mut cursor) {
+        let mut inner = part.walk();
+        for child in part.named_children(&mut inner) {
+            match (part.kind(), child.kind()) {
+                ("namespace_import", "identifier") => {
+                    names.push(format!("*{}", node_text(child, source)));
+                }
+                // An alias is called by a name the other file does not use.
+                ("named_imports", "import_specifier")
+                    if child.child_by_field_name("alias").is_none() =>
+                {
+                    if let Some(name) = child.child_by_field_name("name") {
+                        names.push(node_text(name, source));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (!names.is_empty()).then(|| names.join(","))
+}
+
+/// `path` without its generic arguments: `Vec::<u8>` is `Vec`, and a qualified
+/// `<T as Trait>` leaves nothing.
+fn without_generics(path: &str) -> String {
+    let mut depth = 0usize;
+    let bare: String = path
+        .chars()
+        .filter(|c| match c {
+            '<' => {
+                depth += 1;
+                false
+            }
+            '>' => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            _ => depth == 0,
+        })
+        .collect();
+    bare.split("::")
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 /// Walk up the AST to find the enclosing function/method definition and return its name.

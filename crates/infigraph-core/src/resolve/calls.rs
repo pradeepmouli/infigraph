@@ -420,6 +420,19 @@ pub(crate) fn resolve_pairs(
 
             let source_is_sql = ext.file.ends_with(".sql");
 
+            let script_imports = super::script_import::ScriptImports::of(&ext.file, &ext.relations);
+
+            let import_paths: Vec<&str> = ext
+                .relations
+                .iter()
+                .filter(|r| r.kind == RelationKind::Imports)
+                .filter_map(|r| {
+                    r.target_id
+                        .strip_prefix(ext.file.as_str())?
+                        .strip_prefix("::")
+                })
+                .collect();
+
             // rel.source_id is routinely bare (extraction's
             // find_enclosing_function only ever returns an unqualified name,
             // see the comment further below) — derive the caller's real
@@ -460,6 +473,28 @@ pub(crate) fn resolve_pairs(
                         res.resolved += 1;
                         continue;
                     }
+                }
+
+                // A call written through a path is resolved by that path alone.
+                if let Some(path) = rel.receiver.as_deref().and_then(|r| r.strip_suffix("::")) {
+                    res.dangling += 1;
+                    let caller = qualified_source_id(&rel.source_id);
+                    let call = super::rust_path::PathCall {
+                        path,
+                        name: target_name,
+                        file: &ext.file,
+                        caller_type: caller.rsplit("::").nth(1),
+                        imports: &import_paths,
+                    };
+                    match super::rust_path::resolve(&call, symbol_map, &class_method_map) {
+                        Some(target_id) => {
+                            res.pairs
+                                .push((rel.source_id.clone(), target_id.to_string()));
+                            res.resolved += 1;
+                        }
+                        None => res.unresolved += 1,
+                    }
+                    continue;
                 }
 
                 // Same-class fast path only applies when the call is unqualified
@@ -579,6 +614,16 @@ pub(crate) fn resolve_pairs(
                 }
 
                 res.dangling += 1;
+
+                // The file says which function it imported; that beats a guess.
+                if let Some(target_id) =
+                    script_imports.target(rel.receiver.as_deref(), target_name, symbol_map)
+                {
+                    res.pairs
+                        .push((rel.source_id.clone(), target_id.to_string()));
+                    res.resolved += 1;
+                    continue;
+                }
 
                 // Layer 3: Learned pattern lookup (from prior SCIP corrections).
                 if let Some(ls) = learned_store {

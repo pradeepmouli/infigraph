@@ -1,5 +1,7 @@
 mod calls;
 pub(crate) mod inherits;
+mod rust_path;
+mod script_import;
 
 pub use calls::*;
 use serde::{Deserialize, Serialize};
