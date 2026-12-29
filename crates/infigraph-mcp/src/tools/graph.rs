@@ -628,6 +628,11 @@ pub fn tool_list_files(args: &Value) -> Result<String> {
         .filter(|f| glob.is_empty() || glob_matches(glob, f))
         .collect();
 
+    // Said rather than left empty: an empty reply reads as a tool that did
+    // nothing, and the search-fallback hook matches this line.
+    if files.is_empty() {
+        return Ok(format!("No files match '{glob}'."));
+    }
     Ok(files.join("\n"))
 }
 

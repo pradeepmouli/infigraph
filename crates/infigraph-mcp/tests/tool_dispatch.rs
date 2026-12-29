@@ -278,6 +278,11 @@ fn test_graph_tools() {
         "list_files(glob): missing .py: {result}"
     );
 
+    // --- list_files with a glob nothing matches ---
+    // Said, not left empty: the search-fallback hook reads this line.
+    let result = tool_list_files(&a(json!({"glob": "**/*.zig"}))).unwrap();
+    assert_eq!(result, "No files match '**/*.zig'.");
+
     // --- query_graph ---
     let result = tool_query_graph(&a(json!({
         "cypher": "MATCH (s:Symbol) WHERE s.kind = 'Function' RETURN s.name LIMIT 5"

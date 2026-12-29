@@ -1601,6 +1601,7 @@ where
                         outcome.extractions.iter().map(|e| e.file.clone()).collect();
                     cleared.extend(outcome.unchanged.iter().cloned());
                     cleared.extend(removed_in_drain);
+                    cleared.extend(outcome.settled_marks.iter().cloned());
                     if !cleared.is_empty() {
                         if let Err(e) = crate::dirty::clear_dirty(&infigraph_dir, &cleared) {
                             eprintln!("[watch] failed to clear dirty set: {e}");
@@ -3107,6 +3108,8 @@ fn log_reopen_failure(root: &Path, tag: &str, backoff: &mut ReopenBackoff, e: &a
 struct FullReindexBuildOutcome {
     indexed_files: usize,
     detected_languages: Vec<String>,
+    /// See `ScanResult::settled_marks`; cleared once the rebuilt graph is live.
+    settled_marks: Vec<String>,
 }
 
 /// What the background build task hands back. The `index.lock` guard rides
@@ -3248,6 +3251,7 @@ fn build_full_reindex(
             // only a small part of each extraction. Holding the rest through
             // it was most of this build's Rust heap.
             let indexed_files = scan.extractions.len();
+            let settled_marks = std::mem::take(&mut scan.settled_marks);
             for extraction in &mut scan.extractions {
                 extraction.reduce_to_resolution_inputs();
             }
@@ -3264,6 +3268,7 @@ fn build_full_reindex(
             Ok(FullReindexBuildOutcome {
                 indexed_files,
                 detected_languages: detected_languages.into_iter().collect(),
+                settled_marks,
             })
         });
 
@@ -3946,8 +3951,12 @@ fn swap_in_full_reindex(
         }
     };
 
-    let (indexed_files, detected_languages) = match result {
-        Ok(outcome) => (outcome.indexed_files, outcome.detected_languages),
+    let FullReindexBuildOutcome {
+        indexed_files,
+        detected_languages,
+        settled_marks,
+    } = match result {
+        Ok(outcome) => outcome,
         Err(e) => {
             fault::record_if_fault(&root.join(".infigraph"), &e, fault::FaultClass::of);
             answer_all(
@@ -4189,6 +4198,9 @@ fn swap_in_full_reindex(
             // (see `stamp_healthy_graph_size`'s doc comment).
             crate::graph::stamp_healthy_graph_size(&infigraph_dir, &live_path);
             fault::clear(&infigraph_dir, None);
+            if let Err(e) = crate::dirty::clear_dirty(&infigraph_dir, &settled_marks) {
+                eprintln!("[daemon] full-reindex: failed to clear dirty set: {e}");
+            }
             if let Some(store) = prism.graph_store() {
                 crate::structured::carry::restore(&infigraph_dir, &store);
             }

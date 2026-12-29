@@ -24,6 +24,9 @@ pub(crate) struct DrainOutcome {
     pub resolve_failed: bool,
     /// Every path this drain removed, for `RemoveFiles` waiters' counts.
     pub removals: Vec<String>,
+    /// Dirty marks a whole-project scan in this drain proved reconciled (see
+    /// `ScanResult::settled_marks`). Empty for any other drain.
+    pub settled_marks: Vec<String>,
 }
 
 /// The execute side of the sink contract: the same drain, asked for by path.
@@ -244,6 +247,7 @@ fn run_drain(
     };
     let drained_whole_project = drained.whole_project;
     let mut whole_project_stale: Vec<String> = Vec::new();
+    let mut settled_marks: Vec<String> = Vec::new();
     if drained.whole_project {
         let scan = infigraph.scan_changed_files(backend)?;
         eprintln!(
@@ -268,6 +272,7 @@ fn run_drain(
             }
         }
         whole_project_stale = scan.stale_files;
+        settled_marks = scan.settled_marks;
     }
 
     clock.lap("scan");
@@ -389,6 +394,7 @@ fn run_drain(
         resolve_stats,
         resolve_failed,
         removals,
+        settled_marks,
     })
 }
 
@@ -560,6 +566,7 @@ mod tests {
                 inherits_resolved: 0,
             },
             removals: Vec::new(),
+            settled_marks: Vec::new(),
         }
     }
 
@@ -896,6 +903,72 @@ mod tests {
         assert_eq!(outcome.extractions.len(), 1);
         let held = prism.backend().unwrap().get_file_hashes().unwrap();
         assert!(held.contains_key("pkg/a.py"), "{held:?}");
+    }
+
+    /// Marks no write will ever name: a file the graph already holds, a
+    /// directory, a file no language claims, and a path that is gone. A daemon
+    /// that stopped before draining leaves these behind.
+    fn leave_marks_nothing_will_write(root: &std::path::Path) -> Vec<String> {
+        fs::create_dir(root.join("pkg")).unwrap();
+        fs::write(root.join("notes.txt"), "notes").unwrap();
+        let marks: Vec<String> = ["lib.py", "pkg", "notes.txt", "gone.py"]
+            .map(String::from)
+            .to_vec();
+        crate::dirty::mark_dirty(&root.join(".infigraph"), &marks).unwrap();
+        marks
+    }
+
+    fn pending(root: &std::path::Path) -> Vec<String> {
+        let mut paths: Vec<String> = crate::dirty::pending_dirty(&root.join(".infigraph"))
+            .unwrap()
+            .into_iter()
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn an_index_run_settles_marks_on_paths_it_had_nothing_to_write_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prism = two_file_project(tmp.path());
+        leave_marks_nothing_will_write(tmp.path());
+        prism.index().unwrap();
+        assert!(pending(tmp.path()).is_empty(), "{:?}", pending(tmp.path()));
+    }
+
+    #[test]
+    fn a_whole_project_drain_names_every_earlier_mark_as_settled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prism = two_file_project(tmp.path());
+        let mut marks = leave_marks_nothing_will_write(tmp.path());
+        let mut queue = IndexWorkQueue::new();
+        queue.mark_whole_project();
+        let mut settled = execute_drain(&prism, queue.drain()).unwrap().settled_marks;
+        marks.sort();
+        settled.sort();
+        assert_eq!(settled, marks);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_scan_could_not_read_stays_marked() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let prism = two_file_project(root);
+        crate::dirty::mark_dirty(&root.join(".infigraph"), &["lib.py".to_string()]).unwrap();
+        fs::set_permissions(root.join("lib.py"), fs::Permissions::from_mode(0o000)).unwrap();
+        prism.index().unwrap();
+        assert_eq!(pending(root), ["lib.py"]);
+    }
+
+    #[test]
+    fn a_full_reindex_settles_the_marks_that_preceded_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        full_reindex_after_old_py_moves_to_new_py(tmp.path(), |root| {
+            crate::dirty::mark_dirty(&root.join(".infigraph"), &["pkg".to_string()]).unwrap();
+        });
+        assert!(pending(tmp.path()).is_empty(), "{:?}", pending(tmp.path()));
     }
 
     /// Index `old.py`, replace it with `new.py` -- the "the codebase moved on"

@@ -167,6 +167,22 @@ pub struct UnnamedRoot {
 /// Tools whose own output names the project they answered for.
 const ROOT_NAMING_TOOLS: &[&str] = &["get_stats", "doctor", "doc_entry"];
 
+/// Tools whose answer comes from no tree's code: session records, the server's
+/// own counters, machine-wide lists. Telling them which tree answered is noise,
+/// and it would spend the period before the code query it is meant for.
+const TREE_INDEPENDENT_TOOLS: &[&str] = &[
+    "save_session",
+    "get_latest_session",
+    "search_sessions",
+    "purge_sessions",
+    "consolidate_memory",
+    "compress",
+    "get_compression_stats",
+    "list_projects",
+    "list_languages",
+    "group_list",
+];
+
 /// The linked worktrees of `root` and which of them are indexed projects: the
 /// shared cached check (`infigraph_core::worktree::linked_worktrees`) plus a
 /// registry read. `None` when the project has none, or when that is not known.
@@ -193,10 +209,11 @@ pub fn worktree_view(root: &Path) -> Option<UnnamedRoot> {
 }
 
 /// The root notice for a call, when one is due: the call named no `path`, it
-/// was answered for `project`, the tool does not name its project itself, the
-/// project has linked worktrees (`view`), and it was not shown in the last
-/// [`ROOT_NOTICE_REPEAT_AFTER`]. The server cannot see where the caller is, so
-/// this says which project answered and what exists, never where the caller is.
+/// was answered for `project`, the tool reads a tree and does not name it
+/// itself, the project has linked worktrees (`view`), and it was not shown in
+/// the last [`ROOT_NOTICE_REPEAT_AFTER`]. The server cannot see where the
+/// caller is, so this says which project answered and what exists, never where
+/// the caller is.
 pub fn unnamed_root_notice(
     state: &HealthState,
     tool_name: &str,
@@ -205,7 +222,10 @@ pub fn unnamed_root_notice(
     now: Instant,
     view: &dyn Fn(&Path) -> Option<UnnamedRoot>,
 ) -> Option<UnnamedRoot> {
-    let root = project.filter(|_| !named && !ROOT_NAMING_TOOLS.contains(&tool_name))?;
+    let exempt = [ROOT_NAMING_TOOLS, TREE_INDEPENDENT_TOOLS]
+        .iter()
+        .any(|list| list.contains(&tool_name));
+    let root = project.filter(|_| !named && !exempt)?;
     let found = view(root)?;
     state.root_notice_due(root, now).then_some(found)
 }

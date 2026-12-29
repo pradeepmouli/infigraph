@@ -131,6 +131,32 @@ fn a_tool_that_names_its_project_is_not_told_again() {
     }
 }
 
+/// A save is often the first call of a period. If it spent the notice, the code
+/// query that followed, the one the tree matters to, would go without.
+#[test]
+fn a_tool_that_reads_no_code_neither_shows_the_notice_nor_spends_it() {
+    let state = HealthState::new();
+    let r = root();
+    let view = view_with(2, &[]);
+    let t0 = Instant::now();
+    for tool in [
+        "save_session",
+        "get_latest_session",
+        "search_sessions",
+        "purge_sessions",
+        "consolidate_memory",
+        "compress",
+        "get_compression_stats",
+        "list_projects",
+        "list_languages",
+        "group_list",
+    ] {
+        let n = unnamed_root_notice(&state, tool, Some(&r), false, t0, &view);
+        assert!(n.is_none(), "{tool}");
+    }
+    assert!(unnamed_root_notice(&state, "search", Some(&r), false, t0, &view).is_some());
+}
+
 #[test]
 fn each_project_has_its_own_period() {
     let state = HealthState::new();

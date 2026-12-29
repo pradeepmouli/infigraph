@@ -108,7 +108,7 @@ outside_indexed_code() {
     *) return 0 ;;
   esac
   case "${1#"$root"/}" in
-    .infigraph|.infigraph/*|*/.infigraph/*|.claude|.claude/*|*/.claude/*|node_modules|node_modules/*|*/node_modules/*|__pycache__/*|*/__pycache__/*|.tox/*|*/.tox/*|.git|.git/*|*/.git/*)
+    .infigraph|.infigraph/*|*/.infigraph|*/.infigraph/*|.claude|.claude/*|*/.claude|*/.claude/*|node_modules|node_modules/*|*/node_modules|*/node_modules/*|__pycache__|__pycache__/*|*/__pycache__|*/__pycache__/*|.tox|.tox/*|*/.tox|*/.tox/*|.git|.git/*|*/.git|*/.git/*)
       return 0 ;;
   esac
   command -v git >/dev/null 2>&1 &&
@@ -452,8 +452,16 @@ searches_to_rewrite() {
 # toward allowing: `bash -c 'grep ...'` passes, and a `<<WORD` inside double
 # quotes is taken as a heredoc (so `"$(cat <<'EOF' ...)"` works). This routes
 # an agent to the right tool; it is not a sandbox.
+#
+# `strip_unexecuted_text keep` keeps each quoted string as ONE word instead,
+# its blanks and separators written as \001: an argument can then be read,
+# and a command named inside it still does not look like one.
 strip_unexecuted_text() {
-  awk -v q="'" -v dq='"' '
+  awk -v q="'" -v dq='"' -v keep="$1" '
+    function quoted(ch) {
+      if (keep == "") return
+      out = out (ch ~ /[ \t|;&()<>]/ ? "\001" : ch)
+    }
     heredoc != "" {
       line = $0
       if (heredoc_tabs) sub(/^\t+/, "", line)
@@ -464,7 +472,7 @@ strip_unexecuted_text() {
       out = ""; pending = ""; n = length($0)
       for (i = 1; i <= n; i++) {
         c = substr($0, i, 1)
-        if (state == "single") { if (c == q) state = ""; continue }
+        if (state == "single") { if (c == q) state = ""; else quoted(c); continue }
         if (c == "<" && substr($0, i + 1, 1) == "<" && substr($0, i + 2, 1) != "<" && (i == 1 || substr($0, i - 1, 1) != "<")) {
           rest = substr($0, i + 2)
           tabs = sub(/^-/, "", rest)
@@ -473,16 +481,19 @@ strip_unexecuted_text() {
           if (match(rest, /^[A-Za-z_][A-Za-z0-9_]*/)) { pending = substr(rest, 1, RLENGTH); pending_tabs = tabs }
         }
         if (state == "double") {
-          if (c == "\\") i++
+          if (c == "\\") { i++; quoted(substr($0, i, 1)) }
           else if (c == dq) state = ""
+          else quoted(c)
           continue
         }
-        if (c == "\\") { i++; out = out " "; continue }
-        if (c == q) { state = "single"; out = out " "; continue }
-        if (c == dq) { state = "double"; out = out " "; continue }
+        # An escaped `!` is still the negation `find` sees.
+        if (c == "\\") { i++; out = out (substr($0, i, 1) == "!" ? "!" : " "); continue }
+        if (c == q) { state = "single"; if (keep == "") out = out " "; continue }
+        if (c == dq) { state = "double"; if (keep == "") out = out " "; continue }
         out = out c
       }
-      print out
+      # A kept word runs on to the line its quote closes on.
+      if (keep != "" && state != "") printf "%s\001", out; else print out
       if (pending != "") { heredoc = pending; heredoc_tabs = pending_tabs }
     }
   '
@@ -492,7 +503,13 @@ strip_unexecuted_text() {
 # when it does not, or when the directory cannot be told (a variable, a
 # command substitution, a missing directory): `cd W && grep -rn x .` searches W.
 leading_cd() {
-  dir=$(printf '%s\n' "$1" | sed -nE "s/^[[:space:]]*cd[[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];&|]+)[[:space:]]*(&&|;).*/\1/p" | head -1)
+  local word="(\"[^\"]*\"|'[^']*'|[^[:space:];&|<>]+)"
+  # `2>/dev/null`, `>&2` and the like may stand between the directory and what
+  # ends the `cd`: `&&`, `;`, or on the first line its end.
+  local redir="([[:space:]]+([0-9]*|&)>>?(&[0-9]|[[:space:]]*[^[:space:];&|]+))*[[:space:]]*"
+  dir=$(printf '%s\n' "$1" | sed -nE \
+    -e "s/^[[:space:]]*cd[[:space:]]+$word$redir(&&|;).*/\1/p" \
+    -e "1s/^[[:space:]]*cd[[:space:]]+$word$redir\$/\1/p" | head -1)
   dir=${dir#[\"\']}; dir=${dir%[\"\']}
   case "$dir" in
     "") printf '%s' "$cwd"; return 0 ;;
@@ -502,6 +519,50 @@ leading_cd() {
   case "$dir" in /*) ;; *) dir="$cwd/${dir#./}" ;; esac
   dir=${dir%/}
   [ -d "$dir" ] && printf '%s' "$dir" || printf '%s' "$cwd"
+}
+
+# Whether every name $1 (one `find` command) matches is of a kind that is not
+# source code, such as `*.node`: `list_files` lists none of those (#76). A
+# negated match lists everything else, so it does not count.
+names_no_code() {
+  case " $1 " in *" ! "*|*" -not "*) return 1 ;; esac
+  local name ext
+  while IFS= read -r name; do
+    case "$name" in *.*) ext=${name##*.} ;; *) return 1 ;; esac
+    case "$ext" in ""|*[!A-Za-z0-9_]*) return 1 ;; esac
+    is_source_code "$name" && return 1
+  done <<EOF_NAMES
+$(printf '%s\n' "$1" | grep -oE -- '-i?name[[:space:]]+[^[:space:])]+' | awk '{print $2}')
+EOF_NAMES
+  return 0
+}
+
+# Whether $1 (one `find` command, quoted words kept) may be searching indexed
+# source code by name. A start path that cannot be told (a variable, a command
+# substitution, another user's home) is allowed, as is anything else the hook
+# cannot place inside indexed code (#76).
+find_reaches_code() {
+  names_no_code "$1" && return 1
+  # The start paths are the words after `find` up to its first option or
+  # redirect; none means `.`.
+  local paths p
+  paths=$(printf '%s\n' "$1" |
+    awk '{for (i = 1; i <= NF && $i !~ /find$/; i++);
+          for (i++; i <= NF; i++) { if ($i ~ /^([-!\\]|[0-9]*[<>])/ || $i == "(") exit; print $i }}')
+  case "$paths" in *'$'*|*'`'*) return 1 ;; esac
+  [ -n "$paths" ] || paths=.
+  while IFS= read -r p; do
+    p=${p//$'\001'/ }
+    case "$p" in
+      "~"|"~/"*) p="$HOME${p#"~"}" ;;
+      "~"*) continue ;;
+    esac
+    case "$p" in /*) ;; .) p=$BASE ;; *) p="$BASE/${p#./}" ;; esac
+    outside_indexed_code "${p%/}" || return 0
+  done <<EOF_FIND_PATHS
+$paths
+EOF_FIND_PATHS
+  return 1
 }
 
 case "$tool" in
@@ -540,21 +601,16 @@ EOF_GREP_FIELDS
         [ "$rewritten" = "$cmd" ] && rewritten=""
       fi
     fi
-    if printf '%s\n' "$scannable" | grep -qE '(^|\s)find\s.*-name\s'; then
-      # The start paths are the words after `find` up to its first option;
-      # none means `.`. Allowed only when every one is outside indexed code,
-      # such as a build directory (#76).
-      find_paths=$(printf '%s\n' "$scannable" | grep -oE '(^|\s)find\s[^|;&]*' | head -1 |
-        awk '{for (i = 2; i <= NF; i++) { if ($i ~ /^[-(!]/) exit; print $i }}')
-      [ -n "$find_paths" ] || find_paths=.
-      while IFS= read -r p; do
-        case "$p" in /*) abs=$p ;; .) abs=$BASE ;; *) abs="$BASE/${p#./}" ;; esac
-        outside_indexed_code "${abs%/}" ||
-          deny "BLOCKED: Use mcp__infigraph__list_files instead of find -name. $routing"
-      done <<EOF_FIND_PATHS
-$find_paths
-EOF_FIND_PATHS
-    fi
+    # Every `find ... -name` the command runs, read with quoted words kept.
+    finds=$(printf '%s\n' "$cmd" | strip_unexecuted_text keep |
+      grep -oE '(^|[[:space:]])find[[:space:]][^|;&]*' | grep -E '[[:space:]]-name[[:space:]]')
+    while IFS= read -r segment; do
+      [ -n "$segment" ] || continue
+      find_reaches_code "$segment" &&
+        deny "BLOCKED: Use mcp__infigraph__list_files instead of find -name. $routing"
+    done <<EOF_FINDS
+$finds
+EOF_FINDS
     if [ -n "$rewritten" ]; then
       # No permission decision: the rewritten command goes through the
       # session's own permission rules, as the one the agent wrote would have.

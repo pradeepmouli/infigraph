@@ -953,6 +953,14 @@ impl CodeIndex {
         &self,
         backend: &dyn graph::GraphBackend,
     ) -> Result<ScanResult> {
+        // Before any file is listed or read: this scan can't vouch for a
+        // change made after it started. An unreadable set settles nothing.
+        let marked_before =
+            dirty::pending_dirty(&self.root.join(".infigraph")).unwrap_or_else(|e| {
+                eprintln!("[index] could not read the dirty set: {e}");
+                Default::default()
+            });
+
         let files = self.collect_files()?;
         let total = files.len();
 
@@ -964,7 +972,9 @@ impl CodeIndex {
         // must neither abort the run nor vanish -- it's collected and
         // reported. Expected skips (unchanged hash, no language pack for
         // the extension) are None: not errors, not worth reporting.
-        let outcomes: Vec<Option<std::result::Result<FileExtraction, String>>> = files
+        // A failure carries the unprefixed path, which is what a mark names.
+        type Failure = (String, String);
+        let outcomes: Vec<Option<std::result::Result<FileExtraction, Failure>>> = files
             .par_iter()
             .map(|path| {
                 let raw_rel = path
@@ -978,7 +988,7 @@ impl CodeIndex {
                 };
                 let source = match std::fs::read(path) {
                     Ok(s) => s,
-                    Err(e) => return Some(Err(format!("{rel_path}: {e}"))),
+                    Err(e) => return Some(Err((raw_rel, format!("{rel_path}: {e}")))),
                 };
                 let hash = {
                     let mut h = Sha256::new();
@@ -997,18 +1007,26 @@ impl CodeIndex {
                 let pack = self.registry.for_file_with_content(&rel_path, &source)?;
                 match extract::extract_file(&rel_path, &source, pack) {
                     Ok(extraction) => Some(Ok(extraction)),
-                    Err(e) => Some(Err(format!("{rel_path}: {e}"))),
+                    Err(e) => Some(Err((raw_rel, format!("{rel_path}: {e}")))),
                 }
             })
             .collect();
         let mut extractions = Vec::new();
         let mut skipped_errors = Vec::new();
+        let mut failed = std::collections::HashSet::new();
         for outcome in outcomes.into_iter().flatten() {
             match outcome {
                 Ok(extraction) => extractions.push(extraction),
-                Err(reason) => skipped_errors.push(reason),
+                Err((path, reason)) => {
+                    failed.insert(path);
+                    skipped_errors.push(reason);
+                }
             }
         }
+        let settled_marks = marked_before
+            .into_iter()
+            .filter(|path| !failed.contains(path))
+            .collect();
 
         let current_files: std::collections::HashSet<String> = files
             .iter()
@@ -1033,6 +1051,7 @@ impl CodeIndex {
             extractions,
             stale_files,
             skipped_errors,
+            settled_marks,
         })
     }
 
@@ -1098,16 +1117,10 @@ impl CodeIndex {
         }
 
         // R3.3.5: reconcile the persistent dirty set (docs/DESIGN-hardening.md
-        // §3.3.5) against what this hash-diff scan just found and wrote. Any
-        // path a crashed watcher left dirty is naturally rediscovered here --
-        // that's exactly what "changed since the graph's stored hash" means --
-        // so any manual `infigraph index`/`ln` run drains it without needing
-        // to special-case reading the dirty set before scanning. A no-op for
-        // a namespaced remote-mode path, whose dirty-log entry (if any) was
-        // recorded unprefixed by a local watcher; harmless, just misses the
-        // reconciliation for that case.
+        // §3.3.5) now that the graph matches what this scan read.
         let mut reconciled: Vec<String> = scan.extractions.iter().map(|e| e.file.clone()).collect();
         reconciled.extend(scan.stale_files.iter().cloned());
+        reconciled.extend(scan.settled_marks);
         if !reconciled.is_empty() {
             let infigraph_dir = self.root.join(".infigraph");
             if let Err(e) = dirty::clear_dirty(&infigraph_dir, &reconciled) {
@@ -1446,6 +1459,11 @@ pub(crate) struct ScanResult {
     pub stale_files: Vec<String>,
     /// "<path>: <reason>" per file that failed extraction (R4.3.1).
     pub skipped_errors: Vec<String>,
+    /// The dirty marks this scan reconciles once its result is written: every
+    /// one pending when it began, bar the files it failed on. Most name paths
+    /// with nothing to write -- unchanged files, directories, files of no
+    /// language -- which no write would ever clear.
+    pub settled_marks: Vec<String>,
 }
 
 #[cfg(test)]

@@ -1812,6 +1812,55 @@ resolver = ["./resolve-zed-path.sh"]
         );
     }
 
+    /// The sentinel lets raw tools through for five minutes, so it is written
+    /// only on a tool's own "found nothing" line -- never on a count that ends
+    /// in 0 or on source text quoting such a line.
+    #[cfg(unix)]
+    #[test]
+    fn bundled_search_sentinel_opens_only_when_a_search_finds_nothing() {
+        if hook_tools_missing() {
+            return;
+        }
+        let (_home, hook) = install_bundled_claude_hook("infigraph-search-fallback-sentinel.sh");
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".infigraph")).unwrap();
+        let sentinel = project.path().join(".infigraph/.search-fallback-allowed");
+        let opened = |response: serde_json::Value| -> bool {
+            let _ = std::fs::remove_file(&sentinel);
+            let input = serde_json::json!({
+                "tool_name": "mcp__infigraph__search",
+                "cwd": project.path(),
+                "tool_response": response,
+            });
+            let out = run_hook(&hook, project.path(), &input.to_string());
+            assert!(out.status.success(), "the hook must exit 0: {out:?}");
+            sentinel.exists()
+        };
+        // An MCP result reaches the hook as content blocks.
+        let blocks = |text: &str| serde_json::json!([{"type": "text", "text": text}]);
+
+        for nothing in [
+            "Search: 'x' (0 symbol results, 0 text matches)\n\n\nNo results for 'x'",
+            "[stale] 1 file changed\nSearch: 'x' (0 symbol results, 0 text matches)\n",
+            "No matches for 'x'",
+            "No files match '**/*.zig'.",
+            "No files indexed. Run index_project first.",
+        ] {
+            assert!(opened(blocks(nothing)), "{nothing}");
+            assert!(opened(serde_json::json!(nothing)), "as a string: {nothing}");
+        }
+        for something in [
+            "Search: 'x' (10 symbol results, 0 text matches)\n",
+            "Search: 'x' (1 symbol results, 0 text matches)\n",
+            "Search: 'x' (0 symbol results, 20 text matches)\n",
+            "src/a.py\nsrc/b.py",
+            "Search: 'x' (1 symbol results, 1 text matches)\n\
+             src/a.rs:3: return \"No matches for 'x', 0 results\"",
+        ] {
+            assert!(!opened(blocks(something)), "{something}");
+        }
+    }
+
     /// #168: the enforcement hook's denials name the tool that answers the
     /// question and never offer the agent a bypass it can write for itself --
     /// agents took that bypass as a routine workaround. And a command word
@@ -1843,7 +1892,10 @@ resolver = ["./resolve-zed-path.sh"]
             .success());
         std::fs::write(project.path().join(".gitignore"), "target/\n").unwrap();
         std::fs::create_dir_all(project.path().join("target/debug")).unwrap();
+        // Skipped by infigraph whether or not git ignores it.
+        std::fs::create_dir_all(project.path().join("packages/a/node_modules")).unwrap();
         let cwd = project.path().to_str().unwrap();
+        let outside = scratch.path().to_str().unwrap();
 
         // The denial reason, or None when the call is allowed.
         let decide = |tool: &str, tool_input: serde_json::Value| -> Option<String> {
@@ -1965,6 +2017,71 @@ resolver = ["./resolve-zed-path.sh"]
             (
                 "find over the project and an ignored dir",
                 bash("find target src -name '*.rs'"),
+                Some("list_files"),
+            ),
+            (
+                "find after a cd with a redirect",
+                bash(&format!("cd {outside} 2>/dev/null && find . -name '*.rs'")),
+                None,
+            ),
+            (
+                "find after a cd on its own line",
+                bash(&format!("cd {outside}\nfind . -name '*.rs'")),
+                None,
+            ),
+            (
+                "find in the home directory",
+                bash("find ~/no-such-directory -name '*.rs'"),
+                None,
+            ),
+            (
+                "find under a quoted variable",
+                bash("find \"$SRC\" -name '*.rs'"),
+                None,
+            ),
+            (
+                "find under a command substitution",
+                bash("find $(git rev-parse --show-toplevel) -name '*.rs'"),
+                None,
+            ),
+            (
+                "find for files that are not code",
+                bash("find . -name '*.node' -o -name '*.json'"),
+                None,
+            ),
+            (
+                "find in node_modules itself",
+                bash("find packages/a/node_modules -name '*.ts'"),
+                None,
+            ),
+            (
+                "a multi-line message that mentions find",
+                bash("git commit -m \"subject\n\nfind . -name x.rs\""),
+                None,
+            ),
+            (
+                "find over a quoted project dir",
+                bash("find \"src\" -name \"*.rs\""),
+                Some("list_files"),
+            ),
+            (
+                "find for everything but non-code files",
+                bash("find . -not -name '*.md'"),
+                Some("list_files"),
+            ),
+            (
+                "find with an escaped negation",
+                bash("find . \\! -name '*.md'"),
+                Some("list_files"),
+            ),
+            (
+                "find for a name with no extension",
+                bash("find . -name 'parser*'"),
+                Some("list_files"),
+            ),
+            (
+                "a second find, over code",
+                bash("find . -name '*.md'; find . -name '*.rs'"),
                 Some("list_files"),
             ),
         ];
