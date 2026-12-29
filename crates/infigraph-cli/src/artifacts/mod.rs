@@ -2050,6 +2050,16 @@ resolver = ["./resolve-zed-path.sh"]
                 None,
             ),
             (
+                "find for files that are not code, pruned by path",
+                bash("find packages -name '*.node' -not -path '*/node_modules/*'"),
+                None,
+            ),
+            (
+                "find with a negated group of names",
+                bash("find . -not \\( -name '*.md' -o -name '*.txt' \\)"),
+                Some("list_files"),
+            ),
+            (
                 "find in node_modules itself",
                 bash("find packages/a/node_modules -name '*.ts'"),
                 None,

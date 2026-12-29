@@ -305,9 +305,34 @@ pub fn architecture(stats: &ArchitectureStats) -> String {
     out
 }
 
+/// What `test_context` prints at most. Its `limit` counts targets, which
+/// bounds nothing: one huge function once made a 218K-character answer.
+const TEST_CONTEXT_CHAR_BUDGET: usize = 40_000;
+const TARGET_NAMES_MAX: usize = 20;
+const TARGET_BRANCHES_MAX: usize = 40;
+const TARGET_SOURCE_LINES_MAX: usize = 150;
+const EXAMPLE_SOURCE_LINES_MAX: usize = 60;
+
+/// `names` joined, or the first few and how many more `tool` lists.
+fn first_names(names: &[String], tool: &str) -> String {
+    let shown = names[..names.len().min(TARGET_NAMES_MAX)].join(", ");
+    match names.len().saturating_sub(TARGET_NAMES_MAX) {
+        0 => shown,
+        more => format!("{shown}, and {more} more ({tool} lists them)"),
+    }
+}
+
 /// Lines `start..=end` of `file` under `root`, numbered, in a code fence
-/// indented by `indent`; nothing when the file cannot be read.
-fn numbered_source(root: &Path, file: &str, start: u32, end: u32, indent: &str) -> String {
+/// indented by `indent`, the first `max_lines` of them; nothing when the file
+/// cannot be read.
+fn numbered_source(
+    root: &Path,
+    file: &str,
+    start: u32,
+    end: u32,
+    indent: &str,
+    max_lines: usize,
+) -> String {
     let path = if Path::new(file).is_absolute() {
         Path::new(file).to_path_buf()
     } else {
@@ -323,8 +348,14 @@ fn numbered_source(root: &Path, file: &str, start: u32, end: u32, indent: &str) 
         return String::new();
     }
     let mut out = format!("{indent}```\n");
-    for (i, line) in lines[first..last].iter().enumerate() {
+    for (i, line) in lines[first..last].iter().take(max_lines).enumerate() {
+        let line = crate::search::clip_match_line(line);
         out.push_str(&format!("{indent}{:4}  {}\n", first + i + 1, line));
+    }
+    if let Some(more @ 1..) = (last - first).checked_sub(max_lines) {
+        out.push_str(&format!(
+            "{indent}  ... {more} more lines (get_code_snippet shows the whole symbol)\n"
+        ));
     }
     out.push_str(&format!("{indent}```\n"));
     out
@@ -350,6 +381,7 @@ pub fn test_context(ctx: &TestContext, root: &Path) -> String {
             ex.start_line,
             ex.end_line,
             "",
+            EXAMPLE_SOURCE_LINES_MAX,
         ));
     }
 
@@ -359,6 +391,7 @@ pub fn test_context(ctx: &TestContext, root: &Path) -> String {
     ));
 
     for (i, t) in ctx.targets.iter().enumerate() {
+        let before = out.len();
         out.push_str(&format!(
             "{}. {}\n",
             i + 1,
@@ -380,24 +413,31 @@ pub fn test_context(ctx: &TestContext, root: &Path) -> String {
             out.push_str(&format!("   complexity: {}\n", t.complexity));
         }
         if !t.callers.is_empty() {
-            out.push_str(&format!("   callers: {}\n", t.callers.join(", ")));
+            let callers = first_names(&t.callers, "trace_callers");
+            out.push_str(&format!("   callers: {callers}\n"));
         }
         if !t.callees.is_empty() {
-            out.push_str(&format!("   callees: {}\n", t.callees.join(", ")));
+            let callees = first_names(&t.callees, "trace_callees");
+            out.push_str(&format!("   callees: {callees}\n"));
         }
         if !t.branches.is_empty() {
             out.push_str(&format!("   branches ({}):\n", t.branches.len()));
-            for b in &t.branches {
+            for b in t.branches.iter().take(TARGET_BRANCHES_MAX) {
                 let indent = "   ".repeat(b.depth as usize + 2);
-                if b.condition.is_empty() {
+                let condition = b.condition.split_whitespace().collect::<Vec<_>>().join(" ");
+                let condition = crate::search::clip_match_line(&condition);
+                if condition.is_empty() {
                     out.push_str(&format!("{}L{}: {}\n", indent, b.line, b.kind));
                 } else {
                     out.push_str(&format!(
                         "{}L{}: {} ({})\n",
-                        indent, b.line, b.kind, b.condition
+                        indent, b.line, b.kind, condition
                     ));
                 }
             }
+        }
+        if let Some(more @ 1..) = t.branches.len().checked_sub(TARGET_BRANCHES_MAX) {
+            out.push_str(&format!("      ... {more} more branches\n"));
         }
         out.push_str(&numbered_source(
             root,
@@ -405,8 +445,17 @@ pub fn test_context(ctx: &TestContext, root: &Path) -> String {
             t.start_line,
             t.end_line,
             "   ",
+            TARGET_SOURCE_LINES_MAX,
         ));
         out.push('\n');
+        if i > 0 && out.len() > TEST_CONTEXT_CHAR_BUDGET {
+            out.truncate(before);
+            out.push_str(&format!(
+                "{} more targets left out to keep this answer short: name a `file` to get them.\n",
+                ctx.targets.len() - i
+            ));
+            break;
+        }
     }
 
     if !ctx.templates.is_empty() {
@@ -437,6 +486,82 @@ mod tests {
         assert_eq!(
             symbol_line("Variable", "src/a.rs::MAX", 11, 11),
             "Variable src/a.rs::MAX  L11-11"
+        );
+    }
+
+    use crate::graph::{BranchInfo, TestTarget};
+
+    /// A target spanning the whole of `src/big.py`, with `n` callers, callees
+    /// and branches.
+    fn target(name: &str, lines: u32, n: u32) -> TestTarget {
+        TestTarget {
+            symbol_id: format!("src/big.py::{name}"),
+            name: name.into(),
+            kind: "Function".into(),
+            file: "src/big.py".into(),
+            start_line: 1,
+            end_line: lines,
+            visibility: String::new(),
+            parameters: String::new(),
+            return_type: String::new(),
+            complexity: n,
+            callers: (0..n).map(|i| format!("src/c.py::caller_{i}")).collect(),
+            callees: (0..n).map(|i| format!("src/d.py::callee_{i}")).collect(),
+            branches: (0..n)
+                .map(|i| BranchInfo {
+                    kind: "If".into(),
+                    condition: "x > 0".into(),
+                    line: i + 1,
+                    depth: 0,
+                })
+                .collect(),
+            priority_score: 1,
+        }
+    }
+
+    fn render_targets(source: &str, targets: Vec<TestTarget>) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/big.py"), source).unwrap();
+        let ctx = TestContext {
+            framework: "pytest".into(),
+            example_test: None,
+            targets,
+            templates: vec![],
+        };
+        test_context(&ctx, dir.path())
+    }
+
+    /// One function with thousands of branches once made a 218K-character
+    /// reply out of a single target.
+    #[test]
+    fn one_huge_target_is_cut_and_says_what_it_left_out() {
+        let source = format!("{}\n{}", "y".repeat(10_000), "x = 1\n".repeat(3_000));
+        let out = render_targets(&source, vec![target("walk", 3_001, 500)]);
+        assert!(out.len() < 20_000, "{}", out.len());
+        for said in [
+            "branches (500):",
+            "... 460 more branches",
+            "and 480 more (trace_callers lists them)",
+            "and 480 more (trace_callees lists them)",
+            "... 2851 more lines (get_code_snippet shows the whole symbol)",
+            "[line cut]",
+        ] {
+            assert!(out.contains(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn targets_past_the_size_budget_are_counted_not_printed() {
+        let source = format!("{}\n", "x = 1  # ".repeat(10)).repeat(150);
+        let targets = (0..10).map(|i| target(&format!("f{i}"), 150, 1)).collect();
+        let out = render_targets(&source, targets);
+        assert!(out.len() < 45_000, "{}", out.len());
+        assert!(out.contains("src/big.py::f0"), "the first is always shown");
+        assert!(!out.contains("src/big.py::f9"));
+        assert!(
+            out.contains("more targets left out to keep this answer short"),
+            "{out}"
         );
     }
 

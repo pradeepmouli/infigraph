@@ -523,9 +523,10 @@ leading_cd() {
 
 # Whether every name $1 (one `find` command) matches is of a kind that is not
 # source code, such as `*.node`: `list_files` lists none of those (#76). A
-# negated match lists everything else, so it does not count.
+# negated name lists everything else, so it does not count; `-not -path` only
+# narrows.
 names_no_code() {
-  case " $1 " in *" ! "*|*" -not "*) return 1 ;; esac
+  printf '%s\n' "$1" | grep -qE '(^|[[:space:]])(!|-not)[[:space:]]+-i?name' && return 1
   local name ext
   while IFS= read -r name; do
     case "$name" in *.*) ext=${name##*.} ;; *) return 1 ;; esac
