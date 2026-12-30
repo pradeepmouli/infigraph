@@ -22,6 +22,12 @@ use std::path::{Path, PathBuf};
 /// per file. About 3k tokens. `INFIGRAPH_GREP_ALL=1` lifts it.
 pub const OUTPUT_CHAR_BUDGET: usize = 12_000;
 
+/// Said where a reader would look for another way to ask: after a list that
+/// was cut, or a search that found nothing. The reader is an agent that asked
+/// for `grep` and may not know what answered.
+const ELSEWHERE: &str = "mcp__infigraph__search names the function each match is in and also \
+                         matches by meaning (infigraph-tool-routing skill).";
+
 /// Longest match line printed; a longer one (minified or generated code) is
 /// cut and marked.
 pub const LINE_MAX_CHARS: usize = 240;
@@ -484,7 +490,7 @@ pub fn run(
             writeln!(
                 err,
                 "[infigraph] no match in the files infigraph reads under {} \
-                 (hidden and ignored files are skipped; name one to search it)",
+                 (hidden and ignored files are skipped; name one to search it). {ELSEWHERE}",
                 plan.targets.join(" ")
             )?;
         }
@@ -540,8 +546,9 @@ pub fn run(
             }
         }
         note.push_str(
-            ". Narrow the path or the pattern, or put INFIGRAPH_GREP_ALL=1 before the command to list them all.",
+            ". Narrow the path or the pattern, or put INFIGRAPH_GREP_ALL=1 before the command to list them all. ",
         );
+        note.push_str(ELSEWHERE);
         writeln!(out, "{note}")?;
     }
     if plan.searches_everything {
@@ -825,6 +832,24 @@ mod tests {
         // No budget: every line, no note.
         let (_, out, _) = answer(dir.path(), "rg", "-n needle", None);
         assert_eq!(out.lines().count(), 101);
+    }
+
+    /// A list that was cut, or a search that found nothing, is when an agent
+    /// looks for another way to ask; without one named it dodges the rewrite.
+    #[test]
+    fn a_cut_or_empty_answer_says_where_to_go_next() {
+        let many: String = (0..50).map(|i| format!("needle {i}\n")).collect();
+        let dir = tree(&[("a.rs", &many)]);
+        let (_, out, _) = answer(dir.path(), "rg", "-n needle", Some(100));
+        let cut = out.lines().last().unwrap();
+        let (_, _, empty) = answer(dir.path(), "rg", "-n absent", None);
+        for note in [cut, &empty] {
+            assert!(note.contains("mcp__infigraph__search"), "{note}");
+            assert!(note.contains("infigraph-tool-routing"), "{note}");
+        }
+        // A whole answer needs no directions.
+        let (_, out, err) = answer(dir.path(), "rg", "-n needle", None);
+        assert!(!format!("{out}{err}").contains("infigraph-tool-routing"));
     }
 
     #[test]
