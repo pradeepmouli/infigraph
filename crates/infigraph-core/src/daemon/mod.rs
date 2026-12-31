@@ -2173,7 +2173,9 @@ where
                     false
                 };
 
-                if escalate || drift {
+                if (escalate || drift)
+                    && !rebuild_failed_recently(&infigraph_dir, crate::last_run::now_secs())
+                {
                     let projected = crate::graph::store_util::graph_family_bytes(&graph_path);
                     match crate::graph::store_util::check_disk_headroom(&infigraph_dir, projected) {
                         Ok(()) => {
@@ -3434,6 +3436,18 @@ const IDS_SCHEME_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// refuses. The same percentage applies to each, so a graph still well under
 /// the floor is not rebuilt out from under its user for a refusal that
 /// cannot happen yet, while one approaching it escalates ahead of the refusal.
+/// Whether the last rebuild failed less than
+/// [`MIN_REBUILD_INTERVAL`](crate::graph::compaction::MIN_REBUILD_INTERVAL)
+/// ago. Compaction is rate-limited by the baseline a successful rebuild stamps,
+/// so one that is refused (a graph past its growth guard) stays due, and was
+/// asked for again on every tick.
+fn rebuild_failed_recently(infigraph_dir: &Path, now_secs: u64) -> bool {
+    let limit = crate::graph::compaction::MIN_REBUILD_INTERVAL.as_secs();
+    crate::last_run::read(infigraph_dir, crate::last_run::Kind::Reindex)
+        .and_then(|record| record.last)
+        .is_some_and(|run| !run.ok && now_secs.saturating_sub(run.finished_at) < limit)
+}
+
 fn escalation_due(infigraph_dir: &Path, graph_path: &Path) -> bool {
     let scope = crate::settings_file::ConfigScope::of_infigraph_dir(Some(infigraph_dir));
     let cfg = crate::graph::Graph::resolve_or_default(crate::graph::RawGraph::default(), scope);
@@ -5330,6 +5344,29 @@ mod tests {
     /// having a second, always-current signal. Drift asks "is this worth
     /// doing while nobody is looking"; escalation asks "has waiting become
     /// unsafe", and being refused blocks all indexing.
+    /// Only a rebuild that succeeds moves the compaction baseline, so a refused
+    /// one was asked for again on every tick: 25,000 times in 90 minutes.
+    #[test]
+    fn a_rebuild_that_just_failed_is_not_asked_for_again() {
+        use crate::last_run::{self, Kind, RunRecord};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let hour = crate::graph::compaction::MIN_REBUILD_INTERVAL.as_secs();
+        assert!(!rebuild_failed_recently(dir, last_run::now_secs()));
+
+        let run = |ok| RunRecord::new(ok, "refused", Default::default());
+        last_run::record(dir, Kind::Reindex, run(false));
+        let now = last_run::now_secs();
+        assert!(rebuild_failed_recently(dir, now));
+        assert!(
+            !rebuild_failed_recently(dir, now + hour + 1),
+            "tried again later"
+        );
+
+        last_run::record(dir, Kind::Reindex, run(true));
+        assert!(!rebuild_failed_recently(dir, last_run::now_secs()));
+    }
+
     #[test]
     fn escalation_fires_on_the_byte_ratio_alone() {
         let tmp = tempfile::tempdir().unwrap();

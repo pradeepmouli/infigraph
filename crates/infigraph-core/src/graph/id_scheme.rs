@@ -103,14 +103,18 @@ pub fn outdated_at(root: &Path) -> bool {
 /// Stamp the current scheme on a graph with no symbols in it: whatever is
 /// written into it from here on is written under this binary's scheme.
 pub(crate) fn stamp_if_empty(conn: &GatedConnection<'_>) -> anyhow::Result<()> {
-    let exec = LocalExec::new(conn);
-    if first_int(&exec, "MATCH (s:Symbol) RETURN count(*)") == Some(0) {
+    if symbol_count(conn) == Some(0) {
         conn.query(&format!(
             "MATCH (g:GraphMeta {{id: 'singleton'}}) SET g.id_scheme = {ID_SCHEME}"
         ))
         .map_err(|e| anyhow::anyhow!("failed to stamp the id scheme: {e}"))?;
     }
     Ok(())
+}
+
+/// How many symbols the graph holds; `None` when that cannot be asked.
+pub(crate) fn symbol_count(conn: &GatedConnection<'_>) -> Option<i64> {
+    first_int(&LocalExec::new(conn), "MATCH (s:Symbol) RETURN count(*)")
 }
 
 fn first_int(exec: &dyn QueryExec, cypher: &str) -> Option<i64> {

@@ -58,16 +58,28 @@ impl LanguageRegistry {
         self.by_extension.get(ext).map(|&idx| &self.packs[idx])
     }
 
-    /// Look up a language pack by file path.
+    /// The pack that claims `path` by its whole file name. A pack's `extensions`
+    /// lists these (`Makefile`, `CMakeLists.txt`) beside its `.ext` entries,
+    /// for files an extension does not identify.
+    fn for_file_name(&self, path: &str) -> Option<&LanguagePack> {
+        self.for_extension(std::path::Path::new(path).file_name()?.to_str()?)
+    }
+
+    /// Look up a language pack by file path: by its name, then its extension.
     pub fn for_file(&self, path: &str) -> Option<&LanguagePack> {
-        let ext = path.rsplit_once('.').map(|(_, e)| format!(".{e}"))?;
-        self.for_extension(&ext)
+        self.for_file_name(path).or_else(|| {
+            let ext = path.rsplit_once('.').map(|(_, e)| format!(".{e}"))?;
+            self.for_extension(&ext)
+        })
     }
 
     /// Look up a language pack by file path and content.
     /// If a content probe is registered for this extension and matches,
     /// returns the probed pack instead of the primary extension match.
     pub fn for_file_with_content(&self, path: &str, content: &[u8]) -> Option<&LanguagePack> {
+        if let Some(pack) = self.for_file_name(path) {
+            return Some(pack);
+        }
         let ext = path.rsplit_once('.').map(|(_, e)| format!(".{e}"))?;
         if let Some(&(idx, probe)) = self.content_overrides.get(&ext) {
             if probe(content) {

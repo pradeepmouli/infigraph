@@ -502,7 +502,13 @@ strip_unexecuted_text() {
 # The directory a command begins by changing to, as an absolute path, or $cwd
 # when it does not, or when the directory cannot be told (a variable, a
 # command substitution, a missing directory): `cd W && grep -rn x .` searches W.
+# Fails when only the shell can tell where it goes, so that nothing relative
+# after it can be placed; a missing directory leaves the shell at $cwd.
 leading_cd() {
+  if printf '%s\n' "$1" | head -1 |
+     grep -qE '^[[:space:]]*cd[[:space:]]+(-([[:space:];&]|$)|"?[^[:space:];&|"'\'']*[$`])'; then
+    printf '%s' "$cwd"; return 1
+  fi
   local word="(\"[^\"]*\"|'[^']*'|[^[:space:];&|<>]+)"
   # `2>/dev/null`, `>&2` and the like may stand between the directory and what
   # ends the `cd`: `&&`, `;`, or on the first line its end.
@@ -513,8 +519,9 @@ leading_cd() {
   dir=${dir#[\"\']}; dir=${dir%[\"\']}
   case "$dir" in
     "") printf '%s' "$cwd"; return 0 ;;
-    *'$'*|*'`'*) printf '%s' "$cwd"; return 0 ;;
+    *'$'*|*'`'*) printf '%s' "$cwd"; return 1 ;;
     "~"|"~/"*) dir="$HOME${dir#"~"}" ;;
+    "~"*) printf '%s' "$cwd"; return 1 ;;
   esac
   case "$dir" in /*) ;; *) dir="$cwd/${dir#./}" ;; esac
   dir=${dir%/}
@@ -558,6 +565,7 @@ find_reaches_code() {
       "~"|"~/"*) p="$HOME${p#"~"}" ;;
       "~"*) continue ;;
     esac
+    case "$p" in /*) ;; *) [ "$CD_TOLD" = 1 ] || continue ;; esac
     case "$p" in /*) ;; .) p=$BASE ;; *) p="$BASE/${p#./}" ;; esac
     outside_indexed_code "${p%/}" || return 0
   done <<EOF_FIND_PATHS
@@ -586,7 +594,8 @@ EOF_GREP_FIELDS
     cmd=$(echo "$input" | jq -r '.tool_input.command // empty')
     # `cd <dir> && ...` / `cd <dir>; ...` first: relative paths in the rest of
     # the command are relative to <dir> (a worktree, usually).
-    BASE=$(leading_cd "$cmd")
+    CD_TOLD=1
+    BASE=$(leading_cd "$cmd") || CD_TOLD=0
     # Only look at grep/rg-family tools when NOT immediately preceded by a
     # pipe -- `cmd 2>&1 | grep -iE "error"` or `cmd |& rg warn` filters another
     # command's output; a bare/leading grep call may be a code search. `|&` is

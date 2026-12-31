@@ -928,3 +928,62 @@ fn test_extraction_swift_inheritance_produces_edges() {
         extraction.relations
     );
 }
+
+/// Packs list whole file names beside extensions. The lookup has to take both,
+/// or those files are never collected, watched or parsed.
+#[test]
+fn every_file_name_a_pack_claims_resolves_to_it() {
+    let registry = bundled_registry().unwrap();
+    let mut names = 0;
+    for pack in registry.languages() {
+        for name in pack.extensions.iter().filter(|e| !e.starts_with('.')) {
+            names += 1;
+            for path in [name.to_string(), format!("some.dir/{name}")] {
+                let found = registry.for_file(&path).map(|p| p.name.as_str());
+                assert_eq!(found, Some(pack.name.as_str()), "{path}");
+                let found = registry
+                    .for_file_with_content(&path, b"")
+                    .map(|p| p.name.as_str());
+                assert_eq!(found, Some(pack.name.as_str()), "{path}");
+            }
+        }
+    }
+    assert!(names > 0, "no pack claims a file by name");
+    // A name is matched whole, never as a suffix.
+    assert!(registry.for_file("notMakefile").is_none());
+}
+
+/// The first argument of `function()` / `macro()` names it; the rest are its
+/// parameters.
+#[test]
+fn a_cmake_parameter_is_not_a_function() {
+    let registry = bundled_registry().unwrap();
+    let pack = registry.for_file("CMakeLists.txt").unwrap();
+    let source = b"function(add_thing name kind)\nendfunction()\n\
+                   macro(set_flag flag)\nendmacro()\n";
+    let extraction = infigraph_core::extract::extract_file("CMakeLists.txt", source, pack).unwrap();
+    let mut names: Vec<&str> = extraction.symbols.iter().map(|s| s.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["add_thing", "set_flag"]);
+}
+
+#[test]
+fn files_claimed_by_name_yield_symbols() {
+    let registry = bundled_registry().unwrap();
+    for (path, source, symbol) in [
+        ("Makefile", "build:\n\techo hi\n", "build"),
+        ("Dockerfile", "FROM alpine AS base\n", "alpine"),
+        (
+            "CMakeLists.txt",
+            "function(add_thing name)\nendfunction()\n",
+            "add_thing",
+        ),
+        ("BUILD.bazel", "def my_rule():\n    pass\n", "my_rule"),
+    ] {
+        let pack = registry.for_file(path).unwrap_or_else(|| panic!("{path}"));
+        let extraction =
+            infigraph_core::extract::extract_file(path, source.as_bytes(), pack).unwrap();
+        let names: Vec<&str> = extraction.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&symbol), "{path}: {names:?}");
+    }
+}

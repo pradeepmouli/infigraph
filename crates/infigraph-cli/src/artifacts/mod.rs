@@ -2030,6 +2030,26 @@ resolver = ["./resolve-zed-path.sh"]
                 None,
             ),
             (
+                "find after a cd to a variable",
+                bash("cd \"$DIR\" && find . -name '*.rs'"),
+                None,
+            ),
+            (
+                "find after a cd to a command's output",
+                bash("cd $(mktemp -d) && find . -name '*.rs'"),
+                None,
+            ),
+            (
+                "find after a cd to the previous directory",
+                bash("cd - && find src -name '*.rs'"),
+                None,
+            ),
+            (
+                "find by absolute path after an unreadable cd",
+                bash(&format!("cd \"$DIR\" && find {cwd}/src -name '*.rs'")),
+                Some("list_files"),
+            ),
+            (
                 "find in the home directory",
                 bash("find ~/no-such-directory -name '*.rs'"),
                 None,

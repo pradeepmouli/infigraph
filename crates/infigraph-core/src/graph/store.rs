@@ -1575,7 +1575,7 @@ impl GraphStore {
         }
         // Optional folds wait for running statements only briefly, then stand down.
         let stamps_baseline = matches!(gate_wait, FoldWait::Bounded(_));
-        let _exclusive_gate = match gate_wait {
+        let exclusive_gate = match gate_wait {
             FoldWait::Bounded(wait) => {
                 let Some(held) = self.gate.try_exclusive_for(wait) else {
                     return Err(FoldError::Busy(anyhow::anyhow!(
@@ -1612,9 +1612,13 @@ impl GraphStore {
         // project, the FIRST fold, run over an empty schema of a few KB: stamping it
         // would measure the 10x ratio from there and refuse the first real index ("44x
         // its recorded healthy size"). The stamp after the bulk write records the real
-        // size.
+        // size. An optional fold can run that early too (a daemon idle before its
+        // first index), so it stamps only a graph that holds something.
+        drop(exclusive_gate);
         if let Some(dir) = self.db_dir().filter(|_| stamps_baseline) {
-            super::store_util::stamp_healthy_graph_size_if_unset(dir, db_path);
+            if super::id_scheme::symbol_count(&conn).is_some_and(|n| n > 0) {
+                super::store_util::stamp_healthy_graph_size_if_unset(dir, db_path);
+            }
         }
         Ok(())
     }
@@ -2733,6 +2737,27 @@ mod tests {
             }
             other => panic!("the latched handle must refuse to fold, got {other:?}"),
         }
+    }
+
+    /// A daemon's idle fold can run before the first write. An empty graph
+    /// recorded as healthy had the first real index, 188 MB against 82 KB,
+    /// refused as runaway growth, and every rebuild after it.
+    #[test]
+    fn a_fold_records_a_growth_baseline_only_once_the_graph_holds_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = dir.path().join(crate::graph::names::STEM);
+        let store = super::GraphStore::open(&graph).unwrap();
+        let recorded = || crate::graph::store_util::healthy_baseline_recorded(dir.path());
+        store.checkpoint_now(&graph).unwrap();
+        assert!(!recorded(), "an empty graph is not a size to measure from");
+
+        store
+            .connection()
+            .unwrap()
+            .query("CREATE (:Symbol {id: 'a.rs::f'})")
+            .unwrap();
+        store.checkpoint_now(&graph).unwrap();
+        assert!(recorded());
     }
 
     /// A `CHECKPOINT` that times out behind an open write transaction only
