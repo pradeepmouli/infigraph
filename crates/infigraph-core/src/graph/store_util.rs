@@ -473,6 +473,18 @@ pub(crate) fn estimate_extractions_write_bytes(
     }
 }
 
+/// Files above which a batch is loaded by COPY instead of per-file statements.
+pub(crate) const BULK_WRITE_FILES: usize = 100;
+
+/// Serialized size (as `estimate_extractions_write_bytes` counts it) from
+/// which a batch is loaded by COPY whatever its file count.
+pub(crate) const BULK_WRITE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Whether a batch is loaded by COPY instead of per-file statements.
+pub(crate) fn writes_in_bulk(fresh_graph: bool, files: usize, projected_bytes: u64) -> bool {
+    fresh_graph || files > BULK_WRITE_FILES || projected_bytes >= BULK_WRITE_BYTES
+}
+
 /// An `io::Write` that keeps only how many bytes it was given.
 struct ByteCount(u64);
 
@@ -1578,6 +1590,34 @@ mod tests {
             json_len
         );
         assert_eq!(super::estimate_extractions_write_bytes(&[]), 2);
+    }
+
+    #[test]
+    fn a_fresh_graph_is_always_loaded_in_bulk() {
+        assert!(super::writes_in_bulk(true, 1, 10));
+    }
+
+    #[test]
+    fn a_few_small_files_are_written_per_file() {
+        assert!(!super::writes_in_bulk(false, 3, 200_000));
+    }
+
+    #[test]
+    fn many_files_are_loaded_in_bulk() {
+        assert!(super::writes_in_bulk(false, super::BULK_WRITE_FILES + 1, 0));
+    }
+
+    /// One transaction holds every row of the per-file path in memory until
+    /// it commits, so a few files of generated code (22 files, 14.8 GB on the
+    /// sittir graph) must not take it.
+    #[test]
+    fn a_few_files_with_many_rows_are_loaded_in_bulk() {
+        assert!(super::writes_in_bulk(false, 22, super::BULK_WRITE_BYTES));
+        assert!(!super::writes_in_bulk(
+            false,
+            22,
+            super::BULK_WRITE_BYTES - 1
+        ));
     }
 
     /// A store holding Symbol nodes `s0..s{n}` and nothing else.

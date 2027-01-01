@@ -330,8 +330,8 @@ impl GraphBackend for KuzuBackend {
         // Preflight disk headroom before any COPY/UNWIND write -- covers both
         // full reindex and incremental/watch batches, which both funnel
         // through this function (see store_util::check_disk_headroom).
+        let projected = crate::graph::store_util::estimate_extractions_write_bytes(extractions);
         if let Some(dir) = self.store.db_dir() {
-            let projected = crate::graph::store_util::estimate_extractions_write_bytes(extractions);
             if let Err(shortfall) = crate::graph::store_util::check_disk_headroom(dir, projected) {
                 anyhow::bail!(
                     "{}{shortfall}",
@@ -370,7 +370,18 @@ impl GraphBackend for KuzuBackend {
             return Ok(());
         }
 
-        let use_csv = existing_hashes_empty || extractions.len() > 100;
+        // The per-file path holds every row of the batch in one transaction, in memory
+        // outside the buffer pool, until it commits; the rows decide, not only the files.
+        let written_bytes = if whole.is_empty() {
+            projected
+        } else {
+            crate::graph::store_util::estimate_extractions_write_bytes(extractions)
+        };
+        let use_csv = crate::graph::store_util::writes_in_bulk(
+            existing_hashes_empty,
+            extractions.len(),
+            written_bytes,
+        );
         let batch = extractions.len() as u64;
 
         // Both branches run their delete(+insert) inside
