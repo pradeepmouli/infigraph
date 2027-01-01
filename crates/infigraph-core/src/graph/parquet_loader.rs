@@ -52,6 +52,30 @@ pub fn write_node_parquet(
     fields: &[(&str, DataType)],
     columns: Vec<Arc<dyn arrow::array::Array>>,
 ) -> Result<()> {
+    write_batches(path, fields, std::iter::once(columns))
+}
+
+/// Rows turned into columns at a time by [`write_rows_parquet`].
+const ROWS_PER_BATCH: usize = 64 * 1024;
+
+/// [`write_node_parquet`] for a table of every symbol of a project: `columns` is asked for
+/// [`ROWS_PER_BATCH`] rows at a time, so the columns of the whole table are never in
+/// memory beside the rows they are made from. The file holds the same rows in the same
+/// order.
+pub fn write_rows_parquet<R>(
+    path: &Path,
+    fields: &[(&str, DataType)],
+    rows: &[R],
+    columns: impl Fn(&[R]) -> Vec<Arc<dyn arrow::array::Array>>,
+) -> Result<()> {
+    write_batches(path, fields, rows.chunks(ROWS_PER_BATCH).map(columns))
+}
+
+fn write_batches(
+    path: &Path,
+    fields: &[(&str, DataType)],
+    batches: impl Iterator<Item = Vec<Arc<dyn arrow::array::Array>>>,
+) -> Result<()> {
     let schema = Arc::new(Schema::new(
         fields
             .iter()
@@ -59,10 +83,11 @@ pub fn write_node_parquet(
             .collect::<Vec<_>>(),
     ));
 
-    let batch = RecordBatch::try_new(schema.clone(), columns)?;
     let file = std::fs::File::create(path)?;
-    let mut writer = ArrowWriter::try_new(file, schema, None)?;
-    writer.write(&batch)?;
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), None)?;
+    for columns in batches {
+        writer.write(&RecordBatch::try_new(schema.clone(), columns)?)?;
+    }
     writer.close()?;
     Ok(())
 }

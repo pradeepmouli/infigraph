@@ -791,9 +791,9 @@ fn unquote(s: String) -> String {
 /// that: attempts 17-20 dropped 254, 1, 2 and 253 records and still ran out,
 /// dumping a 113k-edge batch into the slow fallback. Two id-column scans
 /// settle it in one retry instead.
-fn prefilter_pairs_against_existing(
+fn prefilter_pairs_against_existing<S: AsRef<str>>(
     store: &GraphStore,
-    pairs: &mut Vec<(String, String)>,
+    pairs: &mut Vec<(S, S)>,
     src_label: &str,
     dst_label: &str,
     scope: Scope,
@@ -809,7 +809,7 @@ fn prefilter_pairs_against_existing(
         Some(existing_ids(&conn, dst_label, scope)?)
     };
     let dst_ids = dst_ids.as_ref().unwrap_or(&src_ids);
-    pairs.retain(|(a, b)| src_ids.contains(a) && dst_ids.contains(b));
+    pairs.retain(|(a, b)| src_ids.contains(a.as_ref()) && dst_ids.contains(b.as_ref()));
     Ok(())
 }
 
@@ -841,6 +841,9 @@ pub(crate) fn extract_bad_copy_value(err: &str) -> Option<&str> {
 /// recognized as recoverable -- avoids paying the slow UNWIND path for an
 /// entire batch over a handful of bad rows.
 ///
+/// The ids may be owned or borrowed: a full index lends them from the
+/// extractions it holds anyway instead of copying every edge of the project.
+///
 /// Takes `store` rather than a borrowed `Connection`: a caught COPY failure
 /// can leave Kùzu's internal transaction bookkeeping on that connection in a
 /// state where the *next* statement fails immediately with `Invalid
@@ -851,10 +854,10 @@ pub(crate) fn extract_bad_copy_value(err: &str) -> Option<&str> {
 /// buys no atomicity -- asking `store` for a fresh one every attempt is
 /// free of that risk and no more expensive (`GraphStore::connection` is a
 /// cheap `Connection::new` per call).
-pub(crate) fn copy_edges_with_bad_record_retry(
+pub(crate) fn copy_edges_with_bad_record_retry<S: AsRef<str>>(
     store: &GraphStore,
     table: &str,
-    mut pairs: Vec<(String, String)>,
+    mut pairs: Vec<(S, S)>,
     src_label: &str,
     dst_label: &str,
     edge_pq: &Path,
@@ -881,7 +884,7 @@ pub(crate) fn copy_edges_with_bad_record_retry(
         let conn = store.connection()?;
         let refs: Vec<(&str, &str)> = pairs
             .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .map(|(a, b)| (a.as_ref(), b.as_ref()))
             .collect();
         if parquet_loader::write_scoped_edge_parquet(edge_pq, &refs, scope.bit()).is_err() {
             break;
@@ -939,7 +942,7 @@ pub(crate) fn copy_edges_with_bad_record_retry(
                 }
                 if let Some(bad) = extract_bad_copy_value(&msg) {
                     let before = pairs.len();
-                    pairs.retain(|(a, b)| a != bad && b != bad);
+                    pairs.retain(|(a, b)| a.as_ref() != bad && b.as_ref() != bad);
                     if pairs.len() < before {
                         eprintln!(
                             "warn: COPY {table} dropped {} bad-PK record(s) (attempt {}/{MAX_BAD_RECORD_RETRIES}), retrying",
@@ -962,7 +965,7 @@ pub(crate) fn copy_edges_with_bad_record_retry(
     let conn = store.connection()?;
     let refs: Vec<(&str, &str)> = pairs
         .iter()
-        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .map(|(a, b)| (a.as_ref(), b.as_ref()))
         .collect();
     let outcome = unwind_edges_from_pairs(store, &conn, &refs, table, src_label, dst_label, scope);
     let _ = std::fs::remove_file(edge_pq);
