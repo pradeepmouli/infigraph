@@ -3257,6 +3257,7 @@ fn build_full_reindex(
             for extraction in &mut scan.extractions {
                 extraction.reduce_to_resolution_inputs();
             }
+            crate::heap::release_freed();
             let _resolve_stats = backend.resolve_calls(&scan.extractions, None)?;
             drop(scan);
             // The swap replaces the graph wholesale, so whatever TESTED_BY
@@ -3273,6 +3274,11 @@ fn build_full_reindex(
                 settled_marks,
             })
         });
+
+    // The embeddings update that follows the swap is this rebuild's largest step: every
+    // vector and a new search index. What the build freed is still the allocator's, so
+    // without this the two stand on top of each other (2 GB of it on 547,200 symbols).
+    crate::heap::release_freed();
 
     if build_result.is_err() {
         // The live graph was never touched -- clean up the incomplete
