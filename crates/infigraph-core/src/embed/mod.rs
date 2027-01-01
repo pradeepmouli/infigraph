@@ -1389,7 +1389,7 @@ fn update_embeddings_inner(
     write_base_and_sync_index(
         &emb_path,
         &hnsw_path,
-        &entries,
+        entries,
         unseen,
         reflects_generation.then_some(generation),
         HNSW_THRESHOLD,
@@ -1405,16 +1405,19 @@ fn update_embeddings_inner(
 /// since the index on disk was written: the index reflects the file as it
 /// was before this call, so those changes are what a patch applies.
 /// `generation` is recorded as the file's when it is `Some`.
+///
+/// Takes both by value: an index build holds a copy of every vector of its own, and after
+/// a rebuild `unseen` is every vector too, so each list goes once it has been used.
 fn write_base_and_sync_index(
     emb_path: &Path,
     hnsw_path: &Path,
-    entries: &[(String, Vec<f32>, u64)],
+    entries: Vec<(String, Vec<f32>, u64)>,
     unseen: delta::Delta,
     generation: Option<i64>,
     hnsw_threshold: usize,
 ) -> Result<HnswSync> {
     let prior_stamp = EmbStamp::of(emb_path);
-    save_embeddings_hashed(emb_path, entries)?;
+    save_embeddings_hashed(emb_path, &entries)?;
     // R3.3.3: record which graph generation this embeddings.bin now
     // reflects, so a stale copy can be detected on load rather than served.
     // Best-effort: a failed marker write shouldn't fail an otherwise
@@ -1424,10 +1427,24 @@ fn write_base_and_sync_index(
         let _ = write_generation_marker(emb_path, generation);
     }
 
-    let symbol_embeddings: Vec<(String, Vec<f32>)> = entries
-        .iter()
-        .map(|(id, v, _)| (id.clone(), v.clone()))
-        .collect();
+    let symbol_embeddings: Vec<(String, Vec<f32>)> =
+        entries.into_iter().map(|(id, v, _)| (id, v)).collect();
+    // Too much changed for a patch, whatever the index on disk holds: it held at most
+    // what is here now and what was removed.
+    let changes = unseen.upserts.len() + unseen.removed.len();
+    let most_indexed = symbol_embeddings.len() + unseen.removed.len();
+    if changes * HNSW_PATCH_LIMIT_DIVISOR > most_indexed {
+        drop(unseen);
+        return Ok(sync_hnsw(
+            &symbol_embeddings,
+            Err(format!(
+                "{changes} changed vectors exceed 1/{HNSW_PATCH_LIMIT_DIVISOR} of {most_indexed}"
+            )),
+            hnsw_path,
+            emb_path,
+            hnsw_threshold,
+        ));
+    }
     let unseen_upserts: Vec<(String, Vec<f32>)> = unseen
         .upserts
         .into_iter()
@@ -1696,7 +1713,13 @@ pub fn sync_hnsw_index(
     embeddings_path: &Path,
     threshold: usize,
 ) {
-    sync_hnsw(embeddings, None, index_path, embeddings_path, threshold);
+    sync_hnsw(
+        embeddings,
+        Err("a full sync: every vector is taken as changed".to_string()),
+        index_path,
+        embeddings_path,
+        threshold,
+    );
 }
 
 /// What an update changed since the index on disk was written.
@@ -1735,16 +1758,17 @@ pub fn sync_hnsw_index_delta(
 ) -> HnswSync {
     sync_hnsw(
         embeddings,
-        Some((delta, prior)),
+        Ok((delta, prior)),
         index_path,
         embeddings_path,
         threshold,
     )
 }
 
+/// `delta` is what a patch would apply and to which file, or why there can be none.
 fn sync_hnsw(
     embeddings: &[(String, Vec<f32>)],
-    delta: Option<(&HnswDelta, EmbStamp)>,
+    delta: Result<(&HnswDelta, EmbStamp), String>,
     index_path: &Path,
     embeddings_path: &Path,
     threshold: usize,
@@ -1756,8 +1780,8 @@ fn sync_hnsw(
         return HnswSync::Removed;
     }
     let reason = match delta {
-        None => "a full sync: every vector is taken as changed".to_string(),
-        Some((delta, prior)) => {
+        Err(reason) => reason,
+        Ok((delta, prior)) => {
             match patch_hnsw_index(embeddings.len(), delta, prior, index_path, embeddings_path) {
                 Ok(Patch::Patched) => return HnswSync::Updated,
                 Ok(Patch::Declined(reason)) => reason,
@@ -2944,8 +2968,8 @@ mod delta_index_tests {
         let d = write_edit_as_delta(&emb, &index);
         let entries = load_embeddings_hashed(&emb).unwrap();
 
-        let done =
-            write_base_and_sync_index(&emb, &index, &entries, d, Some(8), THRESHOLD).unwrap();
+        let done = write_base_and_sync_index(&emb, &index, entries.clone(), d, Some(8), THRESHOLD)
+            .unwrap();
 
         assert_eq!(done, HnswSync::Updated, "patched with what the delta held");
         assert!(!delta::delta_path(&emb).exists(), "the delta is folded in");
@@ -2954,6 +2978,33 @@ mod delta_index_tests {
         assert_eq!(embedding_count(dir.path()), 60);
         assert_eq!(read_generation_marker(&emb), Some(8));
         assert_eq!(load_embeddings_hashed(&emb).unwrap(), entries);
+    }
+
+    #[test]
+    fn a_write_that_changed_most_vectors_builds_the_index_anew() {
+        let (dir, index, emb) = indexed_sixty();
+        let mut d = delta::Delta::new(delta::BaseBinding::of(&emb).unwrap());
+        let replaced: Vec<_> = hashed(60)
+            .into_iter()
+            .map(|(id, v, h)| (id, v.iter().rev().copied().collect(), h + 1))
+            .filter(|(id, _, _): &(String, Vec<f32>, u64)| id != "s7")
+            .collect();
+        d.absorb(replaced, &["s7".to_string()]);
+        let entries = d.apply(hashed(60));
+        let wanted = top(&index, &emb, &[9.0, 1.0, 0.0, 0.0]);
+
+        let done = write_base_and_sync_index(&emb, &index, entries.clone(), d, Some(8), THRESHOLD)
+            .unwrap();
+
+        assert_eq!(done, HnswSync::Rebuilt);
+        assert!(hnsw_index_current(&index, &emb));
+        assert_eq!(embedding_count(dir.path()), 59);
+        assert_eq!(load_embeddings_hashed(&emb).unwrap(), entries);
+        assert_eq!(top(&index, &emb, &[0.0, 0.0, 1.0, 9.0]), wanted);
+        let all = search_hnsw(&index, &emb, &[0.0, 0.0, 1.0, 9.0], 59)
+            .unwrap()
+            .unwrap();
+        assert!(all.iter().all(|r| r.id != "s7"), "a removed id is gone");
     }
 
     #[test]

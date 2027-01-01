@@ -1,8 +1,9 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::gated::GatedConnection;
 use anyhow::Result;
-use arrow::array::{Int64Array, StringArray};
+use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::DataType;
 
 use super::parquet_loader;
@@ -12,7 +13,67 @@ use super::store_util::{
     copy_edges_with_bad_record_retry, escape, fwd_slash_path, staging_parquet,
     unwind_edges_from_pairs,
 };
-use crate::model::{FileExtraction, RelationKind};
+use crate::model::{FileExtraction, RelationKind, Statement, Symbol};
+
+fn strings<R>(rows: &[R], cell: impl Fn(&R) -> &str) -> Arc<dyn Array> {
+    Arc::new(StringArray::from_iter_values(rows.iter().map(cell)))
+}
+
+fn integers<R>(rows: &[R], cell: impl Fn(&R) -> i64) -> Arc<dyn Array> {
+    Arc::new(Int64Array::from_iter_values(rows.iter().map(cell)))
+}
+
+fn base_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
+/// The edges whose kind `is_kind` accepts, between two symbols of `known_ids`, in the
+/// order they were extracted.
+fn between_symbols<'a>(
+    extractions: &'a [FileExtraction],
+    known_ids: &'a HashSet<&'a str>,
+    is_kind: impl Fn(&RelationKind) -> bool + 'a,
+) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+    extractions
+        .iter()
+        .flat_map(|e| &e.relations)
+        .filter(move |rel| is_kind(&rel.kind))
+        .map(|rel| (rel.source_id.as_str(), rel.target_id.as_str()))
+        .filter(|(src, tgt)| known_ids.contains(src) && known_ids.contains(tgt))
+}
+
+/// `pairs` without the repeats, each at its first place.
+fn distinct<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(&'a str, &'a str)> {
+    let mut seen = HashSet::new();
+    pairs.filter(|pair| seen.insert(*pair)).collect()
+}
+
+/// The imports of `extractions` that name another file of `extractions`, as
+/// `(importing file, imported file)`. An import's target is captured as a bare module
+/// name (AIF3X-331 #20b); an external or unknown module has no file here and is skipped.
+fn imports_within(extractions: &[FileExtraction]) -> Vec<(&str, &str)> {
+    let files: HashSet<&str> = extractions.iter().map(|e| e.file.as_str()).collect();
+    let mut module_by_stem: HashMap<String, Vec<&str>> = HashMap::new();
+    for e in extractions {
+        module_by_stem
+            .entry(super::store_util::file_stem(&e.file))
+            .or_default()
+            .push(e.file.as_str());
+    }
+    let imports = extractions
+        .iter()
+        .flat_map(|e| &e.relations)
+        .filter(|rel| matches!(rel.kind, RelationKind::Imports | RelationKind::ImportedBy))
+        .filter_map(|rel| {
+            // The target is "{file}::{module_name}".
+            let module_name = rel.target_id.rsplit("::").next().unwrap_or(&rel.target_id);
+            let candidates = module_by_stem.get(&super::store_util::import_stem(module_name))?;
+            let target = super::store_util::resolve_import_candidate(module_name, candidates)?;
+            let source = rel.source_id.as_str();
+            (files.contains(source) && target != source).then_some((source, target))
+        });
+    distinct(imports)
+}
 
 /// Where the bulk loader looks for the module an import names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,223 +339,14 @@ impl GraphStore {
         }
         let views = scope.bit();
 
-        let mut known_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for e in extractions {
-            for sym in &e.symbols {
-                known_ids.insert(sym.id.clone());
-            }
-        }
-        let mut sym_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let known_module_ids: std::collections::HashSet<String> =
-            extractions.iter().map(|e| e.file.clone()).collect();
-        // module-basename (no extension) -> Module file id, for resolving IMPORTS
-        // targets (captured as bare module NAMES, not file paths) to the imported
-        // file's Module node. See AIF3X-331 #20b — without this the Imports guard
-        // below never matched and zero Module->Module edges were created.
-        let mut module_by_stem: std::collections::HashMap<String, Vec<&str>> =
-            std::collections::HashMap::new();
-        for e in extractions {
-            module_by_stem
-                .entry(super::store_util::file_stem(&e.file))
-                .or_default()
-                .push(e.file.as_str());
-        }
-
-        // Collect all data into vecs
-        let mut mod_ids = Vec::new();
-        let mut mod_names = Vec::new();
-        let mut mod_files = Vec::new();
-        let mut mod_langs = Vec::new();
-        let mut mod_hashes = Vec::new();
-        let mut mod_summaries = Vec::new();
-        let mut file_ids = Vec::new();
-        let mut file_names = Vec::new();
-        let mut file_paths = Vec::new();
-        let mut file_langs = Vec::new();
-        let mut file_symcounts: Vec<i64> = Vec::new();
-        let mut sym_ids = Vec::new();
-        let mut sym_names = Vec::new();
-        let mut sym_kinds = Vec::new();
-        let mut sym_files = Vec::new();
-        let mut sym_slines: Vec<i64> = Vec::new();
-        let mut sym_elines: Vec<i64> = Vec::new();
-        let mut sym_sighashes = Vec::new();
-        let mut sym_languages = Vec::new();
-        let mut sym_visibilities = Vec::new();
-        let mut sym_parents = Vec::new();
-        let mut sym_docstrings = Vec::new();
-        let mut sym_complexities: Vec<i64> = Vec::new();
-        let mut sym_parameters = Vec::new();
-        let mut sym_return_types = Vec::new();
-        let mut sym_categories = Vec::new();
-        let mut sym_scip_ids = Vec::new();
-        let mut contains_pairs: Vec<(String, String)> = Vec::new();
-        let mut defines_pairs: Vec<(String, String)> = Vec::new();
-
-        let mut calls_seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut inh_seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut test_seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut imp_seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut reads_seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut writes_seen: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut calls_pairs: Vec<(String, String)> = Vec::new();
-        let mut inh_pairs: Vec<(String, String)> = Vec::new();
-        let mut implements_pairs: Vec<(String, String)> = Vec::new();
-        let mut test_pairs: Vec<(String, String)> = Vec::new();
-        let mut imp_pairs: Vec<(String, String)> = Vec::new();
-        let mut reads_pairs: Vec<(String, String)> = Vec::new();
-        let mut writes_pairs: Vec<(String, String)> = Vec::new();
-        let mut custom_seen: std::collections::HashMap<
-            String,
-            std::collections::HashSet<(String, String)>,
-        > = std::collections::HashMap::new();
-        let mut custom_pairs: std::collections::HashMap<String, Vec<(String, String)>> =
-            std::collections::HashMap::new();
-
-        let mut stmt_ids: Vec<String> = Vec::new();
-        let mut stmt_kinds: Vec<String> = Vec::new();
-        let mut stmt_conditions: Vec<String> = Vec::new();
-        let mut stmt_slines: Vec<i64> = Vec::new();
-        let mut stmt_elines: Vec<i64> = Vec::new();
-        let mut stmt_depths: Vec<i64> = Vec::new();
-        let mut stmt_parents_sym = Vec::new();
-        let mut has_stmt_pairs: Vec<(String, String)> = Vec::new();
-
-        for e in extractions {
-            let mod_name = e.file.rsplit_once('/').map(|(_, f)| f).unwrap_or(&e.file);
-            mod_ids.push(e.file.clone());
-            mod_names.push(mod_name.to_string());
-            mod_files.push(e.file.clone());
-            mod_langs.push(e.language.clone());
-            mod_hashes.push(e.content_hash.clone());
-            mod_summaries.push(String::new());
-
-            file_ids.push(e.file.clone());
-            file_names.push(mod_name.to_string());
-            file_paths.push(e.file.clone());
-            file_langs.push(e.language.clone());
-            file_symcounts.push(e.symbols.len() as i64);
-
-            for sym in &e.symbols {
-                if sym_seen.insert(sym.id.clone()) {
-                    sym_ids.push(sym.id.clone());
-                    sym_names.push(sym.name.clone());
-                    sym_kinds.push(sym.kind.as_str().to_string());
-                    sym_files.push(e.file.clone());
-                    sym_slines.push(sym.span.start_line as i64);
-                    sym_elines.push(sym.span.end_line as i64);
-                    sym_sighashes.push(sym.signature_hash.clone());
-                    sym_languages.push(sym.language.clone());
-                    sym_visibilities.push(sym.visibility.as_deref().unwrap_or("").to_string());
-                    sym_parents.push(sym.parent.as_deref().unwrap_or("").to_string());
-                    sym_docstrings.push(sym.docstring.as_deref().unwrap_or("").to_string());
-                    sym_complexities.push(sym.complexity as i64);
-                    sym_parameters.push(sym.parameters.as_deref().unwrap_or("").to_string());
-                    sym_return_types.push(sym.return_type.as_deref().unwrap_or("").to_string());
-                    sym_categories.push(super::store_util::classify_file(&e.file).to_string());
-                    sym_scip_ids.push(sym.scip_id.as_deref().unwrap_or("").to_string());
-                    contains_pairs.push((e.file.clone(), sym.id.clone()));
-                    defines_pairs.push((e.file.clone(), sym.id.clone()));
-                }
-            }
-
-            for rel in &e.relations {
-                let src = rel.source_id.clone();
-                let tgt = rel.target_id.clone();
-                match &rel.kind {
-                    RelationKind::Imports | RelationKind::ImportedBy
-                        if imports == ImportsFrom::TheGraph => {}
-                    RelationKind::Imports | RelationKind::ImportedBy => {
-                        // tgt is "{file}::{module_name}"; resolve the bare module
-                        // name to the imported file's Module id. External/unknown
-                        // modules (e.g. "fastapi") have no Module node → skipped.
-                        let module_name = tgt.rsplit("::").next().unwrap_or(&tgt);
-                        let stem = super::store_util::import_stem(module_name);
-                        if let Some(candidates) = module_by_stem.get(&stem) {
-                            if let Some(target_file) =
-                                super::store_util::resolve_import_candidate(module_name, candidates)
-                            {
-                                if known_module_ids.contains(&src)
-                                    && target_file != src
-                                    && imp_seen.insert((src.clone(), target_file.to_string()))
-                                {
-                                    imp_pairs.push((src, target_file.to_string()));
-                                }
-                            }
-                        }
-                    }
-                    RelationKind::Custom(name) => {
-                        if known_ids.contains(&src)
-                            && known_ids.contains(&tgt)
-                            && custom_seen
-                                .entry(name.clone())
-                                .or_default()
-                                .insert((src.clone(), tgt.clone()))
-                        {
-                            custom_pairs
-                                .entry(name.clone())
-                                .or_default()
-                                .push((src, tgt));
-                        }
-                    }
-                    _ => {
-                        if !known_ids.contains(&src) || !known_ids.contains(&tgt) {
-                            continue;
-                        }
-                        match &rel.kind {
-                            RelationKind::Calls | RelationKind::CalledBy
-                                if calls_seen.insert((src.clone(), tgt.clone())) =>
-                            {
-                                calls_pairs.push((src, tgt));
-                            }
-                            RelationKind::Inherits | RelationKind::InheritedBy
-                                if inh_seen.insert((src.clone(), tgt.clone())) =>
-                            {
-                                inh_pairs.push((src, tgt));
-                            }
-                            RelationKind::Implements | RelationKind::ImplementedBy => {
-                                implements_pairs.push((src, tgt));
-                            }
-                            RelationKind::TestedBy | RelationKind::Tests
-                                if test_seen.insert((src.clone(), tgt.clone())) =>
-                            {
-                                test_pairs.push((src, tgt));
-                            }
-                            RelationKind::Reads
-                                if reads_seen.insert((src.clone(), tgt.clone())) =>
-                            {
-                                reads_pairs.push((src, tgt));
-                            }
-                            RelationKind::Writes
-                                if writes_seen.insert((src.clone(), tgt.clone())) =>
-                            {
-                                writes_pairs.push((src, tgt));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            for stmt in &e.statements {
-                stmt_ids.push(stmt.id.clone());
-                stmt_kinds.push(stmt.kind.as_str().to_string());
-                stmt_conditions.push(stmt.condition.clone());
-                stmt_slines.push(stmt.start_line as i64);
-                stmt_elines.push(stmt.end_line as i64);
-                stmt_depths.push(stmt.depth as i64);
-                stmt_parents_sym.push(stmt.parent_symbol.clone());
-                if known_ids.contains(&stmt.parent_symbol) {
-                    has_stmt_pairs.push((stmt.parent_symbol.clone(), stmt.id.clone()));
-                }
-            }
-        }
+        // Everything below borrows from `extractions`, and each table's rows are
+        // gathered, written and dropped before the next table's. A full index hands this
+        // function every file of the project at once, so an owned copy of the rows,
+        // kept to the end, is a second and third image of the project in memory.
+        let known_ids: HashSet<&str> = extractions
+            .iter()
+            .flat_map(|e| e.symbols.iter().map(|sym| sym.id.as_str()))
+            .collect();
 
         // Write node parquet files
         let mod_pq = staging_parquet("infigraph_index_modules");
@@ -510,13 +362,13 @@ impl GraphStore {
                 ("views", DataType::Int64),
             ],
             vec![
-                Arc::new(StringArray::from(mod_ids)),
-                Arc::new(StringArray::from(mod_names)),
-                Arc::new(StringArray::from(mod_files)),
-                Arc::new(StringArray::from(mod_langs)),
-                Arc::new(StringArray::from(mod_hashes)),
-                Arc::new(StringArray::from(mod_summaries)),
-                Arc::new(Int64Array::from(vec![views; extractions.len()])),
+                strings(extractions, |e| &e.file),
+                strings(extractions, |e| base_name(&e.file)),
+                strings(extractions, |e| &e.file),
+                strings(extractions, |e| &e.language),
+                strings(extractions, |e| &e.content_hash),
+                strings(extractions, |_| ""),
+                integers(extractions, |_| views),
             ],
         )?;
 
@@ -532,19 +384,26 @@ impl GraphStore {
                 ("views", DataType::Int64),
             ],
             vec![
-                Arc::new(StringArray::from(file_ids)),
-                Arc::new(StringArray::from(file_names)),
-                Arc::new(StringArray::from(file_paths)),
-                Arc::new(StringArray::from(file_langs)),
-                Arc::new(Int64Array::from(file_symcounts)),
-                Arc::new(Int64Array::from(vec![views; extractions.len()])),
+                strings(extractions, |e| &e.file),
+                strings(extractions, |e| base_name(&e.file)),
+                strings(extractions, |e| &e.file),
+                strings(extractions, |e| &e.language),
+                integers(extractions, |e| e.symbols.len() as i64),
+                integers(extractions, |_| views),
             ],
         )?;
 
+        // The first symbol of each id, with the file it is in.
+        let symbols: Vec<(&str, &Symbol)> = {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(known_ids.len());
+            extractions
+                .iter()
+                .flat_map(|e| e.symbols.iter().map(move |sym| (e.file.as_str(), sym)))
+                .filter(|(_, sym)| seen.insert(sym.id.as_str()))
+                .collect()
+        };
         let sym_pq = staging_parquet("infigraph_index_symbols");
-        let sym_views: Arc<dyn arrow::array::Array> =
-            Arc::new(Int64Array::from(vec![views; sym_ids.len()]));
-        parquet_loader::write_node_parquet(
+        parquet_loader::write_rows_parquet(
             &sym_pq,
             &[
                 ("id", DataType::Utf8),
@@ -565,25 +424,28 @@ impl GraphStore {
                 ("scip_id", DataType::Utf8),
                 ("views", DataType::Int64),
             ],
-            vec![
-                Arc::new(StringArray::from(sym_ids)),
-                Arc::new(StringArray::from(sym_names)),
-                Arc::new(StringArray::from(sym_kinds)),
-                Arc::new(StringArray::from(sym_files)),
-                Arc::new(Int64Array::from(sym_slines)),
-                Arc::new(Int64Array::from(sym_elines)),
-                Arc::new(StringArray::from(sym_sighashes)),
-                Arc::new(StringArray::from(sym_languages)),
-                Arc::new(StringArray::from(sym_visibilities)),
-                Arc::new(StringArray::from(sym_parents)),
-                Arc::new(StringArray::from(sym_docstrings)),
-                Arc::new(Int64Array::from(sym_complexities)),
-                Arc::new(StringArray::from(sym_parameters)),
-                Arc::new(StringArray::from(sym_return_types)),
-                Arc::new(StringArray::from(sym_categories)),
-                Arc::new(StringArray::from(sym_scip_ids)),
-                sym_views,
-            ],
+            &symbols,
+            |rows| {
+                vec![
+                    strings(rows, |(_, sym)| &sym.id),
+                    strings(rows, |(_, sym)| &sym.name),
+                    strings(rows, |(_, sym)| sym.kind.as_str()),
+                    strings(rows, |(file, _)| file),
+                    integers(rows, |(_, sym)| sym.span.start_line as i64),
+                    integers(rows, |(_, sym)| sym.span.end_line as i64),
+                    strings(rows, |(_, sym)| &sym.signature_hash),
+                    strings(rows, |(_, sym)| &sym.language),
+                    strings(rows, |(_, sym)| sym.visibility.as_deref().unwrap_or("")),
+                    strings(rows, |(_, sym)| sym.parent.as_deref().unwrap_or("")),
+                    strings(rows, |(_, sym)| sym.docstring.as_deref().unwrap_or("")),
+                    integers(rows, |(_, sym)| sym.complexity as i64),
+                    strings(rows, |(_, sym)| sym.parameters.as_deref().unwrap_or("")),
+                    strings(rows, |(_, sym)| sym.return_type.as_deref().unwrap_or("")),
+                    strings(rows, |(file, _)| super::store_util::classify_file(file)),
+                    strings(rows, |(_, sym)| sym.scip_id.as_deref().unwrap_or("")),
+                    integers(rows, |_| views),
+                ]
+            },
         )?;
 
         // COPY FROM parquet -- node tables first.
@@ -619,10 +481,9 @@ impl GraphStore {
         )).map_err(|e| anyhow::anyhow!("COPY Symbol failed: {e}"))?;
 
         let stmt_pq = staging_parquet("infigraph_index_statements");
-        if !stmt_ids.is_empty() {
-            let stmt_views: Arc<dyn arrow::array::Array> =
-                Arc::new(Int64Array::from(vec![views; stmt_ids.len()]));
-            parquet_loader::write_node_parquet(
+        let statements: Vec<&Statement> = extractions.iter().flat_map(|e| &e.statements).collect();
+        if !statements.is_empty() {
+            parquet_loader::write_rows_parquet(
                 &stmt_pq,
                 &[
                     ("id", DataType::Utf8),
@@ -634,16 +495,19 @@ impl GraphStore {
                     ("parent_symbol", DataType::Utf8),
                     ("views", DataType::Int64),
                 ],
-                vec![
-                    Arc::new(StringArray::from(stmt_ids)),
-                    Arc::new(StringArray::from(stmt_kinds)),
-                    Arc::new(StringArray::from(stmt_conditions)),
-                    Arc::new(Int64Array::from(stmt_slines)),
-                    Arc::new(Int64Array::from(stmt_elines)),
-                    Arc::new(Int64Array::from(stmt_depths)),
-                    Arc::new(StringArray::from(stmt_parents_sym)),
-                    stmt_views,
-                ],
+                &statements,
+                |rows| {
+                    vec![
+                        strings(rows, |stmt| &stmt.id),
+                        strings(rows, |stmt| stmt.kind.as_str()),
+                        strings(rows, |stmt| &stmt.condition),
+                        integers(rows, |stmt| stmt.start_line as i64),
+                        integers(rows, |stmt| stmt.end_line as i64),
+                        integers(rows, |stmt| stmt.depth as i64),
+                        strings(rows, |stmt| &stmt.parent_symbol),
+                        integers(rows, |_| views),
+                    ]
+                },
             )?;
             gate.tick()?;
             conn.query(&format!(
@@ -654,52 +518,77 @@ impl GraphStore {
         }
 
         // Edge tables -- write parquet and COPY FROM with in-memory UNWIND fallback
-        #[allow(clippy::type_complexity)]
-        let edge_tables: Vec<(&str, &[(String, String)], &str, &str)> = vec![
-            ("CONTAINS", &contains_pairs, "Module", "Symbol"),
-            ("DEFINES", &defines_pairs, "File", "Symbol"),
-            ("CALLS", &calls_pairs, "Symbol", "Symbol"),
-            ("INHERITS", &inh_pairs, "Symbol", "Symbol"),
-            ("IMPLEMENTS", &implements_pairs, "Symbol", "Symbol"),
-            ("TESTED_BY", &test_pairs, "Symbol", "Symbol"),
-            ("IMPORTS", &imp_pairs, "Module", "Module"),
-            ("READS", &reads_pairs, "Symbol", "Symbol"),
-            ("WRITES", &writes_pairs, "Symbol", "Symbol"),
-            ("HAS_STATEMENT", &has_stmt_pairs, "Symbol", "Statement"),
-        ];
-
-        for (table, pairs, src_label, dst_label) in &edge_tables {
+        let load = |table: &str, pairs: Vec<(&str, &str)>, src_label: &str, dst_label: &str| {
             if pairs.is_empty() {
-                continue;
+                return Ok(());
             }
             let edge_pq = staging_parquet(&format!("infigraph_index_{}", table.to_lowercase()));
             copy_edges_with_bad_record_retry(
-                self,
-                table,
-                pairs.to_vec(),
-                src_label,
-                dst_label,
-                &edge_pq,
-                scope,
-            )?;
+                self, table, pairs, src_label, dst_label, &edge_pq, scope,
+            )
+        };
+        let of_files = || symbols.iter().map(|(file, sym)| (*file, sym.id.as_str()));
+        load("CONTAINS", of_files().collect(), "Module", "Symbol")?;
+        load("DEFINES", of_files().collect(), "File", "Symbol")?;
+        drop(symbols);
+
+        // The edges of one kind between two symbols of the batch. The two spellings
+        // of a kind (`Calls`, `CalledBy`) are one table.
+        let calls = between_symbols(extractions, &known_ids, |k| {
+            matches!(k, RelationKind::Calls | RelationKind::CalledBy)
+        });
+        load("CALLS", distinct(calls), "Symbol", "Symbol")?;
+        let inherits = between_symbols(extractions, &known_ids, |k| {
+            matches!(k, RelationKind::Inherits | RelationKind::InheritedBy)
+        });
+        load("INHERITS", distinct(inherits), "Symbol", "Symbol")?;
+        let implements = between_symbols(extractions, &known_ids, |k| {
+            matches!(k, RelationKind::Implements | RelationKind::ImplementedBy)
+        });
+        load("IMPLEMENTS", implements.collect(), "Symbol", "Symbol")?;
+        let tested_by = between_symbols(extractions, &known_ids, |k| {
+            matches!(k, RelationKind::TestedBy | RelationKind::Tests)
+        });
+        load("TESTED_BY", distinct(tested_by), "Symbol", "Symbol")?;
+        if imports == ImportsFrom::TheBatch {
+            load("IMPORTS", imports_within(extractions), "Module", "Module")?;
         }
+        let reads = between_symbols(extractions, &known_ids, |k| *k == RelationKind::Reads);
+        load("READS", distinct(reads), "Symbol", "Symbol")?;
+        let writes = between_symbols(extractions, &known_ids, |k| *k == RelationKind::Writes);
+        load("WRITES", distinct(writes), "Symbol", "Symbol")?;
+        let has_statement = statements
+            .iter()
+            .map(|stmt| (stmt.parent_symbol.as_str(), stmt.id.as_str()))
+            .filter(|(parent, _)| known_ids.contains(parent));
+        load(
+            "HAS_STATEMENT",
+            has_statement.collect(),
+            "Symbol",
+            "Statement",
+        )?;
+        drop(statements);
 
         // Custom edge tables
-        for (edge_name, pairs) in &custom_pairs {
+        let custom_names: BTreeSet<&str> = extractions
+            .iter()
+            .flat_map(|e| &e.relations)
+            .filter_map(|rel| match &rel.kind {
+                RelationKind::Custom(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        for edge_name in custom_names {
+            let pairs = distinct(between_symbols(
+                extractions,
+                &known_ids,
+                |k| matches!(k, RelationKind::Custom(name) if name == edge_name),
+            ));
             if pairs.is_empty() {
                 continue;
             }
             let _ = super::schema::ensure_custom_edge_table(conn, edge_name);
-            let edge_pq = staging_parquet(&format!("infigraph_index_{}", edge_name.to_lowercase()));
-            copy_edges_with_bad_record_retry(
-                self,
-                edge_name,
-                pairs.to_vec(),
-                "Symbol",
-                "Symbol",
-                &edge_pq,
-                scope,
-            )?;
+            load(edge_name, pairs, "Symbol", "Symbol")?;
         }
 
         // Cleanup node parquet files
@@ -709,5 +598,71 @@ impl GraphStore {
         let _ = std::fs::remove_file(&stmt_pq);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Relation;
+
+    fn file(path: &str, edges: &[(&str, &str, RelationKind)]) -> FileExtraction {
+        FileExtraction {
+            file: path.into(),
+            language: "python".into(),
+            content_hash: String::new(),
+            symbols: Vec::new(),
+            relations: edges
+                .iter()
+                .map(|(source, target, kind)| Relation {
+                    source_id: (*source).into(),
+                    target_id: (*target).into(),
+                    kind: kind.clone(),
+                    span: None,
+                    receiver: None,
+                })
+                .collect(),
+            statements: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_edge_is_loaded_once_and_only_between_symbols_of_the_batch() {
+        use RelationKind::{CalledBy, Calls, Reads};
+        let batch = [file(
+            "a.py",
+            &[
+                ("a.py::f", "a.py::g", Calls),
+                ("a.py::g", "a.py::f", Calls),
+                ("a.py::f", "a.py::g", CalledBy),
+                ("a.py::f", "a.py::elsewhere", Calls),
+                ("a.py::f", "a.py::g", Reads),
+            ],
+        )];
+        let known_ids = HashSet::from(["a.py::f", "a.py::g"]);
+        let calls = between_symbols(&batch, &known_ids, |k| matches!(k, Calls | CalledBy));
+        assert_eq!(
+            distinct(calls),
+            [("a.py::f", "a.py::g"), ("a.py::g", "a.py::f")]
+        );
+    }
+
+    #[test]
+    fn an_import_names_another_file_of_the_batch_or_nothing() {
+        use RelationKind::Imports;
+        let batch = [
+            file(
+                "app/main.py",
+                &[
+                    ("app/main.py", "app/main.py::helpers", Imports),
+                    ("app/main.py", "app/main.py::app.helpers", Imports),
+                    ("app/main.py", "app/main.py::fastapi", Imports),
+                    ("app/main.py", "app/main.py::main", Imports),
+                    ("app/main.py::f", "app/main.py::helpers", Imports),
+                ],
+            ),
+            file("app/helpers.py", &[]),
+        ];
+        assert_eq!(imports_within(&batch), [("app/main.py", "app/helpers.py")]);
     }
 }
